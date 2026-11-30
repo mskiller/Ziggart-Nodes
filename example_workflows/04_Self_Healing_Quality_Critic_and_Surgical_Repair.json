@@ -187,7 +187,9 @@
         "auto",
         "",
         true,
-        -1
+        -1,
+        false,
+        300.0
       ],
       "widgets_values_named": {
         "model": "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",
@@ -198,7 +200,9 @@
         "flash_attention": true,
         "mmproj_on_gpu": true,
         "model_path_override": "",
-        "mmproj_path_override": ""
+        "mmproj_path_override": "",
+        "verbose_cli": false,
+        "request_timeout": 300.0
       },
       "color": "#223",
       "bgcolor": "#335"

@@ -638,7 +638,7 @@ class NodeExecutionTests(unittest.TestCase):
         self.assertLess(opt_keys.index("verbosity"), opt_keys.index("min_p"))
         self.assertEqual(
             opt_keys[opt_keys.index("caption_preset") :],
-            ["caption_preset", "verbosity", "min_p", "repeat_penalty", "presence_penalty", "prompt_bundle"],
+            ["caption_preset", "verbosity", "min_p", "repeat_penalty", "presence_penalty", "prompt_bundle", "verbose_cli"],
         )
 
         class FakeManager:
@@ -700,6 +700,433 @@ class NodeExecutionTests(unittest.TestCase):
             self.assertEqual(rev_kw["top_k"], 40)
         finally:
             nodes.MODEL_MANAGER = original
+
+    def test_verbose_cli_widget_defaults_and_config_compatibility(self):
+        for cls in (nodes.GGUFVisionPrompt, nodes.ZiggartOpenAIVLMLoader):
+            opt = cls.INPUT_TYPES()["optional"]
+            self.assertEqual(list(opt.keys())[-1], "verbose_cli")
+            self.assertEqual(opt["verbose_cli"][0], "BOOLEAN")
+            self.assertFalse(opt["verbose_cli"][1]["default"])
+
+        loader_opt = nodes.ZiggartGGUFVLMLoader.INPUT_TYPES()["optional"]
+        self.assertEqual(list(loader_opt.keys())[-2:], ["verbose_cli", "request_timeout"])
+        self.assertEqual(loader_opt["verbose_cli"][0], "BOOLEAN")
+        self.assertFalse(loader_opt["verbose_cli"][1]["default"])
+        self.assertEqual(loader_opt["request_timeout"][0], "FLOAT")
+        self.assertEqual(loader_opt["request_timeout"][1]["default"], 300.0)
+
+        cfg_quiet = embedded_model.ModelConfig(
+            model_path="model.gguf",
+            mmproj_path="mmproj.gguf",
+            context_size=8192,
+            verbose_cli=False,
+        )
+        cfg_verbose = embedded_model.ModelConfig(
+            model_path="model.gguf",
+            mmproj_path="mmproj.gguf",
+            context_size=8192,
+            verbose_cli=True,
+        )
+        manager = embedded_model.EmbeddedModelManager()
+        manager._model = object()
+        manager._config = cfg_quiet
+        self.assertTrue(manager._is_compatible_loaded_config(cfg_verbose))
+
+    def test_verbose_cli_logs_local_and_server_stats_with_tok_per_sec(self):
+        import contextlib
+        import json
+
+        class FakePerf:
+            n_p_eval = 730
+            t_p_eval_ms = 3050.0
+            n_eval = 412
+            t_eval_ms = 15370.0
+            n_reused = 0
+
+        class FakeCtx:
+            def perf_context(self):
+                return FakePerf()
+
+        class FakeLocalModel:
+            _ctx = FakeCtx()
+
+        def fake_handler(**kwargs):
+            return {
+                "choices": [{"message": {"content": "<think>plan</think>\nFinal caption"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 730, "completion_tokens": 412, "total_tokens": 1142},
+            }
+
+        manager = embedded_model.EmbeddedModelManager()
+        manager._model = FakeLocalModel()
+        manager._handler = fake_handler
+        manager._config = embedded_model.ModelConfig(model_path="gemma4.gguf", verbose_cli=False)
+        manager._verbose_cli = False
+
+        # Silent when verbose_cli=False
+        buf_quiet = io.StringIO()
+        with contextlib.redirect_stdout(buf_quiet):
+            ans = manager.chat(
+                [{"role": "user", "content": "describe"}],
+                max_tokens=512,
+                temperature=0.2,
+                top_p=0.9,
+                top_k=40,
+                seed=42,
+                enable_thinking=True,
+            )
+        self.assertEqual(ans, "Final caption")
+        self.assertEqual(buf_quiet.getvalue(), "")
+
+        # Emits [Ziggart VLM] lifecycle + tok/s stats when verbose_cli=True
+        manager._verbose_cli = True
+        buf_verbose = io.StringIO()
+        with contextlib.redirect_stdout(buf_verbose):
+            ans2 = manager.chat(
+                [{"role": "user", "content": [{"type": "text", "text": "describe"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]}],
+                max_tokens=512,
+                temperature=0.2,
+                top_p=0.9,
+                top_k=40,
+                seed=42,
+                enable_thinking=True,
+            )
+        self.assertEqual(ans2, "Final caption")
+        out_local = buf_verbose.getvalue()
+        self.assertIn("[Ziggart VLM] Generating", out_local)
+        self.assertIn("vision (1 img)", out_local)
+        self.assertIn("[Ziggart VLM] Done in", out_local)
+        self.assertIn("730 tok", out_local)
+        self.assertIn("412 tok @ 26.8 tok/s", out_local)
+        self.assertIn("finish: stop", out_local)
+        self.assertIn("thinking stripped:", out_local)
+
+        # Managed llama_server timings path
+        class FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return json.dumps({
+                    "choices": [{"message": {"content": "server caption"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 500, "completion_tokens": 120, "total_tokens": 620},
+                    "timings": {
+                        "prompt_n": 500,
+                        "prompt_ms": 1250.0,
+                        "prompt_per_second": 400.0,
+                        "predicted_n": 120,
+                        "predicted_ms": 4000.0,
+                        "predicted_per_second": 30.0,
+                        "cache_n": 128,
+                    },
+                }).encode("utf-8")
+
+        srv_mgr = embedded_model.EmbeddedModelManager()
+        srv_mgr._config = embedded_model.ModelConfig(model_path="qwen.gguf", backend="llama_server", verbose_cli=True)
+        srv_mgr._verbose_cli = True
+        srv_mgr._server_proc = object()
+        srv_mgr._server_base_url = "http://127.0.0.1:9999/v1"
+
+        buf_srv = io.StringIO()
+        with mock.patch("urllib.request.urlopen", return_value=FakeResp()), contextlib.redirect_stdout(buf_srv):
+            srv_ans = srv_mgr.chat(
+                [{"role": "user", "content": "hi"}],
+                max_tokens=256,
+                temperature=0.2,
+                top_p=0.9,
+                top_k=40,
+                seed=1,
+                enable_thinking=False,
+            )
+        self.assertEqual(srv_ans, "server caption")
+        out_srv = buf_srv.getvalue()
+        self.assertIn("[Ziggart VLM] Generating", out_srv)
+        self.assertIn("500 tok @ 400.0 tok/s", out_srv)
+        self.assertIn("cached: 128 tok", out_srv)
+        self.assertIn("120 tok @ 30.0 tok/s", out_srv)
+
+    def test_verbose_cli_streaming_and_vlm_config_upgrade(self):
+        import contextlib
+
+        class FakePerf:
+            n_p_eval = 100
+            t_p_eval_ms = 500.0
+            n_eval = 50
+            t_eval_ms = 2000.0
+
+        class FakeCtx:
+            def perf_context(self):
+                return FakePerf()
+
+        class FakeLocalModel:
+            _ctx = FakeCtx()
+
+        def fake_stream_handler(**kwargs):
+            def gen():
+                yield {"choices": [{"delta": {"content": "hello "}}]}
+                yield {"choices": [{"delta": {"content": "world"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 100, "completion_tokens": 50}}
+            return gen()
+
+        manager = embedded_model.EmbeddedModelManager()
+        manager._model = FakeLocalModel()
+        manager._handler = fake_stream_handler
+        manager._config = embedded_model.ModelConfig(model_path="qwen.gguf", verbose_cli=True)
+        manager._verbose_cli = True
+
+        seen = []
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            out = manager.chat_stream(
+                [{"role": "user", "content": "hi"}],
+                max_tokens=64,
+                temperature=0.2,
+                top_p=0.9,
+                top_k=40,
+                seed=1,
+                enable_thinking=False,
+                on_token=seen.append,
+            )
+        self.assertEqual(out, "hello world")
+        self.assertEqual(seen, ["hello ", "world"])
+        log_txt = buf.getvalue()
+        self.assertIn("[Ziggart VLM] Streaming", log_txt)
+        self.assertIn("[Ziggart VLM] Done in", log_txt)
+        self.assertIn("50 tok @ 25.0 tok/s", log_txt)
+        self.assertIn("ttft:", log_txt)
+        self.assertIn("finish: stop", log_txt)
+
+        # GGUFVisionPrompt upgrades verbose_cli=True without mutating input vlm_config
+        class FakeManager:
+            def __init__(self):
+                self.loaded_config = None
+
+            def load(self, config, unload_comfy_models_before):
+                self.loaded_config = config
+
+            def chat(self, messages, **kwargs):
+                return "ok"
+
+            def unload(self):
+                pass
+
+        cfg_quiet = embedded_model.ModelConfig(model_path="m.gguf", mmproj_path="", verbose_cli=False)
+        fake_mgr = FakeManager()
+        original = nodes.MODEL_MANAGER
+        nodes.MODEL_MANAGER = fake_mgr
+        try:
+            nodes.GGUFVisionPrompt().generate(
+                model=nodes.NO_MODEL,
+                mmproj=nodes.NO_MMPROJ_TEXT_ONLY,
+                system_prompt="Sys",
+                prompt="Hi",
+                free_vram_after=False,
+                enable_thinking=False,
+                vlm_config=cfg_quiet,
+                verbose_cli=True,
+            )
+        finally:
+            nodes.MODEL_MANAGER = original
+        self.assertFalse(cfg_quiet.verbose_cli)
+        self.assertTrue(fake_mgr.loaded_config.verbose_cli)
+
+    def test_fix1_kv_budget_guard_reset_and_bundle_context_warning(self):
+        import contextlib
+
+        # Large 2048x2048 image in a tight 8192 context_size on Qwen3.5 clamps max_tokens
+        big_img = np.zeros((2048, 2048, 3), dtype=np.float32)
+        big_uri = nodes.image_to_data_uri(big_img, max_dimension=0)
+        vision_msgs = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Describe this image in detail."},
+                    {"type": "image_url", "image_url": {"url": big_uri}},
+                ],
+            }
+        ]
+
+        mgr = embedded_model.EmbeddedModelManager()
+        mgr._model = object()
+        mgr._arch = "qwen35"
+        mgr._config = embedded_model.ModelConfig(model_path="qwen35.gguf", context_size=8192)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            clamped = mgr._guard_local_kv_budget(vision_msgs, 8000)
+        self.assertLess(clamped, 8000)
+        self.assertGreaterEqual(clamped, 64)
+        self.assertIn("clamping max_tokens", buf.getvalue())
+
+        # Gemma4 caps image token estimate (1120) and ample context leaves max_tokens unclamped
+        mgr._arch = "gemma4"
+        mgr._config = embedded_model.ModelConfig(model_path="gemma4.gguf", context_size=16384)
+        self.assertEqual(mgr._guard_local_kv_budget(vision_msgs, 4096), 4096)
+
+        # KV cache exhaustion triggers model.reset() and actionable EmbeddedLlamaError
+        class ResettableModel:
+            def __init__(self):
+                self.reset_called = False
+
+            def reset(self):
+                self.reset_called = True
+
+        def failing_handler(**kwargs):
+            raise RuntimeError("Llama.eval(decode): Failed completely even with batch size 1.")
+
+        mgr_err = embedded_model.EmbeddedModelManager()
+        reset_model = ResettableModel()
+        mgr_err._model = reset_model
+        mgr_err._handler = failing_handler
+        mgr_err._arch = "qwen35"
+        mgr_err._config = embedded_model.ModelConfig(model_path="qwen35.gguf", context_size=8192)
+        with self.assertRaises(embedded_model.EmbeddedLlamaError) as ctx:
+            mgr_err.chat(
+                vision_msgs,
+                max_tokens=1024,
+                temperature=0.2,
+                top_p=0.9,
+                top_k=40,
+                seed=1,
+                enable_thinking=False,
+            )
+        self.assertTrue(reset_model.reset_called)
+        self.assertIn("KV cache exhausted", str(ctx.exception))
+        self.assertIn("llama_server", str(ctx.exception))
+
+        # GGUFVisionPrompt warns when vlm_config.context_size < prompt_bundle['context_size']
+        class FakeManager:
+            def load(self, config, unload_comfy_models_before):
+                pass
+
+            def chat(self, messages, **kwargs):
+                return "ok"
+
+            def unload(self):
+                pass
+
+        original = nodes.MODEL_MANAGER
+        nodes.MODEL_MANAGER = FakeManager()
+        warn_buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(warn_buf):
+                nodes.GGUFVisionPrompt().generate(
+                    model=nodes.NO_MODEL,
+                    mmproj=nodes.NO_MMPROJ_TEXT_ONLY,
+                    system_prompt="Sys",
+                    prompt="Hi",
+                    free_vram_after=False,
+                    enable_thinking=False,
+                    vlm_config=embedded_model.ModelConfig(model_path="m.gguf", context_size=8192),
+                    prompt_bundle={"context_size": 16384, "system_prompt": "S", "user_prompt": "U"},
+                )
+        finally:
+            nodes.MODEL_MANAGER = original
+        self.assertIn("smaller than the prompt bundle's recommended context_size=16384", warn_buf.getvalue())
+
+    def test_fix2_llama_server_parallel_internal_streaming_timeout_and_reuse(self):
+        import json
+
+        class FakeResp:
+            def __init__(self, status=200):
+                self.status = status
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        # 1. _start_llama_server passes --parallel 1, and load() updates request_timeout on reuse without restart
+        fake_proc = mock.MagicMock()
+        fake_proc.poll.return_value = None
+        fake_proc.stderr = io.BytesIO(b"")
+
+        mgr = embedded_model.EmbeddedModelManager()
+        cfg1 = embedded_model.ModelConfig(
+            model_path="qwen.gguf",
+            mmproj_path="mm.gguf",
+            context_size=16384,
+            backend="llama_server",
+            request_timeout=300.0,
+        )
+        cfg2 = embedded_model.ModelConfig(
+            model_path="qwen.gguf",
+            mmproj_path="mm.gguf",
+            context_size=16384,
+            backend="llama_server",
+            request_timeout=600.0,
+        )
+        with mock.patch.object(embedded_model, "read_gguf_metadata", return_value={"general.architecture": "qwen35"}), \
+             mock.patch.object(embedded_model, "find_llama_server_binary", return_value="C:/fake/llama-server.exe"), \
+             mock.patch("subprocess.Popen", return_value=fake_proc) as m_popen, \
+             mock.patch("urllib.request.urlopen", return_value=FakeResp(200)):
+            mgr.load(cfg1, unload_comfy_models=False)
+            cmd = m_popen.call_args[0][0]
+            self.assertIn("--parallel", cmd)
+            idx = cmd.index("--parallel")
+            self.assertEqual(cmd[idx + 1], "1")
+            self.assertTrue(mgr._is_compatible_loaded_config(cfg2))
+            mgr.load(cfg2, unload_comfy_models=False)
+            self.assertEqual(m_popen.call_count, 1)
+            self.assertEqual(mgr._config.request_timeout, 600.0)
+
+        # 2. Managed llama_server chat() uses stream=True internally and reassembles SSE chunks + timings
+        sse_lines = [
+            b'data: {"choices":[{"delta":{"reasoning_content":"think "}}]}\n',
+            b'data: {"choices":[{"delta":{"content":"hello "}}]}\n',
+            b'data: {"choices":[{"delta":{"content":"world"},"finish_reason":"stop"}],"timings":{"predicted_n":2,"predicted_per_second":42.0}}\n',
+            b"data: [DONE]\n",
+        ]
+
+        class FakeSSEStream:
+            def __iter__(self):
+                return iter(sse_lines)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        sent_payloads = []
+
+        def fake_urlopen(req, timeout=None):
+            sent_payloads.append((json.loads(req.data.decode("utf-8")), timeout))
+            return FakeSSEStream()
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            res = mgr.chat(
+                [{"role": "user", "content": "hi"}],
+                max_tokens=128,
+                temperature=0.2,
+                top_p=0.9,
+                top_k=40,
+                seed=1,
+                enable_thinking=True,
+            )
+        self.assertEqual(res, "hello world")
+        self.assertTrue(sent_payloads[0][0]["stream"])
+        self.assertEqual(sent_payloads[0][1], 600.0)
+        self.assertEqual(mgr.last_stats["timings"]["predicted_per_second"], 42.0)
+
+        # 3. TimeoutError includes idle-timeout hint and llama-server stderr tail
+        mgr._server_stderr_tail.append("slot 0: decoding batch")
+        with mock.patch("urllib.request.urlopen", side_effect=TimeoutError("timed out")):
+            with self.assertRaises(embedded_model.EmbeddedLlamaError) as t_ctx:
+                mgr.chat(
+                    [{"role": "user", "content": "hi"}],
+                    max_tokens=128,
+                    temperature=0.2,
+                    top_p=0.9,
+                    top_k=40,
+                    seed=1,
+                    enable_thinking=False,
+                )
+        err_msg = str(t_ctx.exception)
+        self.assertIn("idle timeout=600s", err_msg)
+        self.assertIn("llama-server stderr:", err_msg)
+        self.assertIn("slot 0: decoding batch", err_msg)
 
 
 if __name__ == "__main__":

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import atexit
+import base64
 from collections import deque
 from dataclasses import dataclass
 import gc
 import inspect
+import io
 import json
 import os
 from pathlib import Path
@@ -189,10 +191,11 @@ class ModelConfig:
     api_base_url: str = ""
     api_key: str = ""
     api_model: str = ""
-    request_timeout: float = 120.0
+    request_timeout: float = 300.0
     llama_server_path: str = ""
     auto_download_llama_server: bool = False
     image_min_tokens: int = -1
+    verbose_cli: bool = False
 
 
 _THINK_BLOCK_RE = re.compile(r"<think>[\s\S]*?</think>", re.IGNORECASE)
@@ -316,6 +319,180 @@ def _messages_have_images(messages: list[dict[str, Any]]) -> bool:
                 if isinstance(part, dict) and part.get("type") == "image_url":
                     return True
     return False
+
+
+def _count_message_images(messages: list[dict[str, Any]]) -> int:
+    count = 0
+    for msg in messages:
+        content = msg.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "image_url":
+                    count += 1
+    return count
+
+
+def _count_message_text_chars(messages: list[dict[str, Any]]) -> int:
+    total = 0
+    for msg in messages:
+        content = msg.get("content")
+        if isinstance(content, str):
+            total += len(content)
+        elif isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "text":
+                    total += len(str(part.get("text") or ""))
+    return total
+
+
+def _estimate_image_kv_tokens(url: str, *, image_min_tokens: int = -1, arch: str = "") -> int:
+    est = 1024
+    if isinstance(url, str) and url.startswith("data:image/") and ";base64," in url:
+        try:
+            b64_part = url.split(";base64,", 1)[1]
+            raw = base64.b64decode(b64_part, validate=False)
+            from PIL import Image
+
+            with Image.open(io.BytesIO(raw)) as pil_img:
+                w, h = pil_img.size
+            grid_est = ((int(w) + 27) // 28) * ((int(h) + 27) // 28)
+            est = min(grid_est, 1120) if arch in ("gemma3", "gemma4") else grid_est
+        except Exception:
+            est = 1024
+    elif arch in ("gemma3", "gemma4"):
+        est = min(est, 1120)
+    min_floor = int(image_min_tokens) if int(image_min_tokens) > 0 else 0
+    return max(256, min_floor, int(est))
+
+
+def _estimate_prompt_kv_tokens(
+    messages: list[dict[str, Any]],
+    *,
+    image_min_tokens: int = -1,
+    arch: str = "",
+) -> tuple[int, int]:
+    est_text = max(16, _count_message_text_chars(messages) // 3 + 32)
+    est_img = 0
+    for msg in messages:
+        content = msg.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "image_url":
+                    img_obj = part.get("image_url")
+                    url = img_obj.get("url", "") if isinstance(img_obj, dict) else str(img_obj or "")
+                    est_img += _estimate_image_kv_tokens(
+                        url,
+                        image_min_tokens=image_min_tokens,
+                        arch=arch,
+                    )
+    return est_text, est_img
+
+
+def _is_kv_cache_exhausted_error(exc: Exception) -> bool:
+    low = str(exc).lower()
+    return any(
+        needle in low
+        for needle in (
+            "failed completely even with batch size 1",
+            "failed to find a memory slot",
+            "kv slots full",
+            "exceed context window",
+        )
+    )
+
+
+def _extract_local_perf(model: Any) -> dict[str, float | int]:
+    ctx = getattr(model, "_ctx", None)
+    perf_fn = getattr(ctx, "perf_context", None)
+    if not callable(perf_fn):
+        return {}
+    try:
+        perf = perf_fn()
+    except Exception:
+        return {}
+    if perf is None:
+        return {}
+    out: dict[str, float | int] = {}
+    for int_field in ("n_eval", "n_p_eval", "n_reused"):
+        val = getattr(perf, int_field, None)
+        if isinstance(val, (int, float)):
+            out[int_field] = int(val)
+    for float_field in ("t_eval_ms", "t_p_eval_ms", "t_start_ms", "t_load_ms"):
+        val = getattr(perf, float_field, None)
+        if isinstance(val, (int, float)):
+            out[float_field] = float(val)
+    return out
+
+
+def _format_vlm_stats_line(
+    stats: dict[str, Any],
+    *,
+    elapsed_s: float,
+    raw_chars: int,
+    out_chars: int,
+    stripped_thinking: bool,
+) -> str:
+    parts: list[str] = [f"Done in {elapsed_s:.2f}s"]
+    usage = stats.get("usage") if isinstance(stats.get("usage"), dict) else {}
+    timings = stats.get("timings") if isinstance(stats.get("timings"), dict) else {}
+    perf = stats.get("perf") if isinstance(stats.get("perf"), dict) else {}
+
+    prompt_tok = int(timings.get("prompt_n") or usage.get("prompt_tokens") or perf.get("n_p_eval") or 0)
+    prompt_ms = float(timings.get("prompt_ms") or perf.get("t_p_eval_ms") or 0.0)
+    prompt_tps = float(timings.get("prompt_per_second") or 0.0)
+    if prompt_tps <= 0.0 and prompt_tok > 0 and prompt_ms > 0.0:
+        prompt_tps = prompt_tok / (prompt_ms / 1000.0)
+    cache_n = int(timings.get("cache_n") or 0)
+
+    if prompt_tok > 0 or prompt_ms > 0.0 or cache_n > 0:
+        prompt_bits: list[str] = []
+        if prompt_tok > 0:
+            prompt_bits.append(f"{prompt_tok} tok")
+        if prompt_tps > 0.0:
+            prompt_bits.append(f"@ {prompt_tps:.1f} tok/s")
+        if prompt_ms > 0.0:
+            prompt_bits.append(f"({prompt_ms / 1000.0:.2f}s)")
+        if cache_n > 0:
+            prompt_bits.append(f"cached: {cache_n} tok")
+        parts.append("prompt: " + " ".join(prompt_bits))
+
+    gen_tok = int(timings.get("predicted_n") or usage.get("completion_tokens") or perf.get("n_eval") or 0)
+    eval_ms = float(timings.get("predicted_ms") or perf.get("t_eval_ms") or 0.0)
+    gen_tps = float(timings.get("predicted_per_second") or 0.0)
+    if gen_tps <= 0.0:
+        n_eval = int(perf.get("n_eval") or 0)
+        t_eval_ms = float(perf.get("t_eval_ms") or 0.0)
+        if n_eval > 0 and t_eval_ms > 0.0:
+            gen_tps = n_eval / (t_eval_ms / 1000.0)
+        elif gen_tok > 0 and elapsed_s > 0.0:
+            gen_tps = gen_tok / elapsed_s
+
+    ttft_s = stats.get("ttft_s")
+    chunk_count = int(stats.get("chunk_count") or 0)
+    if gen_tok > 0:
+        gen_bits: list[str] = [f"{gen_tok} tok"]
+        if gen_tps > 0.0:
+            gen_bits.append(f"@ {gen_tps:.1f} tok/s")
+        if eval_ms > 0.0:
+            gen_bits.append(f"(eval: {eval_ms / 1000.0:.2f}s)")
+        parts.append("gen: " + " ".join(gen_bits))
+    elif chunk_count > 0:
+        gen_s = max(1e-6, elapsed_s - float(ttft_s)) if isinstance(ttft_s, (int, float)) else elapsed_s
+        if gen_s > 0.0:
+            parts.append(f"gen: {chunk_count} chunks @ {chunk_count / gen_s:.1f} chunks/s")
+
+    if isinstance(ttft_s, (int, float)) and ttft_s >= 0.0:
+        parts.append(f"ttft: {float(ttft_s):.2f}s")
+
+    finish_reason = stats.get("finish_reason")
+    if finish_reason:
+        parts.append(f"finish: {finish_reason}")
+
+    out_part = f"out: {out_chars} chars"
+    if stripped_thinking and raw_chars > out_chars:
+        out_part += f" (thinking stripped: {raw_chars - out_chars} chars)"
+    parts.append(out_part)
+    return " | ".join(parts)
 
 
 def _close_handler_safely(handler: Any) -> None:
@@ -618,9 +795,35 @@ class EmbeddedModelManager:
         self._server_base_url: str = ""
         self._server_stderr_tail: deque[str] = deque(maxlen=60)
         self._server_stderr_thread: threading.Thread | None = None
+        self._verbose_cli: bool = False
+        self._handler_name: str = ""
+        self._arch: str = ""
+        self.last_stats: dict[str, Any] = {}
         self.load_count: int = 0
         self.reuse_count: int = 0
         self.batch_calls_count: int = 0
+
+    def _is_verbose(self) -> bool:
+        return bool(self._verbose_cli or getattr(self._config, "verbose_cli", False))
+
+    def _vlm_log(self, message: str, *, force: bool = False) -> None:
+        if force or self._is_verbose():
+            print(f"[Ziggart VLM] {message}", flush=True)
+
+    def _model_display_name(self, config: ModelConfig | None = None) -> str:
+        cfg = config or self._config
+        if cfg is None:
+            return "unknown"
+        model_path = getattr(cfg, "model_path", "") or ""
+        if model_path:
+            return os.path.basename(model_path)
+        api_model = getattr(cfg, "api_model", "") or ""
+        if api_model:
+            return str(api_model)
+        api_base_url = getattr(cfg, "api_base_url", "") or ""
+        if api_base_url:
+            return str(api_base_url)
+        return "unknown"
 
     def _active_openai_url(self) -> str:
         if self._server_proc is not None and self._server_base_url:
@@ -705,6 +908,8 @@ class EmbeddedModelManager:
             str(port),
             "--ctx-size",
             str(int(config.context_size)),
+            "--parallel",
+            "1",
             "--n-gpu-layers",
             str(ngl),
             "--threads",
@@ -742,6 +947,14 @@ class EmbeddedModelManager:
             popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
         self._server_stderr_tail.clear()
+        mmproj_name = os.path.basename(config.mmproj_path) if (config.mmproj_path or "").strip() else "none"
+        self._vlm_log(
+            f"Launching managed llama-server on 127.0.0.1:{port} for '{os.path.basename(config.model_path)}' "
+            f"(ctx={int(config.context_size)}, kv={kv_type}, batch={n_batch}, ngl={ngl}, "
+            f"threads={max(1, int(config.threads))}, fa={'on' if config.flash_attention else 'off'}, "
+            f"mmproj={mmproj_name})..."
+        )
+        t_server_start = time.perf_counter()
         proc = subprocess.Popen(cmd, **popen_kwargs)
         self._server_proc = proc
 
@@ -786,7 +999,12 @@ class EmbeddedModelManager:
                     if resp.status == 200:
                         self._server_base_url = f"http://127.0.0.1:{port}/v1"
                         self._config = config
+                        self._arch = arch
+                        self._handler_name = "llama-server"
                         self.load_count += 1
+                        self._vlm_log(
+                            f"llama-server ready in {time.perf_counter() - t_server_start:.2f}s on 127.0.0.1:{port}."
+                        )
                         return
             except urllib.error.HTTPError as http_exc:
                 # 503 = llama-server still loading weights
@@ -825,10 +1043,19 @@ class EmbeddedModelManager:
 
     def load(self, config: ModelConfig, unload_comfy_models: bool, *, force_reload: bool = False) -> None:
         with self._lock:
+            self._verbose_cli = bool(getattr(config, "verbose_cli", False))
             if not force_reload and self._is_compatible_loaded_config(config):
+                self._config = config
                 self.reuse_count += 1
+                self._vlm_log(
+                    f"Reusing loaded model '{self._model_display_name(config)}' "
+                    f"(reuse #{self.reuse_count}, backend={getattr(config, 'backend', 'in_process_gguf')}, "
+                    f"ctx={config.context_size})."
+                )
                 return
             self.unload()
+            self._verbose_cli = bool(getattr(config, "verbose_cli", False))
+            t_load_start = time.perf_counter()
 
             backend = getattr(config, "backend", "in_process_gguf") or "in_process_gguf"
             if backend == "openai_compatible":
@@ -838,7 +1065,14 @@ class EmbeddedModelManager:
                         f"Invalid OpenAI-compatible api_base_url: '{base_url}'. Must start with http:// or https://."
                     )
                 self._config = config
+                self._arch = "openai_compatible"
+                self._handler_name = "http"
                 self.load_count += 1
+                self._vlm_log(
+                    f"Configured OpenAI-compatible backend '{base_url}' "
+                    f"(model='{config.api_model or 'local-model'}', ctx={config.context_size}, "
+                    f"timeout={float(getattr(config, 'request_timeout', 120.0)):.0f}s)."
+                )
                 return
 
             meta = read_gguf_metadata(config.model_path)
@@ -846,6 +1080,7 @@ class EmbeddedModelManager:
             has_chat_template = bool(meta.get("has_chat_template", False))
 
             if unload_comfy_models:
+                self._vlm_log("Evicting ComfyUI models from VRAM before VLM load...")
                 release_comfy_vram()
 
             if backend == "llama_server":
@@ -863,6 +1098,9 @@ class EmbeddedModelManager:
                     find_llama_server_binary(getattr(config, "llama_server_path", ""))
                     or getattr(config, "auto_download_llama_server", False)
                 ):
+                    self._vlm_log(
+                        f"llama-cpp-python unavailable ({exc}); falling back to managed llama-server..."
+                    )
                     self._start_llama_server(config, arch)
                     return
                 raise EmbeddedLlamaError(
@@ -872,10 +1110,21 @@ class EmbeddedModelManager:
                 ) from exc
 
             handler: Any = None
+            handler_name = "text-only"
             has_mmproj = bool((config.mmproj_path or "").strip())
+            n_batch = max(1, int(getattr(config, "n_batch", 512)))
+            kv_type = str(getattr(config, "kv_cache_type", "f16") or "f16").lower()
+            mmproj_name = os.path.basename(config.mmproj_path) if has_mmproj else "none"
+            self._vlm_log(
+                f"Loading '{os.path.basename(config.model_path)}' "
+                f"(arch='{arch or 'unknown'}', backend='{backend}', ctx={config.context_size}, "
+                f"kv={kv_type}, batch={n_batch}, ngl={config.gpu_layers}, threads={config.threads}, "
+                f"fa={'on' if config.flash_attention else 'off'}, mmproj='{mmproj_name}' "
+                f"[{'GPU' if config.mmproj_on_gpu else 'CPU'}])..."
+            )
             try:
                 if has_mmproj:
-                    handler, _handler_name = _create_mtmd_chat_handler(
+                    handler, handler_name = _create_mtmd_chat_handler(
                         mmproj_path=config.mmproj_path,
                         arch=arch,
                         has_chat_template=has_chat_template,
@@ -884,7 +1133,6 @@ class EmbeddedModelManager:
                         verbose=False,
                     )
 
-                n_batch = max(1, int(getattr(config, "n_batch", 512)))
                 llama_kwargs: dict[str, Any] = {
                     "model_path": config.model_path,
                     "n_ctx": config.context_size,
@@ -900,7 +1148,6 @@ class EmbeddedModelManager:
                 if handler is not None:
                     llama_kwargs["chat_handler"] = handler
 
-                kv_type = str(getattr(config, "kv_cache_type", "f16") or "f16").lower()
                 if kv_type in ("q8_0", "q4_0"):
                     ggml_const = getattr(
                         llama_cpp,
@@ -943,6 +1190,9 @@ class EmbeddedModelManager:
                     find_llama_server_binary(getattr(config, "llama_server_path", ""))
                     or getattr(config, "auto_download_llama_server", False)
                 ):
+                    self._vlm_log(
+                        f"In-process load failed ({exc}); falling back to managed llama-server..."
+                    )
                     try:
                         self._start_llama_server(config, arch)
                         return
@@ -962,9 +1212,20 @@ class EmbeddedModelManager:
 
             self._model = model
             self._handler = handler
+            self._handler_name = handler_name
+            self._arch = arch
             self._cache = ram_cache
             self._config = config
             self.load_count += 1
+            prefix_str = (
+                f"on ({max(16, int(getattr(config, 'prefix_cache_mb', 256)))}MB)"
+                if ram_cache is not None
+                else "off"
+            )
+            self._vlm_log(
+                f"Model ready in {time.perf_counter() - t_load_start:.2f}s "
+                f"(handler={handler_name}, prefix_cache={prefix_str})."
+            )
 
     def _invoke_local_completion(
         self,
@@ -1141,6 +1402,11 @@ class EmbeddedModelManager:
             else:
                 attempts.append(variant)
 
+        timeout_s = float(getattr(cfg, "request_timeout", 300.0))
+        stderr_suffix = ""
+        if self._server_proc is not None and self._server_stderr_tail:
+            stderr_suffix = "\nllama-server stderr:\n" + "\n".join(list(self._server_stderr_tail)[-10:])
+
         last_exc: Exception | None = None
         for payload in attempts:
             req = urllib.request.Request(
@@ -1150,25 +1416,55 @@ class EmbeddedModelManager:
                 method="POST",
             )
             try:
-                with urllib.request.urlopen(req, timeout=float(getattr(cfg, "request_timeout", 120.0))) as resp:
-                    if not stream:
-                        raw_body = resp.read().decode("utf-8", errors="replace")
+                t_req_start = time.perf_counter()
+                with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                    backend_kind = "llama_server" if self._server_proc is not None else "openai_compatible"
+
+                    def _parse_non_stream_json(raw_body: str) -> str:
                         parsed = json.loads(raw_body)
-                        msg_obj = parsed["choices"][0]["message"]
+                        choice0 = (parsed.get("choices") or [{}])[0]
+                        msg_obj = choice0.get("message") or {}
+                        reasoning_str = msg_obj.get("reasoning_content") or ""
                         content = msg_obj.get("content")
-                        if not content and msg_obj.get("reasoning_content") and self._server_proc is not None:
-                            content = msg_obj.get("reasoning_content")
+                        if not content and reasoning_str and self._server_proc is not None:
+                            content = reasoning_str
                         text = content if isinstance(content, str) else str(content or "")
+                        self.last_stats = {
+                            "backend": backend_kind,
+                            "usage": parsed.get("usage") if isinstance(parsed.get("usage"), dict) else {},
+                            "timings": parsed.get("timings") if isinstance(parsed.get("timings"), dict) else {},
+                            "finish_reason": choice0.get("finish_reason"),
+                            "reasoning_chars": len(reasoning_str) if isinstance(reasoning_str, str) else 0,
+                            "content_chars": len(text),
+                        }
                         if on_token and text:
                             on_token(text)
                         return text
+
+                    if not stream or not hasattr(resp, "__iter__"):
+                        return _parse_non_stream_json(resp.read().decode("utf-8", errors="replace"))
+
                     chunks: list[str] = []
                     reasoning_chunks: list[str] = []
+                    chunk_count = 0
+                    t_first_token: float | None = None
+                    usage_obj: dict[str, Any] = {}
+                    timings_obj: dict[str, Any] = {}
+                    finish_reason: Any = None
+                    saw_non_empty = False
                     for raw_line in resp:
                         if stop_event is not None and stop_event.is_set():
                             break
                         line = raw_line.decode("utf-8", errors="replace").strip()
-                        if not line or not line.startswith("data:"):
+                        if not line:
+                            continue
+                        if not saw_non_empty:
+                            saw_non_empty = True
+                            if line.startswith("{"):
+                                rest = b"".join(resp)
+                                full_body = (raw_line + rest).decode("utf-8", errors="replace")
+                                return _parse_non_stream_json(full_body)
+                        if not line.startswith("data:"):
                             continue
                         data_str = line[5:].strip()
                         if data_str == "[DONE]":
@@ -1177,40 +1473,134 @@ class EmbeddedModelManager:
                             evt = json.loads(data_str)
                         except json.JSONDecodeError:
                             continue
+                        if isinstance(evt.get("usage"), dict):
+                            usage_obj = evt["usage"]
+                        if isinstance(evt.get("timings"), dict):
+                            timings_obj = evt["timings"]
                         choices = evt.get("choices") or []
                         if not choices:
                             continue
+                        if choices[0].get("finish_reason"):
+                            finish_reason = choices[0].get("finish_reason")
                         delta_obj = choices[0].get("delta") or choices[0].get("message") or {}
                         delta_text = delta_obj.get("content") or ""
                         if delta_text:
+                            if t_first_token is None:
+                                t_first_token = time.perf_counter()
+                            chunk_count += 1
                             chunks.append(delta_text)
                             if on_token is not None:
                                 on_token(delta_text)
                         else:
                             delta_reasoning = delta_obj.get("reasoning_content") or ""
                             if delta_reasoning:
+                                if t_first_token is None:
+                                    t_first_token = time.perf_counter()
+                                chunk_count += 1
                                 reasoning_chunks.append(delta_reasoning)
-                    if not chunks and reasoning_chunks and self._server_proc is not None:
-                        return "".join(reasoning_chunks)
-                    return "".join(chunks)
+                    out_text = (
+                        "".join(reasoning_chunks)
+                        if not chunks and reasoning_chunks and self._server_proc is not None
+                        else "".join(chunks)
+                    )
+                    self.last_stats = {
+                        "backend": backend_kind,
+                        "usage": usage_obj,
+                        "timings": timings_obj,
+                        "finish_reason": finish_reason,
+                        "reasoning_chars": sum(len(x) for x in reasoning_chunks),
+                        "content_chars": len(out_text),
+                        "chunk_count": chunk_count,
+                        "ttft_s": (t_first_token - t_req_start) if t_first_token is not None else None,
+                    }
+                    return out_text
             except urllib.error.HTTPError as http_exc:
                 err_body = ""
                 try:
                     err_body = http_exc.read().decode("utf-8", errors="replace")
                 except Exception:
                     pass
+                cur_stderr = (
+                    "\nllama-server stderr:\n" + "\n".join(list(self._server_stderr_tail)[-10:])
+                    if self._server_proc is not None and self._server_stderr_tail
+                    else stderr_suffix
+                )
                 last_exc = EmbeddedLlamaError(
-                    f"OpenAI-compatible endpoint returned HTTP {http_exc.code}: {err_body or http_exc.reason}"
+                    f"OpenAI-compatible endpoint returned HTTP {http_exc.code}: {err_body or http_exc.reason}{cur_stderr}"
                 )
                 if http_exc.code in (400, 422) and payload is not attempts[-1]:
                     continue
                 raise last_exc from http_exc
             except Exception as exc:
-                raise EmbeddedLlamaError(f"OpenAI-compatible request failed: {exc}") from exc
+                cur_stderr = (
+                    "\nllama-server stderr:\n" + "\n".join(list(self._server_stderr_tail)[-10:])
+                    if self._server_proc is not None and self._server_stderr_tail
+                    else stderr_suffix
+                )
+                is_timeout = isinstance(exc, (TimeoutError, socket.timeout)) or ("timed out" in str(exc).lower())
+                timeout_hint = (
+                    f" (idle timeout={timeout_s:.0f}s; raise request_timeout on GGUF VLM Loader or reduce max_image_dimension/max_tokens)"
+                    if is_timeout
+                    else ""
+                )
+                raise EmbeddedLlamaError(
+                    f"OpenAI-compatible request failed: {exc}{timeout_hint}{cur_stderr}"
+                ) from exc
 
         if last_exc is not None:
             raise last_exc
         raise EmbeddedLlamaError("OpenAI-compatible request failed with no response.")
+
+    def _guard_local_kv_budget(self, messages: list[dict[str, Any]], max_tokens: int) -> int:
+        if self._model is None or self._config is None or _count_message_images(messages) <= 0:
+            return int(max_tokens)
+        n_ctx = int(getattr(self._config, "context_size", 0) or 0)
+        if n_ctx <= 0:
+            return int(max_tokens)
+        est_text, est_img = _estimate_prompt_kv_tokens(
+            messages,
+            image_min_tokens=int(getattr(self._config, "image_min_tokens", -1)),
+            arch=self._arch,
+        )
+        est_prefill = est_text + est_img
+        safety_margin = 128
+        available_gen = n_ctx - est_prefill - safety_margin
+        if available_gen < int(max_tokens):
+            if available_gen >= 64:
+                eff_max = available_gen
+                self._vlm_log(
+                    f"Warning: estimated prefill uses ~{est_prefill} KV tokens (~{est_text} text + ~{est_img} vision) "
+                    f"out of context_size={n_ctx}; clamping max_tokens from {int(max_tokens)} to {eff_max} "
+                    f"to avoid M-RoPE KV exhaustion.",
+                    force=True,
+                )
+                return eff_max
+            eff_max = max(64, min(int(max_tokens), max(64, n_ctx // 4)))
+            self._vlm_log(
+                f"Warning: context_size={n_ctx} is tight for estimated prefill (~{est_prefill} KV tokens: "
+                f"~{est_text} text + ~{est_img} vision); clamping max_tokens to {eff_max}. "
+                f"Raise context_size or lower max_image_dimension if decode fails.",
+                force=True,
+            )
+            return eff_max
+        return int(max_tokens)
+
+    def _handle_local_kv_error(self, exc: Exception, eff_max_tokens: int) -> None:
+        if _is_kv_cache_exhausted_error(exc):
+            reset_fn = getattr(self._model, "reset", None)
+            if callable(reset_fn):
+                try:
+                    reset_fn()
+                except Exception:
+                    pass
+            n_ctx_val = getattr(self._config, "context_size", "unknown")
+            raise EmbeddedLlamaError(
+                f"KV cache exhausted during multimodal inference (context_size={n_ctx_val}, "
+                f"max_tokens={eff_max_tokens}). On M-RoPE/Qwen-VL models, high-resolution images use "
+                f"thousands of physical KV cells that are not counted in Python's token budget. "
+                f"Increase context_size, reduce max_tokens or max_image_dimension, or switch backend "
+                f"to 'llama_server'. Original error: {exc}"
+            ) from exc
 
     def chat(
         self,
@@ -1227,28 +1617,23 @@ class EmbeddedModelManager:
         min_p: float | None = None,
         repeat_penalty: float | None = None,
         presence_penalty: float | None = None,
+        log_label: str = "",
     ) -> str:
         with self._lock:
-            if self._active_openai_url():
-                raw_text = self._chat_openai_compatible(
-                    messages,
-                    max_tokens=max_tokens,
-                    temperature=temperature,
-                    top_p=top_p,
-                    top_k=top_k,
-                    seed=seed,
-                    enable_thinking=enable_thinking,
-                    response_format=response_format,
-                    stream=False,
-                    min_p=min_p,
-                    repeat_penalty=repeat_penalty,
-                    presence_penalty=presence_penalty,
-                )
-            else:
-                if self._model is None:
-                    raise EmbeddedLlamaError("The embedded model is not loaded.")
-                try:
-                    result = self._invoke_local_completion(
+            t0 = time.perf_counter()
+            self.last_stats = {}
+            n_imgs = _count_message_images(messages)
+            prompt_chars = _count_message_text_chars(messages)
+            mode_desc = f"vision ({n_imgs} img)" if n_imgs > 0 else "text-only"
+            label_part = f" [{log_label}]" if log_label else ""
+            self._vlm_log(
+                f"Generating{label_part} | {mode_desc} | thinking={'ON' if enable_thinking else 'OFF'} | "
+                f"max_tokens={max_tokens}, temp={temperature}, top_p={top_p}, top_k={top_k}, seed={seed} | "
+                f"prompt={prompt_chars} chars..."
+            )
+            try:
+                if self._active_openai_url():
+                    raw_text = self._chat_openai_compatible(
                         messages,
                         max_tokens=max_tokens,
                         temperature=temperature,
@@ -1257,22 +1642,65 @@ class EmbeddedModelManager:
                         seed=seed,
                         enable_thinking=enable_thinking,
                         response_format=response_format,
-                        stream=False,
+                        stream=(self._server_proc is not None),
                         min_p=min_p,
                         repeat_penalty=repeat_penalty,
                         presence_penalty=presence_penalty,
                     )
-                    content = result["choices"][0]["message"]["content"]
-                    raw_text = content if isinstance(content, str) else str(content)
-                except EmbeddedLlamaError:
-                    raise
-                except Exception as exc:
-                    raise EmbeddedLlamaError(f"Multimodal inference failed: {exc}") from exc
+                else:
+                    if self._model is None:
+                        raise EmbeddedLlamaError("The embedded model is not loaded.")
+                    eff_max_tokens = self._guard_local_kv_budget(messages, max_tokens)
+                    try:
+                        result = self._invoke_local_completion(
+                            messages,
+                            max_tokens=eff_max_tokens,
+                            temperature=temperature,
+                            top_p=top_p,
+                            top_k=top_k,
+                            seed=seed,
+                            enable_thinking=enable_thinking,
+                            response_format=response_format,
+                            stream=False,
+                            min_p=min_p,
+                            repeat_penalty=repeat_penalty,
+                            presence_penalty=presence_penalty,
+                        )
+                        choice0 = (result.get("choices") or [{}])[0] if isinstance(result, dict) else {}
+                        msg_obj = choice0.get("message") or {}
+                        content = msg_obj.get("content")
+                        raw_text = content if isinstance(content, str) else str(content)
+                        self.last_stats = {
+                            "backend": "in_process_gguf",
+                            "usage": result.get("usage") if isinstance(result, dict) and isinstance(result.get("usage"), dict) else {},
+                            "finish_reason": choice0.get("finish_reason"),
+                            "perf": _extract_local_perf(self._model),
+                        }
+                    except EmbeddedLlamaError:
+                        raise
+                    except Exception as exc:
+                        self._handle_local_kv_error(exc, eff_max_tokens)
+                        raise EmbeddedLlamaError(f"Multimodal inference failed: {exc}") from exc
+            except Exception as exc:
+                self._vlm_log(f"Failed{label_part} after {time.perf_counter() - t0:.2f}s: {exc}")
+                raise
 
             text = raw_text.strip()
-            if strip_thinking:
-                return strip_thinking_tags(text)
-            return text
+            final_text = strip_thinking_tags(text) if strip_thinking else text
+            elapsed_s = time.perf_counter() - t0
+            self.last_stats["elapsed_s"] = elapsed_s
+            self.last_stats["raw_chars"] = len(text)
+            self.last_stats["out_chars"] = len(final_text)
+            self._vlm_log(
+                _format_vlm_stats_line(
+                    self.last_stats,
+                    elapsed_s=elapsed_s,
+                    raw_chars=len(text),
+                    out_chars=len(final_text),
+                    stripped_thinking=(strip_thinking and len(final_text) < len(text)),
+                )
+            )
+            return final_text
 
     def chat_stream(
         self,
@@ -1291,103 +1719,164 @@ class EmbeddedModelManager:
         min_p: float | None = None,
         repeat_penalty: float | None = None,
         presence_penalty: float | None = None,
+        log_label: str = "",
     ) -> str:
         """
         Streams completion tokens through `on_token(delta)` and honors `stop_event`
         between chunks. Falls back cleanly to non-streaming completion if unsupported.
         """
         with self._lock:
-            if self._active_openai_url():
-                raw_text = self._chat_openai_compatible(
-                    messages,
-                    max_tokens=max_tokens,
-                    temperature=temperature,
-                    top_p=top_p,
-                    top_k=top_k,
-                    seed=seed,
-                    enable_thinking=enable_thinking,
-                    response_format=response_format,
-                    stream=True,
-                    on_token=on_token,
-                    stop_event=stop_event,
-                    min_p=min_p,
-                    repeat_penalty=repeat_penalty,
-                    presence_penalty=presence_penalty,
-                )
-                text = raw_text.strip()
-                return strip_thinking_tags(text) if strip_thinking else text
-
-            if self._model is None:
-                raise EmbeddedLlamaError("The embedded model is not loaded.")
-
+            t0 = time.perf_counter()
+            self.last_stats = {}
+            n_imgs = _count_message_images(messages)
+            prompt_chars = _count_message_text_chars(messages)
+            mode_desc = f"vision ({n_imgs} img)" if n_imgs > 0 else "text-only"
+            label_part = f" [{log_label}]" if log_label else ""
+            self._vlm_log(
+                f"Streaming{label_part} | {mode_desc} | thinking={'ON' if enable_thinking else 'OFF'} | "
+                f"max_tokens={max_tokens}, temp={temperature}, top_p={top_p}, top_k={top_k}, seed={seed} | "
+                f"prompt={prompt_chars} chars..."
+            )
+            logged_via_fallback = False
             try:
-                result = self._invoke_local_completion(
-                    messages,
-                    max_tokens=max_tokens,
-                    temperature=temperature,
-                    top_p=top_p,
-                    top_k=top_k,
-                    seed=seed,
-                    enable_thinking=enable_thinking,
-                    response_format=response_format,
-                    stream=True,
-                    min_p=min_p,
-                    repeat_penalty=repeat_penalty,
-                    presence_penalty=presence_penalty,
-                )
-                if isinstance(result, dict):
-                    content = result["choices"][0]["message"]["content"]
-                    raw_text = content if isinstance(content, str) else str(content)
-                    if on_token is not None and raw_text:
-                        on_token(raw_text)
+                if self._active_openai_url():
+                    raw_text = self._chat_openai_compatible(
+                        messages,
+                        max_tokens=max_tokens,
+                        temperature=temperature,
+                        top_p=top_p,
+                        top_k=top_k,
+                        seed=seed,
+                        enable_thinking=enable_thinking,
+                        response_format=response_format,
+                        stream=True,
+                        on_token=on_token,
+                        stop_event=stop_event,
+                        min_p=min_p,
+                        repeat_penalty=repeat_penalty,
+                        presence_penalty=presence_penalty,
+                    )
                 else:
-                    chunks: list[str] = []
+                    if self._model is None:
+                        raise EmbeddedLlamaError("The embedded model is not loaded.")
+
+                    eff_max_tokens = self._guard_local_kv_budget(messages, max_tokens)
                     try:
-                        for chunk in result:
-                            if stop_event is not None and stop_event.is_set():
-                                break
-                            if isinstance(chunk, dict):
-                                choices = chunk.get("choices") or []
-                                if not choices:
-                                    continue
-                                delta_obj = choices[0].get("delta") or choices[0].get("message") or {}
-                                delta_text = delta_obj.get("content") or ""
-                                if delta_text:
-                                    chunks.append(delta_text)
-                                    if on_token is not None:
-                                        on_token(delta_text)
-                    finally:
-                        close_fn = getattr(result, "close", None)
-                        if callable(close_fn):
+                        result = self._invoke_local_completion(
+                            messages,
+                            max_tokens=eff_max_tokens,
+                            temperature=temperature,
+                            top_p=top_p,
+                            top_k=top_k,
+                            seed=seed,
+                            enable_thinking=enable_thinking,
+                            response_format=response_format,
+                            stream=True,
+                            min_p=min_p,
+                            repeat_penalty=repeat_penalty,
+                            presence_penalty=presence_penalty,
+                        )
+                        if isinstance(result, dict):
+                            choice0 = (result.get("choices") or [{}])[0]
+                            content = (choice0.get("message") or {}).get("content")
+                            raw_text = content if isinstance(content, str) else str(content)
+                            self.last_stats = {
+                                "backend": "in_process_gguf",
+                                "usage": result.get("usage") if isinstance(result.get("usage"), dict) else {},
+                                "finish_reason": choice0.get("finish_reason"),
+                                "perf": _extract_local_perf(self._model),
+                            }
+                            if on_token is not None and raw_text:
+                                on_token(raw_text)
+                        else:
+                            chunks: list[str] = []
+                            chunk_count = 0
+                            t_first_token: float | None = None
+                            usage_obj: dict[str, Any] = {}
+                            finish_reason: Any = None
                             try:
-                                close_fn()
-                            except Exception:
-                                pass
-                    raw_text = "".join(chunks)
-            except TypeError:
-                raw_text = self.chat(
-                    messages,
-                    max_tokens=max_tokens,
-                    temperature=temperature,
-                    top_p=top_p,
-                    top_k=top_k,
-                    seed=seed,
-                    enable_thinking=enable_thinking,
-                    response_format=response_format,
-                    strip_thinking=False,
-                    min_p=min_p,
-                    repeat_penalty=repeat_penalty,
-                    presence_penalty=presence_penalty,
-                )
-                if on_token is not None and raw_text:
-                    on_token(raw_text)
-            except EmbeddedLlamaError:
-                raise
+                                for chunk in result:
+                                    if stop_event is not None and stop_event.is_set():
+                                        break
+                                    if isinstance(chunk, dict):
+                                        if isinstance(chunk.get("usage"), dict):
+                                            usage_obj = chunk["usage"]
+                                        choices = chunk.get("choices") or []
+                                        if not choices:
+                                            continue
+                                        if choices[0].get("finish_reason"):
+                                            finish_reason = choices[0].get("finish_reason")
+                                        delta_obj = choices[0].get("delta") or choices[0].get("message") or {}
+                                        delta_text = delta_obj.get("content") or ""
+                                        if delta_text:
+                                            if t_first_token is None:
+                                                t_first_token = time.perf_counter()
+                                            chunk_count += 1
+                                            chunks.append(delta_text)
+                                            if on_token is not None:
+                                                on_token(delta_text)
+                            finally:
+                                close_fn = getattr(result, "close", None)
+                                if callable(close_fn):
+                                    try:
+                                        close_fn()
+                                    except Exception:
+                                        pass
+                            raw_text = "".join(chunks)
+                            self.last_stats = {
+                                "backend": "in_process_gguf",
+                                "usage": usage_obj,
+                                "finish_reason": finish_reason,
+                                "perf": _extract_local_perf(self._model),
+                                "chunk_count": chunk_count,
+                                "ttft_s": (t_first_token - t0) if t_first_token is not None else None,
+                            }
+                    except TypeError:
+                        logged_via_fallback = True
+                        raw_text = self.chat(
+                            messages,
+                            max_tokens=eff_max_tokens,
+                            temperature=temperature,
+                            top_p=top_p,
+                            top_k=top_k,
+                            seed=seed,
+                            enable_thinking=enable_thinking,
+                            response_format=response_format,
+                            strip_thinking=False,
+                            min_p=min_p,
+                            repeat_penalty=repeat_penalty,
+                            presence_penalty=presence_penalty,
+                            log_label=log_label,
+                        )
+                        if on_token is not None and raw_text:
+                            on_token(raw_text)
+                    except EmbeddedLlamaError:
+                        raise
+                    except Exception as exc:
+                        self._handle_local_kv_error(exc, eff_max_tokens)
+                        raise EmbeddedLlamaError(f"Multimodal streaming inference failed: {exc}") from exc
             except Exception as exc:
-                raise EmbeddedLlamaError(f"Multimodal streaming inference failed: {exc}") from exc
+                if not logged_via_fallback:
+                    self._vlm_log(f"Stream failed{label_part} after {time.perf_counter() - t0:.2f}s: {exc}")
+                raise
 
             text = raw_text.strip()
-            return strip_thinking_tags(text) if strip_thinking else text
+            final_text = strip_thinking_tags(text) if strip_thinking else text
+            if not logged_via_fallback:
+                elapsed_s = time.perf_counter() - t0
+                self.last_stats["elapsed_s"] = elapsed_s
+                self.last_stats["raw_chars"] = len(text)
+                self.last_stats["out_chars"] = len(final_text)
+                self._vlm_log(
+                    _format_vlm_stats_line(
+                        self.last_stats,
+                        elapsed_s=elapsed_s,
+                        raw_chars=len(text),
+                        out_chars=len(final_text),
+                        stripped_thinking=(strip_thinking and len(final_text) < len(text)),
+                    )
+                )
+            return final_text
 
     def chat_batch(
         self,
@@ -1443,13 +1932,18 @@ class EmbeddedModelManager:
 
     def unload(self) -> None:
         with self._lock:
+            if self._model is not None or self._server_proc is not None:
+                self._vlm_log(f"Unloading '{self._model_display_name()}' and releasing VRAM...")
             self._stop_server_process()
             model = self._model
             handler = self._handler
             self._model = None
             self._handler = None
+            self._handler_name = ""
+            self._arch = ""
             self._cache = None
             self._config = None
+            self._verbose_cli = False
             if model is not None:
                 try:
                     model.close()

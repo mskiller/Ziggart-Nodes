@@ -14,7 +14,7 @@ import re
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -326,8 +326,11 @@ def _resolve_vlm_node_config(
     llama_server_path: str = "",
     auto_download_llama_server: bool = False,
     image_min_tokens: int = -1,
+    verbose_cli: bool = False,
 ) -> ModelConfig:
     if isinstance(vlm_config, ModelConfig):
+        if verbose_cli and not getattr(vlm_config, "verbose_cli", False):
+            return replace(vlm_config, verbose_cli=True)
         return vlm_config
     model_path = _resolve_gguf(model, model_path_override, "model GGUF")
     projector_path = _resolve_gguf(
@@ -355,6 +358,7 @@ def _resolve_vlm_node_config(
         llama_server_path=(llama_server_path or "").strip(),
         auto_download_llama_server=bool(auto_download_llama_server),
         image_min_tokens=int(image_min_tokens),
+        verbose_cli=bool(verbose_cli),
     )
 
 
@@ -564,6 +568,13 @@ class GGUFVisionPrompt:
                         "tooltip": "Optional 1-wire bundle from GGUF Vision Prompt Templates (Krea2) applying system_prompt, prompt, enable_thinking, sampling parameters, penalties, max_tokens, and context_size."
                     },
                 ),
+                "verbose_cli": (
+                    "BOOLEAN",
+                    {
+                        "default": False,
+                        "tooltip": "Print live VLM lifecycle stages (load, prefill, thinking/generation, unload) and performance stats (tok/s, token counts, timings) to the ComfyUI console.",
+                    },
+                ),
             },
         }
 
@@ -608,6 +619,7 @@ class GGUFVisionPrompt:
         repeat_penalty=-1.0,
         presence_penalty=-1.0,
         prompt_bundle=None,
+        verbose_cli=False,
     ):
         if isinstance(prompt_bundle, dict):
             if "system_prompt" in prompt_bundle:
@@ -632,6 +644,15 @@ class GGUFVisionPrompt:
                 max_tokens = int(prompt_bundle["max_tokens"])
             if vlm_config is None and "context_size" in prompt_bundle:
                 context_size = int(prompt_bundle["context_size"])
+            elif isinstance(vlm_config, ModelConfig) and "context_size" in prompt_bundle:
+                bundle_ctx = int(prompt_bundle["context_size"])
+                if int(vlm_config.context_size) < bundle_ctx:
+                    print(
+                        f"[Ziggart VLM] Warning: connected GGUF VLM Loader uses context_size={vlm_config.context_size}, "
+                        f"which is smaller than the prompt bundle's recommended context_size={bundle_ctx}. "
+                        "Raise context_size on GGUF VLM Loader if long vision/thinking passes hit KV limits.",
+                        flush=True,
+                    )
 
         eff_top_p = 0.9 if float(top_p) < 0.0 else float(top_p)
         eff_top_k = 40 if int(top_k) < 0 else int(top_k)
@@ -651,6 +672,7 @@ class GGUFVisionPrompt:
             mmproj_on_gpu=mmproj_on_gpu,
             vlm_config=vlm_config,
             allow_empty_mmproj=True,
+            verbose_cli=bool(verbose_cli),
         )
         is_text_only = (image is None) or (
             not config.mmproj_path
@@ -956,6 +978,23 @@ class ZiggartGGUFVLMLoader:
                         "tooltip": "-1 = model default; set 1024 for higher Qwen-VL / Ornith grounding accuracy.",
                     },
                 ),
+                "verbose_cli": (
+                    "BOOLEAN",
+                    {
+                        "default": False,
+                        "tooltip": "Print live VLM lifecycle stages (load, reuse, generation, unload) and performance stats (tok/s, token counts, timings) to the ComfyUI console for all connected VLM nodes.",
+                    },
+                ),
+                "request_timeout": (
+                    "FLOAT",
+                    {
+                        "default": 300.0,
+                        "min": 10.0,
+                        "max": 3600.0,
+                        "step": 10.0,
+                        "tooltip": "Idle/startup timeout in seconds for managed llama-server requests (per-token idle timeout when streaming).",
+                    },
+                ),
             },
         }
 
@@ -978,6 +1017,8 @@ class ZiggartGGUFVLMLoader:
         llama_server_path: str = "",
         auto_download_llama_server: bool = True,
         image_min_tokens: int = -1,
+        verbose_cli: bool = False,
+        request_timeout: float = 300.0,
     ) -> tuple[ModelConfig]:
         model_path = _resolve_gguf(model, model_path_override, "model GGUF")
         projector_path = _resolve_gguf(
@@ -1000,6 +1041,8 @@ class ZiggartGGUFVLMLoader:
                 llama_server_path=(llama_server_path or "").strip(),
                 auto_download_llama_server=bool(auto_download_llama_server),
                 image_min_tokens=int(image_min_tokens),
+                verbose_cli=bool(verbose_cli),
+                request_timeout=float(request_timeout),
             ),
         )
 
@@ -1039,7 +1082,14 @@ class ZiggartOpenAIVLMLoader:
             },
             "optional": {
                 "api_key": ("STRING", {"default": ""}),
-                "request_timeout": ("FLOAT", {"default": 120.0, "min": 5.0, "max": 600.0, "step": 5.0}),
+                "request_timeout": ("FLOAT", {"default": 120.0, "min": 5.0, "max": 3600.0, "step": 5.0}),
+                "verbose_cli": (
+                    "BOOLEAN",
+                    {
+                        "default": False,
+                        "tooltip": "Print live VLM request stages and performance stats (tok/s, token counts, timings) to the ComfyUI console for all connected VLM nodes.",
+                    },
+                ),
             },
         }
 
@@ -1050,6 +1100,7 @@ class ZiggartOpenAIVLMLoader:
         context_size: int = 8192,
         api_key: str = "",
         request_timeout: float = 120.0,
+        verbose_cli: bool = False,
     ) -> tuple[ModelConfig]:
         cleaned_url = (api_base_url or "").strip().rstrip("/")
         if not cleaned_url.startswith(("http://", "https://")):
@@ -1064,6 +1115,7 @@ class ZiggartOpenAIVLMLoader:
                 api_model=(model_name or "local-vlm").strip(),
                 context_size=int(context_size),
                 request_timeout=float(request_timeout),
+                verbose_cli=bool(verbose_cli),
             ),
         )
 
