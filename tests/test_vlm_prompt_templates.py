@@ -61,12 +61,49 @@ class VLMPromptTemplatesTests(unittest.TestCase):
         self.assertEqual(dropdown_choices, EXPECTED_MODELS)
         self.assertEqual(
             vlm_prompt_templates.ZiggartGGUFVisionPromptTemplates.RETURN_TYPES,
-            ("STRING", "STRING", "BOOLEAN"),
+            (
+                "STRING",
+                "STRING",
+                "BOOLEAN",
+                "FLOAT",
+                "FLOAT",
+                "INT",
+                "FLOAT",
+                "FLOAT",
+                "FLOAT",
+                "INT",
+                "INT",
+                "ZIGGART_VLM_PROMPT_BUNDLE",
+            ),
         )
         self.assertEqual(
             vlm_prompt_templates.ZiggartGGUFVisionPromptTemplates.RETURN_NAMES,
-            ("system_prompt", "user_prompt", "enable_thinking"),
+            (
+                "system_prompt",
+                "user_prompt",
+                "enable_thinking",
+                "temperature",
+                "top_p",
+                "top_k",
+                "min_p",
+                "repeat_penalty",
+                "presence_penalty",
+                "max_tokens",
+                "context_size",
+                "prompt_bundle",
+            ),
         )
+        for req_key in (
+            "temperature",
+            "top_p",
+            "top_k",
+            "min_p",
+            "repeat_penalty",
+            "presence_penalty",
+            "max_tokens",
+            "context_size",
+        ):
+            self.assertIn(req_key, input_types["required"])
 
     def test_every_model_mode_and_detail_level_generates_valid_krea2_prompts(self):
         for model_name in EXPECTED_MODELS:
@@ -99,6 +136,27 @@ class VLMPromptTemplatesTests(unittest.TestCase):
                 self.assertFalse(flag_off)
                 self.assertEqual(flag_on, native_think)
 
+            samp_off = vlm_prompt_templates.get_vlm_sampling_defaults(model_name, thinking_mode=False)
+            samp_on = vlm_prompt_templates.get_vlm_sampling_defaults(model_name, thinking_mode=True)
+            expected_keys = {
+                "temperature",
+                "top_p",
+                "top_k",
+                "min_p",
+                "repeat_penalty",
+                "presence_penalty",
+                "max_tokens",
+                "context_size",
+            }
+            self.assertEqual(set(samp_off.keys()), expected_keys)
+            self.assertEqual(set(samp_on.keys()), expected_keys)
+            self.assertGreaterEqual(samp_on["max_tokens"], samp_off["max_tokens"])
+            self.assertGreaterEqual(samp_on["context_size"], samp_off["context_size"])
+            self.assertGreater(samp_off["temperature"], 0.0)
+            self.assertGreater(samp_on["temperature"], 0.0)
+            self.assertGreaterEqual(samp_off["top_k"], 0)
+            self.assertGreaterEqual(samp_on["top_k"], 0)
+
     def test_model_specific_invariants(self):
         # Ornith-1.5-9B uses /nothink only in non-thinking mode
         ornith_off_sys, _, ornith_off_flag = vlm_prompt_templates.get_vlm_prompt_template(
@@ -130,7 +188,7 @@ class VLMPromptTemplatesTests(unittest.TestCase):
             self.assertEqual(ink_flag, mode)
 
         # Non-native-thinking models emit enable_thinking=False even when thinking_mode=True
-        for non_native in ("JoyCaption Beta One", "MiniCPM-V 4.5 (8B)", "Pixtral-12B"):
+        for non_native in ("JoyCaption Beta One", "Pixtral-12B"):
             th_sys, th_user, th_flag = vlm_prompt_templates.get_vlm_prompt_template(
                 non_native, thinking_mode=True
             )
@@ -138,27 +196,85 @@ class VLMPromptTemplatesTests(unittest.TestCase):
             self.assertIn("<think>", th_sys)
             self.assertIn("<think>", th_user)
 
+        # MiniCPM-V 4.5 supports native enable_thinking and uses specific repeat_penalty
+        mc_sys, mc_user, mc_flag = vlm_prompt_templates.get_vlm_prompt_template(
+            "MiniCPM-V 4.5 (8B)", thinking_mode=True
+        )
+        self.assertTrue(mc_flag)
+        self.assertIn("Krea 2", mc_user)
+        self.assertTrue(mc_sys)
+        mc_off = vlm_prompt_templates.get_vlm_sampling_defaults("MiniCPM-V 4.5 (8B)", thinking_mode=False)
+        mc_on = vlm_prompt_templates.get_vlm_sampling_defaults("MiniCPM-V 4.5 (8B)", thinking_mode=True)
+        self.assertEqual(mc_off["top_k"], 100)
+        self.assertEqual(mc_on["top_k"], 100)
+        self.assertEqual(mc_off["repeat_penalty"], 1.03)
+        self.assertEqual(mc_on["repeat_penalty"], 1.2)
+
+        # Verify official sampling values across key model families
+        q35_off = vlm_prompt_templates.get_vlm_sampling_defaults("Qwen3.5-9B", thinking_mode=False)
+        q35_on = vlm_prompt_templates.get_vlm_sampling_defaults("Qwen3.5-9B", thinking_mode=True)
+        self.assertEqual((q35_off["temperature"], q35_off["top_p"], q35_off["top_k"], q35_off["presence_penalty"]), (0.7, 0.8, 20, 1.5))
+        self.assertEqual((q35_on["temperature"], q35_on["top_p"], q35_on["top_k"], q35_on["presence_penalty"]), (1.0, 0.95, 20, 1.5))
+
+        q38_off = vlm_prompt_templates.get_vlm_sampling_defaults("Qwen3.8-27B", thinking_mode=False)
+        q38_on = vlm_prompt_templates.get_vlm_sampling_defaults("Qwen3.8-27B", thinking_mode=True)
+        self.assertEqual(q38_off["presence_penalty"], 1.5)
+        self.assertEqual(q38_on["presence_penalty"], 0.0)
+
+        g4_off = vlm_prompt_templates.get_vlm_sampling_defaults("Gemma-4-12B", thinking_mode=False)
+        g4_on = vlm_prompt_templates.get_vlm_sampling_defaults("Gemma-4-12B", thinking_mode=True)
+        self.assertEqual((g4_off["temperature"], g4_off["top_p"], g4_off["top_k"]), (1.0, 0.95, 64))
+        self.assertEqual((g4_on["temperature"], g4_on["top_p"], g4_on["top_k"]), (1.0, 0.95, 64))
+
+        for glm_name in ("GLM-4.6V-Flash (9B)", "GLM-4.1V-9B-Thinking"):
+            glm_s = vlm_prompt_templates.get_vlm_sampling_defaults(glm_name, thinking_mode=True)
+            self.assertEqual((glm_s["temperature"], glm_s["top_p"], glm_s["top_k"], glm_s["repeat_penalty"]), (0.8, 0.6, 2, 1.1))
+
+        ink_off = vlm_prompt_templates.get_vlm_sampling_defaults("Inkling-2-Mini", thinking_mode=False)
+        self.assertEqual((ink_off["temperature"], ink_off["top_p"], ink_off["top_k"], ink_off["min_p"]), (1.0, 1.0, 0, 0.0))
+
+        min_off = vlm_prompt_templates.get_vlm_sampling_defaults("Ministral-3 (3B / 8B)", thinking_mode=False)
+        min_on = vlm_prompt_templates.get_vlm_sampling_defaults("Ministral-3 (3B / 8B)", thinking_mode=True)
+        self.assertEqual(min_off["temperature"], 0.15)
+        self.assertEqual(min_on["temperature"], 0.7)
+
     def test_node_preserves_manual_edits_falls_back_when_blank_and_appends_extra(self):
         node = vlm_prompt_templates.ZiggartGGUFVisionPromptTemplates()
 
-        # Preserves custom edits
-        out_sys, out_user, out_think = node.build_prompts(
+        # Preserves custom prompt & numeric overrides + populates prompt_bundle
+        res = node.build_prompts(
             model_preset="Gemma-4-12B",
             thinking_mode=True,
             detail_level="detailed",
             system_prompt="My custom system prompt.",
             user_prompt="My custom user prompt.",
+            temperature=0.55,
+            top_p=0.88,
+            top_k=32,
+            min_p=0.05,
+            repeat_penalty=1.08,
+            presence_penalty=0.25,
+            max_tokens=2560,
+            context_size=12288,
             extra_instructions="Focus on warm tungsten rim lighting.",
         )
+        out_sys, out_user, out_think, out_t, out_p, out_k, out_minp, out_rep, out_pres, out_max, out_ctx, bundle = res
         self.assertEqual(out_sys, "My custom system prompt.")
         self.assertEqual(
             out_user,
             "My custom user prompt.\n\nAdditional focus:\nFocus on warm tungsten rim lighting.",
         )
         self.assertTrue(out_think)
+        self.assertEqual((out_t, out_p, out_k, out_minp, out_rep, out_pres, out_max, out_ctx), (0.55, 0.88, 32, 0.05, 1.08, 0.25, 2560, 12288))
+        self.assertEqual(bundle["system_prompt"], out_sys)
+        self.assertEqual(bundle["user_prompt"], out_user)
+        self.assertEqual(bundle["enable_thinking"], out_think)
+        self.assertEqual(bundle["temperature"], 0.55)
+        self.assertEqual(bundle["max_tokens"], 2560)
+        self.assertEqual(bundle["context_size"], 12288)
 
-        # Blank fields fall back to selected preset template
-        fb_sys, fb_user, fb_think = node.build_prompts(
+        # Blank fields & omitted numeric kwargs fall back to selected preset template + sampling defaults
+        fb = node.build_prompts(
             model_preset="Ornith-1.5-9B",
             thinking_mode=False,
             detail_level="short",
@@ -166,12 +282,23 @@ class VLMPromptTemplatesTests(unittest.TestCase):
             user_prompt="",
             extra_instructions="",
         )
+        fb_sys, fb_user, fb_think, fb_t, fb_p, fb_k, fb_minp, fb_rep, fb_pres, fb_max, fb_ctx, fb_bundle = fb
         exp_sys, exp_user, exp_think = vlm_prompt_templates.get_vlm_prompt_template(
             "Ornith-1.5-9B", thinking_mode=False, detail_level="short"
         )
+        exp_samp = vlm_prompt_templates.get_vlm_sampling_defaults("Ornith-1.5-9B", thinking_mode=False)
         self.assertEqual(fb_sys, exp_sys)
         self.assertEqual(fb_user, exp_user)
         self.assertEqual(fb_think, exp_think)
+        self.assertEqual(fb_t, exp_samp["temperature"])
+        self.assertEqual(fb_p, exp_samp["top_p"])
+        self.assertEqual(fb_k, exp_samp["top_k"])
+        self.assertEqual(fb_minp, exp_samp["min_p"])
+        self.assertEqual(fb_rep, exp_samp["repeat_penalty"])
+        self.assertEqual(fb_pres, exp_samp["presence_penalty"])
+        self.assertEqual(fb_max, exp_samp["max_tokens"])
+        self.assertEqual(fb_ctx, exp_samp["context_size"])
+        self.assertEqual(fb_bundle["presence_penalty"], 1.5)
 
     def test_payload_is_json_serializable_and_matches_python_helper(self):
         payload = vlm_prompt_templates.build_templates_payload()
@@ -194,6 +321,10 @@ class VLMPromptTemplatesTests(unittest.TestCase):
                     )
                     self.assertEqual(js_sys, py_sys)
                     self.assertEqual(js_user, py_user)
+                    self.assertEqual(
+                        decoded["models"][model_name][mode_key]["sampling"],
+                        vlm_prompt_templates.get_vlm_sampling_defaults(model_name, thinking_mode=mode_bool),
+                    )
 
     def test_registered_in_root_init_mappings(self):
         init_spec = importlib.util.spec_from_file_location(

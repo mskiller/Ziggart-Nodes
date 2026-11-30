@@ -1,10 +1,10 @@
 # Ziggart Nodes — Workflows Exemples (`example_workflows/`)
 
-Ce dossier contient **19 workflows ComfyUI prêts à charger** (`.json`, glisser-déposer directement dans ComfyUI ou accessibles depuis le menu **Workflow -> Browse Templates -> Ziggart-Nodes**) couvrant **l'intégralité des 66 nœuds Ziggart** dans tous leurs modes et cas d'usage.
+Ce dossier contient **20 workflows ComfyUI prêts à charger** (`.json`, glisser-déposer directement dans ComfyUI ou accessibles depuis le menu **Workflow -> Browse Templates -> Ziggart-Nodes**) couvrant **l'intégralité des 67 nœuds Ziggart** dans tous leurs modes et cas d'usage.
 
 ---
 
-## Liste des 19 Workflows et des Usages Couverts
+## Liste des 20 Workflows et des Usages Couverts
 
 ### 1. [`01_Wildcards_3_Ways_and_LoRA_Encode.json`](./01_Wildcards_3_Ways_and_LoRA_Encode.json)
 Tour complet des **5 nœuds de génération par Wildcards** et de leurs différents modes :
@@ -233,6 +233,17 @@ Pipeline de raffinement géométrique haute définition **Direct3D-V3 Latent-Fre
   - Prend en charge `sharp_edges` (Sparse Dual Contouring), le guidage `cfg` / `apg` / `fdg`, `speed_mode` (`lossless` / `fast` / `fastest` / `off`), le transfert de couleurs `transfer_from_coarse` ou `hunyuan3d_paint` séquentiel.
 - **Branche B — `ZiggartDirect3DV3RefineMultiview` (Raffinement Multi-Vues 6 Caméras)** :
   - Fusionne jusqu'à 6 vues (`front`, `back`, `left`, `right`, `top`, `bottom` + masques optionnels) pondérées par les normales des patchs du maillage coarse, avec `multiview_speed = "fast"` (passe inconditionnelle partagée) avant rendu **Turntable 360°** (`Ziggart3DTurntableRenderer` + `Ziggart3DTurntableGifSaver`).
+
+---
+
+### 20. [`20_VLM_Prompt_Templates_Krea2_and_Vision_Pipeline.json`](./20_VLM_Prompt_Templates_Krea2_and_Vision_Pipeline.json)
+Pipeline complet de **Templates Éditables par Modèle VLM pour Krea 2 (`Qwen3-VL-4B` CLIP)** (`Ziggart/LLM`) :
+- **`ZiggartGGUFVisionPromptTemplates` (`GGUF Vision Prompt Templates (Krea2)`)** :
+  - Fournit des prompts système/utilisateur préconstruits et éditables ainsi que les paramètres d'échantillonnage et pénalités officiellement recommandés (`temperature`, `top_p`, `top_k`, `min_p`, `repeat_penalty`, `presence_penalty`, `max_tokens`, `context_size`) pour **19 VLM open-source** (`Qwen3.5-9B/27B`, `Qwen3.8-27B`, `Qwen3-VL`, `Ornith-1.5-9B`, `Gemma-4-E4B/12B/26B-A4B/31B`, `GLM-4.6V-Flash`, `GLM-4.1V-9B-Thinking`, `Inkling-2-Mini`, `JoyCaption Beta One`, `InternVL3.5`, `MiniCPM-V 4.5`, `Ministral-3`, `Pixtral-12B`, `MiMo-VL-7B`, et fallback universel) avec bascule **Thinking / Non-Thinking** et niveau de détail (`short`, `medium`, `detailed`).
+- **Branche A (Câblage 1-Fil `prompt_bundle`, Non-Thinking)** :
+  - `Qwen3.5-9B` (`thinking_mode = False`, `detail_level = "medium"`) relié en 1 seul câble `prompt_bundle` à `ZiggartGGUFVisionPrompt` $\rightarrow$ `ZiggartGGUFVisionPromptChatGate` $\rightarrow$ `CLIPTextEncode` $\rightarrow$ `KSampler` $\rightarrow$ `SaveImage`.
+- **Branche B (Câblage Individuel, Thinking)** :
+  - `Gemma-4-12B` (`thinking_mode = True`, `detail_level = "detailed"`, `extra_instructions`) relié fil par fil à un second `ZiggartGGUFVisionPrompt` avec ses paramètres officiels (`temperature = 1.0`, `top_p = 0.95`, `top_k = 64`, `repeat_penalty = 1.05`, `max_tokens = 4096`).
 
 
 

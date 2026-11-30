@@ -294,7 +294,10 @@
         "",
         "",
         "custom (use system_prompt & prompt)",
-        "medium"
+        "medium",
+        -1.0,
+        -1.0,
+        -1.0
       ],
       "widgets_values_named": {
         "model": "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",
@@ -320,7 +323,12 @@
         "mmproj_on_gpu": true,
         "unload_comfy_models_before": true,
         "model_path_override": "",
-        "mmproj_path_override": ""
+        "mmproj_path_override": "",
+        "caption_preset": "custom (use system_prompt & prompt)",
+        "verbosity": "medium",
+        "min_p": -1.0,
+        "repeat_penalty": -1.0,
+        "presence_penalty": -1.0
       },
       "color": "#223",
       "bgcolor": "#335"
@@ -516,7 +524,10 @@
         "",
         "",
         "custom (use system_prompt & prompt)",
-        "medium"
+        "medium",
+        -1.0,
+        -1.0,
+        -1.0
       ],
       "widgets_values_named": {
         "model": "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",
@@ -542,7 +553,12 @@
         "mmproj_on_gpu": true,
         "unload_comfy_models_before": true,
         "model_path_override": "",
-        "mmproj_path_override": ""
+        "mmproj_path_override": "",
+        "caption_preset": "custom (use system_prompt & prompt)",
+        "verbosity": "medium",
+        "min_p": -1.0,
+        "repeat_penalty": -1.0,
+        "presence_penalty": -1.0
       },
       "color": "#223",
       "bgcolor": "#335"

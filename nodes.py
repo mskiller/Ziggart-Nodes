@@ -300,6 +300,9 @@ class VisionChatSession:
     seed: int = -1
     enable_thinking: bool = False
     source_image_rgb: Any = None
+    min_p: float | None = None
+    repeat_penalty: float | None = None
+    presence_penalty: float | None = None
 
 
 def _resolve_vlm_node_config(
@@ -461,7 +464,7 @@ class GGUFVisionPrompt:
                         "min": -1.0,
                         "max": 1.0,
                         "step": 0.01,
-                        "tooltip": "-1.0 = inherit from vision_session (or default 0.9).",
+                        "tooltip": "-1.0 = default (0.9).",
                     },
                 ),
                 "top_k": (
@@ -470,7 +473,7 @@ class GGUFVisionPrompt:
                         "default": -1,
                         "min": -1,
                         "max": 1000,
-                        "tooltip": "-1 = inherit from vision_session (or default 40).",
+                        "tooltip": "-1 = default (40); 0 = disabled.",
                     },
                 ),
                 "seed": ("INT", {"default": -1, "min": -1, "max": 0x7FFFFFFF}),
@@ -525,6 +528,42 @@ class GGUFVisionPrompt:
                         "tooltip": "Target description length when a caption_preset is active.",
                     },
                 ),
+                "min_p": (
+                    "FLOAT",
+                    {
+                        "default": -1.0,
+                        "min": -1.0,
+                        "max": 1.0,
+                        "step": 0.01,
+                        "tooltip": "-1.0 = backend default; 0.0 = disabled.",
+                    },
+                ),
+                "repeat_penalty": (
+                    "FLOAT",
+                    {
+                        "default": -1.0,
+                        "min": -1.0,
+                        "max": 2.0,
+                        "step": 0.01,
+                        "tooltip": "-1.0 = backend default; 1.0 = disabled (recommended 1.1 for GLM-4V, 1.03-1.20 for MiniCPM-V 4.5).",
+                    },
+                ),
+                "presence_penalty": (
+                    "FLOAT",
+                    {
+                        "default": -1.0,
+                        "min": -1.0,
+                        "max": 2.0,
+                        "step": 0.05,
+                        "tooltip": "-1.0 = backend default; 0.0 = disabled (recommended 1.5 for Qwen3.5 / Qwen3.8 non-thinking / Ornith).",
+                    },
+                ),
+                "prompt_bundle": (
+                    "ZIGGART_VLM_PROMPT_BUNDLE",
+                    {
+                        "tooltip": "Optional 1-wire bundle from GGUF Vision Prompt Templates (Krea2) applying system_prompt, prompt, enable_thinking, sampling parameters, penalties, max_tokens, and context_size."
+                    },
+                ),
             },
         }
 
@@ -565,7 +604,41 @@ class GGUFVisionPrompt:
         vlm_config=None,
         caption_preset="custom (use system_prompt & prompt)",
         verbosity="medium",
+        min_p=-1.0,
+        repeat_penalty=-1.0,
+        presence_penalty=-1.0,
+        prompt_bundle=None,
     ):
+        if isinstance(prompt_bundle, dict):
+            if "system_prompt" in prompt_bundle:
+                system_prompt = str(prompt_bundle["system_prompt"])
+            if "user_prompt" in prompt_bundle:
+                prompt = str(prompt_bundle["user_prompt"])
+            if "enable_thinking" in prompt_bundle:
+                enable_thinking = bool(prompt_bundle["enable_thinking"])
+            if "temperature" in prompt_bundle:
+                temperature = float(prompt_bundle["temperature"])
+            if "top_p" in prompt_bundle:
+                top_p = float(prompt_bundle["top_p"])
+            if "top_k" in prompt_bundle:
+                top_k = int(prompt_bundle["top_k"])
+            if "min_p" in prompt_bundle:
+                min_p = float(prompt_bundle["min_p"])
+            if "repeat_penalty" in prompt_bundle:
+                repeat_penalty = float(prompt_bundle["repeat_penalty"])
+            if "presence_penalty" in prompt_bundle:
+                presence_penalty = float(prompt_bundle["presence_penalty"])
+            if "max_tokens" in prompt_bundle:
+                max_tokens = int(prompt_bundle["max_tokens"])
+            if vlm_config is None and "context_size" in prompt_bundle:
+                context_size = int(prompt_bundle["context_size"])
+
+        eff_top_p = 0.9 if float(top_p) < 0.0 else float(top_p)
+        eff_top_k = 40 if int(top_k) < 0 else int(top_k)
+        eff_min_p = None if float(min_p) < 0.0 else float(min_p)
+        eff_repeat_penalty = None if float(repeat_penalty) < 0.0 else float(repeat_penalty)
+        eff_presence_penalty = None if float(presence_penalty) < 0.0 else float(presence_penalty)
+
         config = _resolve_vlm_node_config(
             model=model,
             mmproj=mmproj,
@@ -583,9 +656,12 @@ class GGUFVisionPrompt:
             not config.mmproj_path
             and getattr(config, "backend", "in_process_gguf") != "openai_compatible"
         )
-        eff_system_prompt, eff_prompt = _resolve_caption_prompts(
-            caption_preset, verbosity, system_prompt, prompt
-        )
+        if isinstance(prompt_bundle, dict):
+            eff_system_prompt, eff_prompt = system_prompt, prompt
+        else:
+            eff_system_prompt, eff_prompt = _resolve_caption_prompts(
+                caption_preset, verbosity, system_prompt, prompt
+            )
 
         try:
             MODEL_MANAGER.load(config, bool(unload_comfy_models_before))
@@ -688,10 +764,13 @@ class GGUFVisionPrompt:
                     messages,
                     max_tokens=int(max_tokens),
                     temperature=float(temperature),
-                    top_p=float(top_p),
-                    top_k=int(top_k),
+                    top_p=eff_top_p,
+                    top_k=eff_top_k,
                     seed=item_seed,
                     enable_thinking=bool(enable_thinking),
+                    min_p=eff_min_p,
+                    repeat_penalty=eff_repeat_penalty,
+                    presence_penalty=eff_presence_penalty,
                 )
 
             first_visual_parts: list[dict[str, Any]] = []
@@ -777,11 +856,14 @@ class GGUFVisionPrompt:
                 thumbnail_uri=thumbnail_uri,
                 max_tokens=int(max_tokens),
                 temperature=float(temperature),
-                top_p=float(top_p),
-                top_k=int(top_k),
+                top_p=eff_top_p,
+                top_k=eff_top_k,
                 seed=int(seed),
                 enable_thinking=bool(enable_thinking),
                 source_image_rgb=source_rgb_0,
+                min_p=eff_min_p,
+                repeat_penalty=eff_repeat_penalty,
+                presence_penalty=eff_presence_penalty,
             )
             return (
                 joined_answer,
@@ -1167,7 +1249,7 @@ class ZiggartGGUFVisionPromptReviser:
                         "min": -1.0,
                         "max": 1.0,
                         "step": 0.01,
-                        "tooltip": "-1.0 = inherit from vision_session (or default 0.9).",
+                        "tooltip": "-1.0 = default (0.9).",
                     },
                 ),
                 "top_k": (
@@ -1176,7 +1258,7 @@ class ZiggartGGUFVisionPromptReviser:
                         "default": -1,
                         "min": -1,
                         "max": 1000,
-                        "tooltip": "-1 = inherit from vision_session (or default 40).",
+                        "tooltip": "-1 = default (40); 0 = disabled.",
                     },
                 ),
                 "seed": ("INT", {"default": -1, "min": -1, "max": 0x7FFFFFFF}),
@@ -1316,12 +1398,14 @@ class ZiggartGGUFVisionPromptReviser:
                     },
                 ]
                 item_seed = int(seed) if int(seed) < 0 else int((int(seed) + index * 13) & 0x7FFFFFFF)
+                eff_top_p = 0.9 if float(top_p) < 0.0 else float(top_p)
+                eff_top_k = 40 if int(top_k) < 0 else int(top_k)
                 raw = MODEL_MANAGER.chat(
                     messages,
                     max_tokens=int(max_tokens),
                     temperature=float(temperature),
-                    top_p=float(top_p),
-                    top_k=int(top_k),
+                    top_p=eff_top_p,
+                    top_k=eff_top_k,
                     seed=item_seed,
                     enable_thinking=bool(enable_thinking),
                     response_format=response_schema,
@@ -2101,7 +2185,7 @@ class ZiggartGGUFVisionPromptChatGate:
                         "default": -1,
                         "min": -1,
                         "max": 1000,
-                        "tooltip": "-1 = inherit from vision_session (or default 40).",
+                        "tooltip": "-1 = inherit from vision_session (or default 40); 0 = disabled.",
                     },
                 ),
                 "seed": ("INT", {"default": -1, "min": -1, "max": 0x7FFFFFFF}),
@@ -2267,6 +2351,9 @@ class ZiggartGGUFVisionPromptChatGate:
         eff_temperature = float(temperature) if float(temperature) >= 0.0 else (base.temperature if base else 0.2)
         eff_top_p = float(top_p) if float(top_p) >= 0.0 else (float(base.top_p) if base is not None else 0.9)
         eff_top_k = int(top_k) if int(top_k) >= 0 else (int(base.top_k) if base is not None else 40)
+        eff_min_p = base.min_p if base is not None else None
+        eff_repeat_penalty = base.repeat_penalty if base is not None else None
+        eff_presence_penalty = base.presence_penalty if base is not None else None
         eff_seed = int(seed) if int(seed) >= 0 else (base.seed if base else -1)
         if enable_thinking == "enable":
             eff_thinking = True
@@ -2289,6 +2376,9 @@ class ZiggartGGUFVisionPromptChatGate:
             "temperature": eff_temperature,
             "top_p": eff_top_p,
             "top_k": eff_top_k,
+            "min_p": eff_min_p,
+            "repeat_penalty": eff_repeat_penalty,
+            "presence_penalty": eff_presence_penalty,
             "seed": eff_seed,
             "enable_thinking": eff_thinking,
             "initial_instruction": base.initial_prompt if base is not None else "",
@@ -2431,6 +2521,9 @@ class ZiggartGGUFVisionPromptChatGate:
                 seed=ctx["seed"],
                 enable_thinking=ctx["enable_thinking"],
                 source_image_rgb=ctx["source_image_rgb"],
+                min_p=ctx.get("min_p"),
+                repeat_penalty=ctx.get("repeat_penalty"),
+                presence_penalty=ctx.get("presence_penalty"),
             )
 
         nid = str(unique_id) if unique_id is not None else f"ephemeral_{uuid.uuid4().hex[:8]}"
@@ -2588,6 +2681,14 @@ class ZiggartGGUFVisionPromptChatGate:
                                     }
                                 )
 
+                        extra_penalty_kwargs: dict[str, Any] = {}
+                        if ctx.get("min_p") is not None:
+                            extra_penalty_kwargs["min_p"] = float(ctx["min_p"])
+                        if ctx.get("repeat_penalty") is not None:
+                            extra_penalty_kwargs["repeat_penalty"] = float(ctx["repeat_penalty"])
+                        if ctx.get("presence_penalty") is not None:
+                            extra_penalty_kwargs["presence_penalty"] = float(ctx["presence_penalty"])
+
                         if hasattr(MODEL_MANAGER, "chat_stream"):
                             reply_text = MODEL_MANAGER.chat_stream(
                                 messages_to_send,
@@ -2599,6 +2700,7 @@ class ZiggartGGUFVisionPromptChatGate:
                                 enable_thinking=bool(ctx["enable_thinking"]),
                                 on_token=_on_stream_token,
                                 stop_event=session.stop_event,
+                                **extra_penalty_kwargs,
                             )
                         else:
                             reply_text = MODEL_MANAGER.chat(
@@ -2609,6 +2711,7 @@ class ZiggartGGUFVisionPromptChatGate:
                                 top_k=int(ctx["top_k"]),
                                 seed=int(ctx["seed"]),
                                 enable_thinking=bool(ctx["enable_thinking"]),
+                                **extra_penalty_kwargs,
                             )
 
                         was_stopped = session.stop_event.is_set()

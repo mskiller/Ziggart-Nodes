@@ -249,7 +249,9 @@ def strip_thinking_tags(text: str) -> str:
         and "<|channel" not in low
         and "<channel|>" not in low
         and "<thought>" not in low
+        and "</thought>" not in low
         and "<|thought|>" not in low
+        and "</|thought|>" not in low
         and "<answer" not in low
         and "</answer>" not in low
     ):
@@ -976,6 +978,9 @@ class EmbeddedModelManager:
         enable_thinking: bool,
         response_format: dict[str, Any] | None,
         stream: bool,
+        min_p: float | None = None,
+        repeat_penalty: float | None = None,
+        presence_penalty: float | None = None,
     ) -> Any:
         if self._model is None:
             raise EmbeddedLlamaError("The embedded model is not loaded.")
@@ -1023,13 +1028,28 @@ class EmbeddedModelManager:
                 call_kwargs["response_format"] = response_format
             target = self._model.create_chat_completion
 
-        for _ in range(4):
+        if min_p is not None and float(min_p) >= 0.0:
+            call_kwargs["min_p"] = float(min_p)
+        if repeat_penalty is not None and float(repeat_penalty) >= 0.0:
+            call_kwargs["repeat_penalty"] = float(repeat_penalty)
+        if presence_penalty is not None and float(presence_penalty) >= 0.0:
+            call_kwargs["presence_penalty"] = float(presence_penalty)
+
+        for _ in range(8):
             try:
                 return target(**call_kwargs)
             except TypeError as type_exc:
                 err_msg = str(type_exc)
                 removed = False
-                for opt_key in ("enable_thinking", "response_format", "top_k", "seed"):
+                for opt_key in (
+                    "enable_thinking",
+                    "response_format",
+                    "top_k",
+                    "seed",
+                    "min_p",
+                    "repeat_penalty",
+                    "presence_penalty",
+                ):
                     if opt_key in err_msg and opt_key in call_kwargs:
                         call_kwargs.pop(opt_key, None)
                         removed = True
@@ -1054,6 +1074,9 @@ class EmbeddedModelManager:
         stream: bool = False,
         on_token: Callable[[str], None] | None = None,
         stop_event: threading.Event | None = None,
+        min_p: float | None = None,
+        repeat_penalty: float | None = None,
+        presence_penalty: float | None = None,
     ) -> str:
         cfg = self._config
         if cfg is None:
@@ -1082,16 +1105,30 @@ class EmbeddedModelManager:
         }
         if int(seed) >= 0:
             base_payload["seed"] = int(seed)
-        if int(top_k) > 0:
-            base_payload["top_k"] = int(top_k)
+        if presence_penalty is not None and float(presence_penalty) >= 0.0:
+            base_payload["presence_penalty"] = float(presence_penalty)
+
+        extended_payload = dict(base_payload)
+        if int(top_k) >= 0 and (self._server_proc is not None or int(top_k) > 0):
+            extended_payload["top_k"] = int(top_k)
+        if min_p is not None and float(min_p) >= 0.0:
+            extended_payload["min_p"] = float(min_p)
+        if repeat_penalty is not None and float(repeat_penalty) >= 0.0:
+            extended_payload["repeat_penalty"] = float(repeat_penalty)
 
         payload_variants: list[dict[str, Any]] = []
         if self._server_proc is not None:
-            with_think = dict(base_payload)
+            with_think = dict(extended_payload)
             with_think["chat_template_kwargs"] = {"enable_thinking": bool(enable_thinking)}
-            payload_variants = [with_think, base_payload]
+            payload_variants = [with_think]
+            if extended_payload != base_payload:
+                payload_variants.append(extended_payload)
+            payload_variants.append(base_payload)
         else:
-            payload_variants = [base_payload]
+            if extended_payload != base_payload:
+                payload_variants = [extended_payload, base_payload]
+            else:
+                payload_variants = [base_payload]
 
         attempts: list[dict[str, Any]] = []
         for variant in payload_variants:
@@ -1126,6 +1163,7 @@ class EmbeddedModelManager:
                             on_token(text)
                         return text
                     chunks: list[str] = []
+                    reasoning_chunks: list[str] = []
                     for raw_line in resp:
                         if stop_event is not None and stop_event.is_set():
                             break
@@ -1148,6 +1186,12 @@ class EmbeddedModelManager:
                             chunks.append(delta_text)
                             if on_token is not None:
                                 on_token(delta_text)
+                        else:
+                            delta_reasoning = delta_obj.get("reasoning_content") or ""
+                            if delta_reasoning:
+                                reasoning_chunks.append(delta_reasoning)
+                    if not chunks and reasoning_chunks and self._server_proc is not None:
+                        return "".join(reasoning_chunks)
                     return "".join(chunks)
             except urllib.error.HTTPError as http_exc:
                 err_body = ""
@@ -1180,6 +1224,9 @@ class EmbeddedModelManager:
         enable_thinking: bool,
         response_format: dict[str, Any] | None = None,
         strip_thinking: bool = True,
+        min_p: float | None = None,
+        repeat_penalty: float | None = None,
+        presence_penalty: float | None = None,
     ) -> str:
         with self._lock:
             if self._active_openai_url():
@@ -1193,6 +1240,9 @@ class EmbeddedModelManager:
                     enable_thinking=enable_thinking,
                     response_format=response_format,
                     stream=False,
+                    min_p=min_p,
+                    repeat_penalty=repeat_penalty,
+                    presence_penalty=presence_penalty,
                 )
             else:
                 if self._model is None:
@@ -1208,6 +1258,9 @@ class EmbeddedModelManager:
                         enable_thinking=enable_thinking,
                         response_format=response_format,
                         stream=False,
+                        min_p=min_p,
+                        repeat_penalty=repeat_penalty,
+                        presence_penalty=presence_penalty,
                     )
                     content = result["choices"][0]["message"]["content"]
                     raw_text = content if isinstance(content, str) else str(content)
@@ -1235,6 +1288,9 @@ class EmbeddedModelManager:
         strip_thinking: bool = True,
         on_token: Callable[[str], None] | None = None,
         stop_event: threading.Event | None = None,
+        min_p: float | None = None,
+        repeat_penalty: float | None = None,
+        presence_penalty: float | None = None,
     ) -> str:
         """
         Streams completion tokens through `on_token(delta)` and honors `stop_event`
@@ -1254,6 +1310,9 @@ class EmbeddedModelManager:
                     stream=True,
                     on_token=on_token,
                     stop_event=stop_event,
+                    min_p=min_p,
+                    repeat_penalty=repeat_penalty,
+                    presence_penalty=presence_penalty,
                 )
                 text = raw_text.strip()
                 return strip_thinking_tags(text) if strip_thinking else text
@@ -1272,6 +1331,9 @@ class EmbeddedModelManager:
                     enable_thinking=enable_thinking,
                     response_format=response_format,
                     stream=True,
+                    min_p=min_p,
+                    repeat_penalty=repeat_penalty,
+                    presence_penalty=presence_penalty,
                 )
                 if isinstance(result, dict):
                     content = result["choices"][0]["message"]["content"]
@@ -1313,6 +1375,9 @@ class EmbeddedModelManager:
                     enable_thinking=enable_thinking,
                     response_format=response_format,
                     strip_thinking=False,
+                    min_p=min_p,
+                    repeat_penalty=repeat_penalty,
+                    presence_penalty=presence_penalty,
                 )
                 if on_token is not None and raw_text:
                     on_token(raw_text)
@@ -1336,6 +1401,9 @@ class EmbeddedModelManager:
         enable_thinking: bool = False,
         response_format: dict[str, Any] | None = None,
         strip_thinking: bool = True,
+        min_p: float | None = None,
+        repeat_penalty: float | None = None,
+        presence_penalty: float | None = None,
     ) -> list[str]:
         """
         Executes a batch of multi-modal or text chat requests in a single locked session,
@@ -1366,6 +1434,9 @@ class EmbeddedModelManager:
                     enable_thinking=enable_thinking,
                     response_format=response_format,
                     strip_thinking=strip_thinking,
+                    min_p=min_p,
+                    repeat_penalty=repeat_penalty,
+                    presence_penalty=presence_penalty,
                 )
                 outputs.append(resp)
             return outputs

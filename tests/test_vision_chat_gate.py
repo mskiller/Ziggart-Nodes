@@ -380,6 +380,48 @@ class VisionPromptChatGateTests(unittest.TestCase):
         t2.join(timeout=3.0)
         self.assertEqual(manual_holder["out"][0], "Edited manually")
 
+    def test_chat_gate_inherits_and_forwards_session_penalties(self):
+        fake = FakeModelManager(responses=["refined with penalties"])
+        nodes.MODEL_MANAGER = fake
+        base = make_test_session("Initial")
+        sess = nodes.VisionChatSession(
+            **{
+                **base.__dict__,
+                "min_p": 0.0,
+                "repeat_penalty": 1.1,
+                "presence_penalty": 1.5,
+            }
+        )
+        gate = nodes.ZiggartGGUFVisionPromptChatGate()
+        result_holder = {}
+
+        def worker():
+            result_holder["out"] = gate.review(
+                prompt_text="Initial",
+                pause_mode="always_pause",
+                free_vram_on_continue=False,
+                vision_session=sess,
+                unique_id="node_penalties",
+            )
+
+        t = threading.Thread(target=worker, daemon=True)
+        t.start()
+        wait_for_status("node_penalties", "waiting")
+        nodes.submit_vision_chat_action("node_penalties", "refine", {"message": "Keep materials"})
+        wait_for_status("node_penalties", "waiting", min_turns=1)
+        nodes.submit_vision_chat_action("node_penalties", "continue")
+        t.join(timeout=3.0)
+
+        self.assertEqual(len(fake.calls), 1)
+        _, call_kw = fake.calls[0]
+        self.assertEqual(call_kw["min_p"], 0.0)
+        self.assertEqual(call_kw["repeat_penalty"], 1.1)
+        self.assertEqual(call_kw["presence_penalty"], 1.5)
+        out_sess = result_holder["out"][3]
+        self.assertEqual(out_sess.min_p, 0.0)
+        self.assertEqual(out_sess.repeat_penalty, 1.1)
+        self.assertEqual(out_sess.presence_penalty, 1.5)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -211,7 +211,10 @@
         "",
         "",
         "custom (use system_prompt & prompt)",
-        "medium"
+        "medium",
+        -1.0,
+        -1.0,
+        -1.0
       ]
     },
     {

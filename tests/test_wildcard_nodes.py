@@ -36,6 +36,7 @@ krea2_compiler = load_module("krea2_compiler", "krea2_compiler.py")
 wildcard_nodes = load_module("wildcard_nodes", "wildcard_nodes.py")
 three_d_nodes = load_module("three_d_nodes", "three_d_nodes.py")
 attention_nodes = load_module("attention_nodes", "attention_nodes.py")
+vlm_prompt_templates = load_module("vlm_prompt_templates", "vlm_prompt_templates.py")
 
 
 class WildcardEngineTests(unittest.TestCase):
@@ -360,13 +361,14 @@ class ExampleWorkflowsTests(unittest.TestCase):
             **wildcard_nodes.NODE_CLASS_MAPPINGS,
             **three_d_nodes.NODE_CLASS_MAPPINGS,
             **attention_nodes.NODE_CLASS_MAPPINGS,
+            **vlm_prompt_templates.NODE_CLASS_MAPPINGS,
         }
         self.assertGreaterEqual(len(all_mappings), 37)
 
         wf_dir = ROOT / "example_workflows"
         self.assertTrue(wf_dir.is_dir(), "example_workflows directory must exist")
         wf_files = sorted(wf_dir.glob("*.json"))
-        self.assertGreaterEqual(len(wf_files), 12)
+        self.assertGreaterEqual(len(wf_files), 20)
 
         covered_nodes: set[str] = set()
         for wf_path in wf_files:
@@ -403,6 +405,7 @@ class ExampleWorkflowsTests(unittest.TestCase):
             **detailer_nodes.NODE_CLASS_MAPPINGS,
             **addon_nodes.NODE_CLASS_MAPPINGS,
             **wildcard_nodes.NODE_CLASS_MAPPINGS,
+            **vlm_prompt_templates.NODE_CLASS_MAPPINGS,
         }
         self.assertTrue(set(core_18_mappings.keys()).issubset(covered_nodes))
 

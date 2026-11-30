@@ -23,11 +23,28 @@ function fetchTemplateCatalog() {
     return _templateCatalogPromise;
 }
 
-function setTextWidgetValue(widget, text) {
+const SAMPLING_WIDGET_NAMES = [
+    "temperature",
+    "top_p",
+    "top_k",
+    "min_p",
+    "repeat_penalty",
+    "presence_penalty",
+    "max_tokens",
+    "context_size",
+];
+
+function setWidgetValue(widget, value) {
     if (!widget) return;
-    widget.value = text;
+    widget.value = value;
     if (widget.inputEl) {
-        widget.inputEl.value = text;
+        widget.inputEl.value = value;
+        try {
+            widget.inputEl.dispatchEvent(new Event("input", { bubbles: true }));
+            widget.inputEl.dispatchEvent(new Event("change", { bubbles: true }));
+        } catch (_e) {
+            // Ignore in non-DOM test environments
+        }
     }
 }
 
@@ -95,8 +112,16 @@ app.registerExtension({
                     const baseUser = String(modePrompts.user || "").trim();
                     const nextUser = guidance ? `${baseUser}\n\n${guidance}` : baseUser;
 
-                    setTextWidgetValue(systemWidget, nextSys);
-                    setTextWidgetValue(userWidget, nextUser);
+                    setWidgetValue(systemWidget, nextSys);
+                    setWidgetValue(userWidget, nextUser);
+
+                    const sampling = modePrompts.sampling || {};
+                    for (const key of SAMPLING_WIDGET_NAMES) {
+                        if (sampling[key] !== undefined) {
+                            setWidgetValue(getW(key), sampling[key]);
+                        }
+                    }
+
                     app.graph?.setDirtyCanvas?.(true, true);
                 } catch (_err) {
                     // Keep existing widget contents if backend catalog fetch fails

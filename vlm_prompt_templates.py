@@ -1,4 +1,4 @@
-"""Prebuilt editable Krea 2 (Qwen3-VL-4B) VLM prompt templates for GGUF Vision Prompt."""
+"""Prebuilt editable Krea 2 (Qwen3-VL-4B) VLM prompt & sampling templates for GGUF Vision Prompt."""
 
 from __future__ import annotations
 
@@ -69,6 +69,16 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
                 + _KREA2_OUTPUT_CONTRACT
             ),
             "user": _KREA2_USER_FLOW,
+            "sampling": {
+                "temperature": 0.7,
+                "top_p": 0.8,
+                "top_k": 20,
+                "min_p": 0.0,
+                "repeat_penalty": 1.0,
+                "presence_penalty": 1.5,
+                "max_tokens": 768,
+                "context_size": 8192,
+            },
         },
         "thinking": {
             "system": (
@@ -85,6 +95,16 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
                 "Think step by step through the visual layers and typography first, then write ONLY the final "
                 "Krea 2 prompt. " + _KREA2_USER_FLOW
             ),
+            "sampling": {
+                "temperature": 1.0,
+                "top_p": 0.95,
+                "top_k": 20,
+                "min_p": 0.0,
+                "repeat_penalty": 1.0,
+                "presence_penalty": 1.5,
+                "max_tokens": 3072,
+                "context_size": 8192,
+            },
         },
     },
     "Qwen3.5-27B": {
@@ -101,6 +121,16 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
                 "Translate this image into a high-precision Krea 2 prompt with vivid material textures, "
                 "clear spatial prepositions, and natural optical framing. " + _KREA2_USER_FLOW
             ),
+            "sampling": {
+                "temperature": 0.7,
+                "top_p": 0.8,
+                "top_k": 20,
+                "min_p": 0.0,
+                "repeat_penalty": 1.0,
+                "presence_penalty": 1.5,
+                "max_tokens": 768,
+                "context_size": 8192,
+            },
         },
         "thinking": {
             "system": (
@@ -115,6 +145,16 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
                 "Reason internally about spatial depth, material-light interaction, and exact typography, "
                 "then output ONLY the final Krea 2 paragraph. " + _KREA2_USER_FLOW
             ),
+            "sampling": {
+                "temperature": 1.0,
+                "top_p": 0.95,
+                "top_k": 20,
+                "min_p": 0.0,
+                "repeat_penalty": 1.0,
+                "presence_penalty": 1.5,
+                "max_tokens": 3072,
+                "context_size": 16384,
+            },
         },
     },
     "Qwen3.8-27B": {
@@ -131,6 +171,16 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
                 "Convert this image into a clean, attribute-locked Krea 2 generation prompt with exact optical, "
                 "material, and environmental grounding. " + _KREA2_USER_FLOW
             ),
+            "sampling": {
+                "temperature": 0.7,
+                "top_p": 0.8,
+                "top_k": 20,
+                "min_p": 0.0,
+                "repeat_penalty": 1.0,
+                "presence_penalty": 1.5,
+                "max_tokens": 768,
+                "context_size": 8192,
+            },
         },
         "thinking": {
             "system": (
@@ -143,6 +193,16 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
                 "Use internal reasoning to lock every subject attribute, spatial anchor, and optical cue, "
                 "then emit ONLY the single final Krea 2 prompt paragraph. " + _KREA2_USER_FLOW
             ),
+            "sampling": {
+                "temperature": 1.0,
+                "top_p": 0.95,
+                "top_k": 20,
+                "min_p": 0.0,
+                "repeat_penalty": 1.0,
+                "presence_penalty": 0.0,
+                "max_tokens": 4096,
+                "context_size": 16384,
+            },
         },
     },
     "Qwen3-VL (8B / 32B)": {
@@ -159,6 +219,16 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
                 "Capture the exact framing, tactile surfaces, lighting, and any literal text in double quotes "
                 "as a clean Krea 2 prompt. " + _KREA2_USER_FLOW
             ),
+            "sampling": {
+                "temperature": 0.7,
+                "top_p": 0.8,
+                "top_k": 20,
+                "min_p": 0.0,
+                "repeat_penalty": 1.0,
+                "presence_penalty": 1.5,
+                "max_tokens": 768,
+                "context_size": 8192,
+            },
         },
         "thinking": {
             "system": (
@@ -172,6 +242,16 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
                 "Audit framing, surface details, and exact visible text inside your thinking pass, then output "
                 "ONLY the single plain-text Krea 2 paragraph. " + _KREA2_USER_FLOW
             ),
+            "sampling": {
+                "temperature": 1.0,
+                "top_p": 0.95,
+                "top_k": 20,
+                "min_p": 0.0,
+                "repeat_penalty": 1.0,
+                "presence_penalty": 0.0,
+                "max_tokens": 3072,
+                "context_size": 16384,
+            },
         },
     },
     "Ornith-1.5-9B": {
@@ -189,6 +269,16 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
                 "Write the single plain-text Krea 2 prompt directly with no outline or scaffolding. "
                 + _KREA2_USER_FLOW
             ),
+            "sampling": {
+                "temperature": 0.7,
+                "top_p": 0.8,
+                "top_k": 20,
+                "min_p": 0.0,
+                "repeat_penalty": 1.0,
+                "presence_penalty": 1.5,
+                "max_tokens": 768,
+                "context_size": 8192,
+            },
         },
         "thinking": {
             "system": (
@@ -201,6 +291,16 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
                 "Keep your visual decomposition inside internal reasoning, then output ONLY one clean "
                 "unformatted Krea 2 prose paragraph. " + _KREA2_USER_FLOW
             ),
+            "sampling": {
+                "temperature": 1.0,
+                "top_p": 0.95,
+                "top_k": 20,
+                "min_p": 0.0,
+                "repeat_penalty": 1.0,
+                "presence_penalty": 1.5,
+                "max_tokens": 3072,
+                "context_size": 8192,
+            },
         },
     },
     "Gemma-4-E4B": {
@@ -217,6 +317,16 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
                 "Describe only what is clearly visible in this image as a concise, positive-only Krea 2 prompt. "
                 + _KREA2_USER_FLOW
             ),
+            "sampling": {
+                "temperature": 1.0,
+                "top_p": 0.95,
+                "top_k": 64,
+                "min_p": -1.0,
+                "repeat_penalty": 1.0,
+                "presence_penalty": 0.0,
+                "max_tokens": 768,
+                "context_size": 8192,
+            },
         },
         "thinking": {
             "system": (
@@ -229,6 +339,16 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
                 "Briefly check the core visual elements in your thought channel, then output ONLY the single "
                 "plain-text Krea 2 prompt. " + _KREA2_USER_FLOW
             ),
+            "sampling": {
+                "temperature": 1.0,
+                "top_p": 0.95,
+                "top_k": 64,
+                "min_p": -1.0,
+                "repeat_penalty": 1.0,
+                "presence_penalty": 0.0,
+                "max_tokens": 3072,
+                "context_size": 8192,
+            },
         },
     },
     "Gemma-4-12B": {
@@ -242,6 +362,16 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
                 + _KREA2_OUTPUT_CONTRACT
             ),
             "user": _KREA2_USER_FLOW,
+            "sampling": {
+                "temperature": 1.0,
+                "top_p": 0.95,
+                "top_k": 64,
+                "min_p": -1.0,
+                "repeat_penalty": 1.0,
+                "presence_penalty": 0.0,
+                "max_tokens": 768,
+                "context_size": 8192,
+            },
         },
         "thinking": {
             "system": (
@@ -254,6 +384,16 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
                 "Perform a concise visual verification in your thought channel, then write ONLY the single "
                 "Krea 2 prose paragraph. " + _KREA2_USER_FLOW
             ),
+            "sampling": {
+                "temperature": 1.0,
+                "top_p": 0.95,
+                "top_k": 64,
+                "min_p": -1.0,
+                "repeat_penalty": 1.05,
+                "presence_penalty": 0.0,
+                "max_tokens": 4096,
+                "context_size": 16384,
+            },
         },
     },
     "Gemma-4-26B-A4B": {
@@ -269,6 +409,16 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
             "user": (
                 "Ground every detail in what is visible and output a crisp Krea 2 paragraph. " + _KREA2_USER_FLOW
             ),
+            "sampling": {
+                "temperature": 1.0,
+                "top_p": 0.95,
+                "top_k": 64,
+                "min_p": -1.0,
+                "repeat_penalty": 1.0,
+                "presence_penalty": 0.0,
+                "max_tokens": 768,
+                "context_size": 8192,
+            },
         },
         "thinking": {
             "system": (
@@ -281,6 +431,16 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
                 "Quickly verify visible facts and positive phrasing in your thought channel, then output ONLY "
                 "the final Krea 2 paragraph. " + _KREA2_USER_FLOW
             ),
+            "sampling": {
+                "temperature": 1.0,
+                "top_p": 0.95,
+                "top_k": 64,
+                "min_p": -1.0,
+                "repeat_penalty": 1.0,
+                "presence_penalty": 0.0,
+                "max_tokens": 4096,
+                "context_size": 16384,
+            },
         },
     },
     "Gemma-4-31B": {
@@ -297,6 +457,16 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
                 "Craft a nuanced, optically accurate Krea 2 prompt capturing subtle materials, lighting, "
                 "and spatial hierarchy. " + _KREA2_USER_FLOW
             ),
+            "sampling": {
+                "temperature": 1.0,
+                "top_p": 0.95,
+                "top_k": 64,
+                "min_p": -1.0,
+                "repeat_penalty": 1.0,
+                "presence_penalty": 0.0,
+                "max_tokens": 768,
+                "context_size": 8192,
+            },
         },
         "thinking": {
             "system": (
@@ -309,6 +479,16 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
                 "Synthesize the optical, material, and compositional nuances in your thought channel, then "
                 "output ONLY the final Krea 2 paragraph. " + _KREA2_USER_FLOW
             ),
+            "sampling": {
+                "temperature": 1.0,
+                "top_p": 0.95,
+                "top_k": 64,
+                "min_p": -1.0,
+                "repeat_penalty": 1.0,
+                "presence_penalty": 0.0,
+                "max_tokens": 4096,
+                "context_size": 16384,
+            },
         },
     },
     "GLM-4.6V-Flash (9B)": {
@@ -324,6 +504,16 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
             "user": (
                 "Write strictly in English. " + _KREA2_USER_FLOW
             ),
+            "sampling": {
+                "temperature": 0.8,
+                "top_p": 0.6,
+                "top_k": 2,
+                "min_p": -1.0,
+                "repeat_penalty": 1.1,
+                "presence_penalty": 0.0,
+                "max_tokens": 768,
+                "context_size": 8192,
+            },
         },
         "thinking": {
             "system": (
@@ -337,6 +527,16 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
                 "Reason strictly in English and output ONLY the final English Krea 2 prompt. "
                 + _KREA2_USER_FLOW
             ),
+            "sampling": {
+                "temperature": 0.8,
+                "top_p": 0.6,
+                "top_k": 2,
+                "min_p": -1.0,
+                "repeat_penalty": 1.1,
+                "presence_penalty": 0.0,
+                "max_tokens": 3072,
+                "context_size": 8192,
+            },
         },
     },
     "GLM-4.1V-9B-Thinking": {
@@ -353,6 +553,16 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
                 "Output the final English Krea 2 prompt directly with no extra commentary. "
                 + _KREA2_USER_FLOW
             ),
+            "sampling": {
+                "temperature": 0.8,
+                "top_p": 0.6,
+                "top_k": 2,
+                "min_p": -1.0,
+                "repeat_penalty": 1.1,
+                "presence_penalty": 0.0,
+                "max_tokens": 1024,
+                "context_size": 8192,
+            },
         },
         "thinking": {
             "system": (
@@ -365,6 +575,16 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
                 "Analyze the scene in English inside your reasoning pass, then deliver ONLY the final English "
                 "Krea 2 plain-text prompt. " + _KREA2_USER_FLOW
             ),
+            "sampling": {
+                "temperature": 0.8,
+                "top_p": 0.6,
+                "top_k": 2,
+                "min_p": -1.0,
+                "repeat_penalty": 1.1,
+                "presence_penalty": 0.0,
+                "max_tokens": 4096,
+                "context_size": 16384,
+            },
         },
     },
     "Inkling-2-Mini": {
@@ -377,6 +597,16 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
                 "You write concise, factual English image prompts for Krea 2. Output one plain-text paragraph only."
             ),
             "user": _KREA2_USER_FLOW,
+            "sampling": {
+                "temperature": 1.0,
+                "top_p": 1.0,
+                "top_k": 0,
+                "min_p": 0.0,
+                "repeat_penalty": 1.0,
+                "presence_penalty": 0.0,
+                "max_tokens": 1024,
+                "context_size": 8192,
+            },
         },
         "thinking": {
             "system": (
@@ -387,6 +617,16 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
                 "Check subject, materials, spatial anchors, lighting, and positive-only wording briefly, then "
                 "output one plain-text paragraph. " + _KREA2_USER_FLOW
             ),
+            "sampling": {
+                "temperature": 1.0,
+                "top_p": 1.0,
+                "top_k": 0,
+                "min_p": 0.0,
+                "repeat_penalty": 1.0,
+                "presence_penalty": 0.4,
+                "max_tokens": 4096,
+                "context_size": 16384,
+            },
         },
     },
     "JoyCaption Beta One": {
@@ -402,6 +642,16 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
                 "Write a detailed, factual descriptive caption of this image formatted as a single Krea 2 "
                 "generation prompt without quality tags or negations. " + _KREA2_USER_FLOW
             ),
+            "sampling": {
+                "temperature": 0.6,
+                "top_p": 0.9,
+                "top_k": 0,
+                "min_p": -1.0,
+                "repeat_penalty": 1.0,
+                "presence_penalty": 0.0,
+                "max_tokens": 512,
+                "context_size": 4096,
+            },
         },
         "thinking": {
             "system": (
@@ -414,6 +664,16 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
                 "Begin with a concise <think>...</think> visual checklist, then immediately write ONLY the "
                 "single plain-text Krea 2 caption paragraph. " + _KREA2_USER_FLOW
             ),
+            "sampling": {
+                "temperature": 0.6,
+                "top_p": 0.9,
+                "top_k": 0,
+                "min_p": -1.0,
+                "repeat_penalty": 1.0,
+                "presence_penalty": 0.0,
+                "max_tokens": 1536,
+                "context_size": 4096,
+            },
         },
     },
     "InternVL3.5 (4B / 8B)": {
@@ -430,6 +690,16 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
                 "Examine fine textures, background layers, and lighting cues, then write a cohesive Krea 2 prompt. "
                 + _KREA2_USER_FLOW
             ),
+            "sampling": {
+                "temperature": 0.2,
+                "top_p": 0.9,
+                "top_k": 40,
+                "min_p": -1.0,
+                "repeat_penalty": 1.0,
+                "presence_penalty": 0.0,
+                "max_tokens": 768,
+                "context_size": 8192,
+            },
         },
         "thinking": {
             "system": (
@@ -442,12 +712,22 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
                 "Inspect fine visual details and spatial layers in your thinking step, then output ONLY the "
                 "final Krea 2 prompt paragraph. " + _KREA2_USER_FLOW
             ),
+            "sampling": {
+                "temperature": 0.6,
+                "top_p": 0.95,
+                "top_k": 40,
+                "min_p": -1.0,
+                "repeat_penalty": 1.0,
+                "presence_penalty": 0.0,
+                "max_tokens": 3072,
+                "context_size": 8192,
+            },
         },
     },
     "MiniCPM-V 4.5 (8B)": {
         "family": "MiniCPM-V",
-        "supports_native_thinking": False,
-        "notes": "Compact 8B consumer-GPU VLM tuned for rich concrete image captioning.",
+        "supports_native_thinking": True,
+        "notes": "Compact 8B consumer-GPU VLM supporting native enable_thinking (fast vs deep mode).",
         "non_thinking": {
             "system": (
                 "You are an expert Krea 2 visual prompt writer for Qwen3-VL-4B. "
@@ -455,18 +735,38 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
                 + _KREA2_OUTPUT_CONTRACT
             ),
             "user": _KREA2_USER_FLOW,
+            "sampling": {
+                "temperature": 0.7,
+                "top_p": 0.8,
+                "top_k": 100,
+                "min_p": -1.0,
+                "repeat_penalty": 1.03,
+                "presence_penalty": 0.0,
+                "max_tokens": 768,
+                "context_size": 8192,
+            },
         },
         "thinking": {
             "system": (
                 "You are an expert Krea 2 visual prompt writer for Qwen3-VL-4B. "
-                "First draft a short structured observation inside <think>...</think> (subject, textures, "
-                "layout, lighting, lens, positive-only check), then immediately after </think>, "
+                "Use your internal thinking pass to verify subject, textures, spatial layout, lighting, "
+                "lens framing, and positive-only wording, then emit ONLY the clean prose paragraph. "
                 + _KREA2_OUTPUT_CONTRACT
             ),
             "user": (
-                "Draft a short <think>...</think> visual observation first, then output ONLY the single "
-                "plain-text Krea 2 prompt. " + _KREA2_USER_FLOW
+                "Verify visual textures, spatial staging, and lighting inside internal reasoning first, "
+                "then output ONLY the single plain-text Krea 2 prompt. " + _KREA2_USER_FLOW
             ),
+            "sampling": {
+                "temperature": 0.7,
+                "top_p": 0.95,
+                "top_k": 100,
+                "min_p": -1.0,
+                "repeat_penalty": 1.2,
+                "presence_penalty": 0.0,
+                "max_tokens": 3072,
+                "context_size": 8192,
+            },
         },
     },
     "Ministral-3 (3B / 8B)": {
@@ -480,6 +780,16 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
                 "framing in clean English prose. " + _KREA2_OUTPUT_CONTRACT
             ),
             "user": _KREA2_USER_FLOW,
+            "sampling": {
+                "temperature": 0.15,
+                "top_p": 1.0,
+                "top_k": 0,
+                "min_p": -1.0,
+                "repeat_penalty": 1.0,
+                "presence_penalty": 0.0,
+                "max_tokens": 768,
+                "context_size": 8192,
+            },
         },
         "thinking": {
             "system": (
@@ -491,6 +801,16 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
                 "Briefly organize the visual facts in internal reasoning, then output ONLY the final Krea 2 "
                 "paragraph. " + _KREA2_USER_FLOW
             ),
+            "sampling": {
+                "temperature": 0.7,
+                "top_p": 0.95,
+                "top_k": 0,
+                "min_p": -1.0,
+                "repeat_penalty": 1.0,
+                "presence_penalty": 0.0,
+                "max_tokens": 3072,
+                "context_size": 8192,
+            },
         },
     },
     "Pixtral-12B": {
@@ -503,6 +823,16 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
                 + _KREA2_OUTPUT_CONTRACT
             ),
             "user": _KREA2_USER_FLOW,
+            "sampling": {
+                "temperature": 0.35,
+                "top_p": 1.0,
+                "top_k": 50,
+                "min_p": -1.0,
+                "repeat_penalty": 1.0,
+                "presence_penalty": 0.0,
+                "max_tokens": 768,
+                "context_size": 8192,
+            },
         },
         "thinking": {
             "system": (
@@ -515,6 +845,16 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
                 "Audit the image briefly inside <think>...</think>, then write ONLY the final single-paragraph "
                 "Krea 2 prompt. " + _KREA2_USER_FLOW
             ),
+            "sampling": {
+                "temperature": 0.7,
+                "top_p": 1.0,
+                "top_k": 50,
+                "min_p": -1.0,
+                "repeat_penalty": 1.0,
+                "presence_penalty": 0.0,
+                "max_tokens": 2048,
+                "context_size": 8192,
+            },
         },
     },
     "MiMo-VL-7B": {
@@ -527,6 +867,16 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
                 + _KREA2_OUTPUT_CONTRACT
             ),
             "user": _KREA2_USER_FLOW,
+            "sampling": {
+                "temperature": 0.3,
+                "top_p": 0.95,
+                "top_k": 0,
+                "min_p": -1.0,
+                "repeat_penalty": 1.0,
+                "presence_penalty": 0.0,
+                "max_tokens": 768,
+                "context_size": 8192,
+            },
         },
         "thinking": {
             "system": (
@@ -539,6 +889,16 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
                 "Verify spatial layout, materials, and exact text inside your thinking pass, then output ONLY "
                 "the final Krea 2 prose paragraph. " + _KREA2_USER_FLOW
             ),
+            "sampling": {
+                "temperature": 0.6,
+                "top_p": 0.95,
+                "top_k": 0,
+                "min_p": -1.0,
+                "repeat_penalty": 1.0,
+                "presence_penalty": 0.0,
+                "max_tokens": 3072,
+                "context_size": 8192,
+            },
         },
     },
     "Generic VLM (Universal Fallback)": {
@@ -551,6 +911,16 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
                 + _KREA2_OUTPUT_CONTRACT
             ),
             "user": _KREA2_USER_FLOW,
+            "sampling": {
+                "temperature": 0.4,
+                "top_p": 0.9,
+                "top_k": 40,
+                "min_p": -1.0,
+                "repeat_penalty": 1.0,
+                "presence_penalty": 0.0,
+                "max_tokens": 768,
+                "context_size": 8192,
+            },
         },
         "thinking": {
             "system": (
@@ -563,6 +933,16 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
                 "Think through the visual composition and constraints first, then output ONLY the single "
                 "plain-text Krea 2 prompt. " + _KREA2_USER_FLOW
             ),
+            "sampling": {
+                "temperature": 0.7,
+                "top_p": 0.95,
+                "top_k": 40,
+                "min_p": -1.0,
+                "repeat_penalty": 1.0,
+                "presence_penalty": 0.0,
+                "max_tokens": 2048,
+                "context_size": 8192,
+            },
         },
     },
 }
@@ -584,6 +964,26 @@ def get_vlm_prompt_template(
     return sys_prompt, user_prompt, effective_enable_thinking
 
 
+def get_vlm_sampling_defaults(
+    model_preset: str,
+    thinking_mode: bool = False,
+) -> dict[str, Any]:
+    """Return recommended sampling, penalty, max_tokens, and context_size defaults for a model preset."""
+    entry = VLM_PROMPT_TEMPLATES.get(model_preset) or VLM_PROMPT_TEMPLATES[_FALLBACK_MODEL_PRESET]
+    mode_key = "thinking" if bool(thinking_mode) else "non_thinking"
+    sampling = entry[mode_key]["sampling"]
+    return {
+        "temperature": float(sampling["temperature"]),
+        "top_p": float(sampling["top_p"]),
+        "top_k": int(sampling["top_k"]),
+        "min_p": float(sampling["min_p"]),
+        "repeat_penalty": float(sampling["repeat_penalty"]),
+        "presence_penalty": float(sampling["presence_penalty"]),
+        "max_tokens": int(sampling["max_tokens"]),
+        "context_size": int(sampling["context_size"]),
+    }
+
+
 def build_templates_payload() -> dict[str, Any]:
     """Build the JSON-serializable template catalog served to the ComfyUI frontend."""
     models_payload: dict[str, Any] = {}
@@ -595,10 +995,12 @@ def build_templates_payload() -> dict[str, Any]:
             "non_thinking": {
                 "system": spec["non_thinking"]["system"],
                 "user": spec["non_thinking"]["user"],
+                "sampling": dict(spec["non_thinking"]["sampling"]),
             },
             "thinking": {
                 "system": spec["thinking"]["system"],
                 "user": spec["thinking"]["user"],
+                "sampling": dict(spec["thinking"]["sampling"]),
             },
         }
     return {
@@ -610,41 +1012,77 @@ def build_templates_payload() -> dict[str, Any]:
 
 
 class ZiggartGGUFVisionPromptTemplates:
-    """Editable prebuilt System & User Prompt templates tailored per GGUF VLM for Krea 2 (Qwen3-VL-4B)."""
+    """Editable prebuilt System/User Prompt & recommended sampling templates tailored per GGUF VLM for Krea 2."""
 
     DESCRIPTION = (
-        "Provides prebuilt, editable System Prompt and User Prompt templates tailored to popular GGUF VLMs "
-        "(Qwen3.5/3.8/VL, Ornith-1.5-9B, Gemma 4, GLM-4.6V/4.1V, Inkling-2-Mini, JoyCaption, InternVL3.5, "
-        "MiniCPM-V 4.5, Ministral-3, Pixtral-12B, MiMo-VL) optimized for Krea 2 using Qwen3-VL-4B as CLIP. "
-        "Toggling thinking_mode or changing model_preset updates the editable text boxes in the UI."
+        "Provides prebuilt, editable System Prompt, User Prompt, and official recommended sampling settings "
+        "(temperature, top_p, top_k, min_p, repeat_penalty, presence_penalty, max_tokens, context_size) "
+        "for 19 popular GGUF VLMs optimized for Krea 2 (Qwen3-VL-4B CLIP). Includes a 1-wire prompt_bundle "
+        "pipe alongside individual outputs."
     )
     CATEGORY = "Ziggart/LLM"
     FUNCTION = "build_prompts"
-    RETURN_TYPES = ("STRING", "STRING", "BOOLEAN")
-    RETURN_NAMES = ("system_prompt", "user_prompt", "enable_thinking")
+    RETURN_TYPES = (
+        "STRING",
+        "STRING",
+        "BOOLEAN",
+        "FLOAT",
+        "FLOAT",
+        "INT",
+        "FLOAT",
+        "FLOAT",
+        "FLOAT",
+        "INT",
+        "INT",
+        "ZIGGART_VLM_PROMPT_BUNDLE",
+    )
+    RETURN_NAMES = (
+        "system_prompt",
+        "user_prompt",
+        "enable_thinking",
+        "temperature",
+        "top_p",
+        "top_k",
+        "min_p",
+        "repeat_penalty",
+        "presence_penalty",
+        "max_tokens",
+        "context_size",
+        "prompt_bundle",
+    )
     OUTPUT_TOOLTIPS = (
         "System prompt tailored for the selected VLM (connect to GGUF Vision Prompt system_prompt).",
         "User prompt tailored for Krea 2 / Qwen3-VL-4B (connect to GGUF Vision Prompt prompt).",
         "Thinking mode toggle synced with the selected VLM (connect to GGUF Vision Prompt enable_thinking).",
+        "Recommended temperature for the selected VLM & thinking mode.",
+        "Recommended top_p for the selected VLM & thinking mode.",
+        "Recommended top_k (0 = disabled).",
+        "Recommended min_p (-1.0 = backend default; 0.0 = disabled).",
+        "Recommended repeat_penalty (-1.0 = backend default; 1.0 = disabled).",
+        "Recommended presence_penalty (-1.0 = backend default; 0.0 = disabled).",
+        "Recommended max_tokens (larger in thinking mode to avoid mid-thought truncation).",
+        "Recommended context_size for the selected VLM & thinking mode.",
+        "Single-wire bundle carrying prompts, enable_thinking, sampling, penalties, max_tokens, and context_size into GGUF Vision Prompt.",
     )
 
     @classmethod
     def INPUT_TYPES(cls):
         default_sys, default_user, _ = get_vlm_prompt_template(DEFAULT_MODEL_PRESET, False, "medium")
+        default_sampling = get_vlm_sampling_defaults(DEFAULT_MODEL_PRESET, False)
         return {
             "required": {
                 "model_preset": (
                     list(VLM_PROMPT_TEMPLATES.keys()),
                     {
                         "default": DEFAULT_MODEL_PRESET,
-                        "tooltip": "Select the target GGUF VLM to populate its tailored Krea 2 System & User prompts.",
+                        "tooltip": "Select the target GGUF VLM to populate its tailored Krea 2 prompts & recommended sampling.",
                     },
                 ),
                 "thinking_mode": (
                     "BOOLEAN",
                     {
                         "default": False,
-                        "tooltip": "Switch between Non-Thinking (fast direct prose) and Thinking (guided visual audit) templates.",
+                        "tooltip": "Switch between Non-Thinking and Thinking prompts & sampling recommendations.",
                     },
                 ),
                 "detail_level": (
@@ -670,6 +1108,85 @@ class ZiggartGGUFVisionPromptTemplates:
                         "tooltip": "Editable user prompt pre-populated from the selected model, thinking mode & detail level.",
                     },
                 ),
+                "temperature": (
+                    "FLOAT",
+                    {
+                        "default": default_sampling["temperature"],
+                        "min": 0.0,
+                        "max": 2.0,
+                        "step": 0.05,
+                        "tooltip": "Recommended temperature for the selected model & mode.",
+                    },
+                ),
+                "top_p": (
+                    "FLOAT",
+                    {
+                        "default": default_sampling["top_p"],
+                        "min": 0.0,
+                        "max": 1.0,
+                        "step": 0.01,
+                        "tooltip": "Recommended top_p for the selected model & mode.",
+                    },
+                ),
+                "top_k": (
+                    "INT",
+                    {
+                        "default": default_sampling["top_k"],
+                        "min": 0,
+                        "max": 1000,
+                        "tooltip": "Recommended top_k (0 = disabled).",
+                    },
+                ),
+                "min_p": (
+                    "FLOAT",
+                    {
+                        "default": default_sampling["min_p"],
+                        "min": -1.0,
+                        "max": 1.0,
+                        "step": 0.01,
+                        "tooltip": "Recommended min_p (-1.0 = backend default; 0.0 = disabled).",
+                    },
+                ),
+                "repeat_penalty": (
+                    "FLOAT",
+                    {
+                        "default": default_sampling["repeat_penalty"],
+                        "min": -1.0,
+                        "max": 2.0,
+                        "step": 0.01,
+                        "tooltip": "Recommended repeat_penalty (-1.0 = backend default; 1.0 = disabled).",
+                    },
+                ),
+                "presence_penalty": (
+                    "FLOAT",
+                    {
+                        "default": default_sampling["presence_penalty"],
+                        "min": -1.0,
+                        "max": 2.0,
+                        "step": 0.05,
+                        "tooltip": "Recommended presence_penalty (-1.0 = backend default; 0.0 = disabled).",
+                    },
+                ),
+                "max_tokens": (
+                    "INT",
+                    {
+                        "default": default_sampling["max_tokens"],
+                        "min": 64,
+                        "max": 32768,
+                        "step": 64,
+                        "tooltip": "Recommended max_tokens (automatically raised in thinking mode).",
+                    },
+                ),
+                "context_size": (
+                    "INT",
+                    {
+                        "default": default_sampling["context_size"],
+                        "min": 2048,
+                        "max": 262144,
+                        "step": 1024,
+                        "tooltip": "Recommended context_size for the selected model & mode.",
+                    },
+                ),
             },
             "optional": {
                 "extra_instructions": (
@@ -690,16 +1207,79 @@ class ZiggartGGUFVisionPromptTemplates:
         detail_level: str,
         system_prompt: str,
         user_prompt: str,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
+        min_p: float | None = None,
+        repeat_penalty: float | None = None,
+        presence_penalty: float | None = None,
+        max_tokens: int | None = None,
+        context_size: int | None = None,
         extra_instructions: str = "",
-    ) -> tuple[str, str, bool]:
+    ) -> tuple[
+        str,
+        str,
+        bool,
+        float,
+        float,
+        int,
+        float,
+        float,
+        float,
+        int,
+        int,
+        dict[str, Any],
+    ]:
         fallback_sys, fallback_user, eff_thinking = get_vlm_prompt_template(
             model_preset, bool(thinking_mode), detail_level
         )
+        sampling = get_vlm_sampling_defaults(model_preset, bool(thinking_mode))
+
         out_sys = system_prompt.strip() if isinstance(system_prompt, str) and system_prompt.strip() else fallback_sys
         out_user = user_prompt.strip() if isinstance(user_prompt, str) and user_prompt.strip() else fallback_user
         if isinstance(extra_instructions, str) and extra_instructions.strip():
             out_user = f"{out_user}\n\nAdditional focus:\n{extra_instructions.strip()}"
-        return (out_sys, out_user, eff_thinking)
+
+        out_temp = float(sampling["temperature"] if temperature is None else temperature)
+        out_top_p = float(sampling["top_p"] if top_p is None else top_p)
+        out_top_k = int(sampling["top_k"] if top_k is None else top_k)
+        out_min_p = float(sampling["min_p"] if min_p is None else min_p)
+        out_repeat = float(sampling["repeat_penalty"] if repeat_penalty is None else repeat_penalty)
+        out_presence = float(sampling["presence_penalty"] if presence_penalty is None else presence_penalty)
+        out_max_tokens = int(sampling["max_tokens"] if max_tokens is None else max_tokens)
+        out_context_size = int(sampling["context_size"] if context_size is None else context_size)
+
+        prompt_bundle: dict[str, Any] = {
+            "model_preset": model_preset,
+            "thinking_mode": bool(thinking_mode),
+            "detail_level": detail_level,
+            "system_prompt": out_sys,
+            "user_prompt": out_user,
+            "enable_thinking": eff_thinking,
+            "temperature": out_temp,
+            "top_p": out_top_p,
+            "top_k": out_top_k,
+            "min_p": out_min_p,
+            "repeat_penalty": out_repeat,
+            "presence_penalty": out_presence,
+            "max_tokens": out_max_tokens,
+            "context_size": out_context_size,
+        }
+
+        return (
+            out_sys,
+            out_user,
+            eff_thinking,
+            out_temp,
+            out_top_p,
+            out_top_k,
+            out_min_p,
+            out_repeat,
+            out_presence,
+            out_max_tokens,
+            out_context_size,
+            prompt_bundle,
+        )
 
 
 NODE_CLASS_MAPPINGS = {

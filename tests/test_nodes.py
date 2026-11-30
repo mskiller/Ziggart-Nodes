@@ -144,6 +144,97 @@ class EmbeddedManagerTests(unittest.TestCase):
             "Truncated answer",
         )
 
+    def test_chat_forwards_penalties_and_pops_for_legacy_handlers(self):
+        seen_kwargs = {}
+
+        def modern_handler(**kwargs):
+            seen_kwargs.update(kwargs)
+            return {"choices": [{"message": {"content": "ok"}}]}
+
+        manager = embedded_model.EmbeddedModelManager()
+        manager._model = object()
+        manager._handler = modern_handler
+        ans = manager.chat(
+            [{"role": "user", "content": "hi"}],
+            max_tokens=64,
+            temperature=0.7,
+            top_p=0.8,
+            top_k=20,
+            seed=1,
+            enable_thinking=False,
+            min_p=0.0,
+            repeat_penalty=1.1,
+            presence_penalty=1.5,
+        )
+        self.assertEqual(ans, "ok")
+        self.assertEqual(seen_kwargs["min_p"], 0.0)
+        self.assertEqual(seen_kwargs["repeat_penalty"], 1.1)
+        self.assertEqual(seen_kwargs["presence_penalty"], 1.5)
+
+        def legacy_handler(llama, messages, max_tokens, temperature, top_p, top_k, seed, stream):
+            return {"choices": [{"message": {"content": "legacy ok"}}]}
+
+        manager._handler = legacy_handler
+        ans2 = manager.chat(
+            [{"role": "user", "content": "hi"}],
+            max_tokens=64,
+            temperature=0.7,
+            top_p=0.8,
+            top_k=20,
+            seed=1,
+            enable_thinking=False,
+            min_p=0.0,
+            repeat_penalty=1.1,
+            presence_penalty=1.5,
+        )
+        self.assertEqual(ans2, "legacy ok")
+
+    def test_llama_server_payload_sends_explicit_top_k_zero_and_penalties(self):
+        import json
+
+        sent_payloads = []
+
+        class FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return json.dumps({"choices": [{"message": {"content": "srv ok"}}]}).encode("utf-8")
+
+        def fake_urlopen(req, timeout=None):
+            sent_payloads.append(json.loads(req.data.decode("utf-8")))
+            return FakeResp()
+
+        manager = embedded_model.EmbeddedModelManager()
+        manager._config = embedded_model.ModelConfig(model_path="Inkling-2-Mini.gguf")
+        manager._server_proc = object()
+        manager._server_base_url = "http://127.0.0.1:9999/v1"
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            res = manager.chat(
+                [{"role": "user", "content": "hi"}],
+                max_tokens=512,
+                temperature=1.0,
+                top_p=1.0,
+                top_k=0,
+                seed=7,
+                enable_thinking=True,
+                min_p=0.0,
+                repeat_penalty=1.1,
+                presence_penalty=1.5,
+            )
+        self.assertEqual(res, "srv ok")
+        self.assertEqual(len(sent_payloads), 1)
+        p = sent_payloads[0]
+        self.assertEqual(p["top_k"], 0)
+        self.assertEqual(p["min_p"], 0.0)
+        self.assertEqual(p["repeat_penalty"], 1.1)
+        self.assertEqual(p["presence_penalty"], 1.5)
+        self.assertEqual(p["chat_template_kwargs"], {"enable_thinking": True})
+
     def test_is_compatible_loaded_config_ignores_thread_differences_and_chat_batch(self):
         cfg_a = embedded_model.ModelConfig(
             model_path="model.gguf",
@@ -476,6 +567,137 @@ class NodeExecutionTests(unittest.TestCase):
             self.assertEqual(res3[0], "text reply")
             self.assertIsInstance(fake3.calls[0][-1]["content"], list)
             self.assertTrue(any(p.get("type") == "image_url" for p in fake3.calls[0][-1]["content"]))
+        finally:
+            nodes.MODEL_MANAGER = original
+
+    def test_gguf_vision_prompt_applies_prompt_bundle(self):
+        class FakeManager:
+            def __init__(self):
+                self.calls = []
+
+            def load(self, config, unload_comfy_models_before):
+                self.loaded_config = config
+
+            def chat(self, messages, **kwargs):
+                self.calls.append((messages, kwargs))
+                return "bundled reply"
+
+            def unload(self):
+                pass
+
+        original = nodes.MODEL_MANAGER
+        fake = FakeManager()
+        nodes.MODEL_MANAGER = fake
+        try:
+            bundle = {
+                "system_prompt": "Bundle sys",
+                "user_prompt": "Bundle user",
+                "enable_thinking": True,
+                "temperature": 1.0,
+                "top_p": 0.95,
+                "top_k": 20,
+                "min_p": 0.0,
+                "repeat_penalty": 1.1,
+                "presence_penalty": 1.5,
+                "max_tokens": 3072,
+                "context_size": 16384,
+            }
+            with mock.patch.object(nodes, "_resolve_gguf", side_effect=["model.gguf", ""]):
+                res = nodes.GGUFVisionPrompt().generate(
+                    model=nodes.NO_MODEL,
+                    mmproj=nodes.NO_MMPROJ_TEXT_ONLY,
+                    system_prompt="Ignored sys",
+                    prompt="Ignored user",
+                    free_vram_after=False,
+                    enable_thinking=False,
+                    prompt_bundle=bundle,
+                )
+            self.assertEqual(res[0], "bundled reply")
+            self.assertEqual(fake.loaded_config.context_size, 16384)
+            msgs, chat_kw = fake.calls[0]
+            self.assertEqual(msgs[0]["content"], "Bundle sys")
+            self.assertEqual(msgs[1]["content"], "Bundle user")
+            self.assertEqual(chat_kw["max_tokens"], 3072)
+            self.assertEqual(chat_kw["temperature"], 1.0)
+            self.assertEqual(chat_kw["top_p"], 0.95)
+            self.assertEqual(chat_kw["top_k"], 20)
+            self.assertEqual(chat_kw["min_p"], 0.0)
+            self.assertEqual(chat_kw["repeat_penalty"], 1.1)
+            self.assertEqual(chat_kw["presence_penalty"], 1.5)
+            self.assertTrue(chat_kw["enable_thinking"])
+            session = res[4]
+            self.assertEqual(session.min_p, 0.0)
+            self.assertEqual(session.repeat_penalty, 1.1)
+            self.assertEqual(session.presence_penalty, 1.5)
+        finally:
+            nodes.MODEL_MANAGER = original
+
+    def test_gguf_vision_prompt_widget_order_and_bundle_precedence_and_reviser_sentinels(self):
+        opt_keys = list(nodes.GGUFVisionPrompt.INPUT_TYPES()["optional"].keys())
+        self.assertLess(opt_keys.index("caption_preset"), opt_keys.index("min_p"))
+        self.assertLess(opt_keys.index("verbosity"), opt_keys.index("min_p"))
+        self.assertEqual(
+            opt_keys[opt_keys.index("caption_preset") :],
+            ["caption_preset", "verbosity", "min_p", "repeat_penalty", "presence_penalty", "prompt_bundle"],
+        )
+
+        class FakeManager:
+            def __init__(self):
+                self.calls = []
+
+            def load(self, config, unload_comfy_models_before):
+                pass
+
+            def chat(self, messages, **kwargs):
+                self.calls.append((messages, kwargs))
+                return "bundle wins"
+
+            def unload(self):
+                pass
+
+        original = nodes.MODEL_MANAGER
+        fake = FakeManager()
+        nodes.MODEL_MANAGER = fake
+        try:
+            bundle = {
+                "system_prompt": "Bundle sys",
+                "user_prompt": "Bundle user",
+                "enable_thinking": False,
+            }
+            with mock.patch.object(nodes, "_resolve_gguf", side_effect=["model.gguf", ""]):
+                nodes.GGUFVisionPrompt().generate(
+                    model=nodes.NO_MODEL,
+                    mmproj=nodes.NO_MMPROJ_TEXT_ONLY,
+                    system_prompt="Ignored",
+                    prompt="Ignored",
+                    free_vram_after=False,
+                    enable_thinking=False,
+                    caption_preset="danbooru_pony_tags",
+                    prompt_bundle=bundle,
+                )
+            msgs, _ = fake.calls[0]
+            self.assertEqual(msgs[0]["content"], "Bundle sys")
+            self.assertEqual(msgs[1]["content"], "Bundle user")
+
+            # ZiggartGGUFVisionPromptReviser normalizes negative sentinel top_p / top_k
+            fake.calls.clear()
+            with mock.patch.object(nodes, "_resolve_gguf", side_effect=["m.gguf", "mm.gguf"]):
+                orig_img = np.zeros((1, 4, 4, 3), dtype=np.float32)
+                gen_img = np.zeros((1, 4, 4, 3), dtype=np.float32)
+                nodes.ZiggartGGUFVisionPromptReviser().revise(
+                    original_image=orig_img,
+                    generated_image=gen_img,
+                    current_prompt="initial",
+                    model=nodes.NO_MODEL,
+                    mmproj=nodes.NO_MMPROJ,
+                    free_vram_after=False,
+                    enable_thinking=False,
+                    top_p=-1.0,
+                    top_k=-1,
+                )
+            _, rev_kw = fake.calls[0]
+            self.assertEqual(rev_kw["top_p"], 0.9)
+            self.assertEqual(rev_kw["top_k"], 40)
         finally:
             nodes.MODEL_MANAGER = original
 
