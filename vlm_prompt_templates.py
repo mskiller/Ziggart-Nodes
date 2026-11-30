@@ -1,0 +1,718 @@
+"""Prebuilt editable Krea 2 (Qwen3-VL-4B) VLM prompt templates for GGUF Vision Prompt."""
+
+from __future__ import annotations
+
+from typing import Any
+
+try:
+    from server import PromptServer
+    from aiohttp import web
+except Exception:
+    PromptServer = None
+    web = None
+
+
+DETAIL_LEVELS: tuple[str, ...] = ("medium", "short", "detailed")
+
+DETAIL_LEVEL_GUIDANCE: dict[str, str] = {
+    "short": (
+        "Target length: 50-80 words in one tight plain-text paragraph focusing on the primary subject, "
+        "key tactile materials, main light source, and camera framing."
+    ),
+    "medium": (
+        "Target length: 90-145 words in one cohesive plain-text paragraph balancing subject, attire, "
+        "tactile materials, spatial anchors, lighting, lens framing, and artistic medium."
+    ),
+    "detailed": (
+        "Target length: 150-220 words in one richly descriptive plain-text paragraph covering foreground, "
+        "midground, and background staging, fine textures, exact lighting interplay, camera optics, and "
+        "atmosphere—strictly staying well below 512 tokens."
+    ),
+}
+
+DEFAULT_MODEL_PRESET = "Qwen3.5-9B"
+_FALLBACK_MODEL_PRESET = "Generic VLM (Universal Fallback)"
+
+_KREA2_OUTPUT_CONTRACT = (
+    "Output ONLY one continuous plain-text paragraph of natural descriptive prose for Krea 2 "
+    "(Qwen3-VL-4B text encoder). Use zero markdown, zero bullet points, zero headings, and zero "
+    "preamble such as 'This image shows' or 'Here is your prompt'. Front-load the primary subject, "
+    "identity, expression, and action in the first sentence, then flow smoothly through attire and "
+    "tactile surface materials, foreground/midground/background physical contact anchors, lighting "
+    "direction and quality, camera focal length and depth of field, and artistic medium/color palette. "
+    "Use strictly positive phrasing—never write 'no blur', 'without glasses', or 'avoid'—and never use "
+    "empty quality buzzwords like 'masterpiece', '8k', 'best quality', 'photorealistic', or "
+    "'ultra-detailed'. Enclose any visible text in double quotes (\"...\") with font style and exact surface placement."
+)
+
+_KREA2_USER_FLOW = (
+    "Describe this image as a direct Krea 2 generation prompt following this exact order: "
+    "(1) core subject, appearance, expression, and physical action; "
+    "(2) clothing and concrete tactile materials (fabric weave, brushed metal, weathered leather, skin texture); "
+    "(3) setting, spatial layout, and physical contact anchors rather than bare crop labels; "
+    "(4) light sources, direction, shadows, and atmospheric haze; "
+    "(5) camera angle, lens focal length, and depth of field; "
+    "(6) artistic medium, visual style, and color palette. "
+    "Keep phrasing strictly positive (no 'no/without' negations), omit quality buzzwords, "
+    "quote any visible text in double quotes with its surface placement, and output one plain-text paragraph only."
+)
+
+
+VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
+    "Qwen3.5-9B": {
+        "family": "Qwen 3.5",
+        "supports_native_thinking": True,
+        "notes": "Native multimodal Qwen 3.5 9B; uses enable_thinking for <think> reasoning.",
+        "non_thinking": {
+            "system": (
+                "You are an expert Krea 2 image-prompt writer using the Qwen3-VL-4B text encoder. "
+                + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": _KREA2_USER_FLOW,
+        },
+        "thinking": {
+            "system": (
+                "You are an expert Krea 2 image-prompt writer using the Qwen3-VL-4B text encoder. "
+                "Inside your internal thinking, run a concise 5-step audit: "
+                "(1) identify primary subject, pose, and tactile materials; "
+                "(2) map foreground/midground/background and physical contact anchors; "
+                "(3) inspect light direction, shadows, and camera optics/medium; "
+                "(4) verify exact quoted visible typography if present; "
+                "(5) rewrite any negations into positive visual cues, strip buzzwords, and stay well under 512 tokens. "
+                "After thinking, " + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": (
+                "Think step by step through the visual layers and typography first, then write ONLY the final "
+                "Krea 2 prompt. " + _KREA2_USER_FLOW
+            ),
+        },
+    },
+    "Qwen3.5-27B": {
+        "family": "Qwen 3.5",
+        "supports_native_thinking": True,
+        "notes": "Dense 27B multimodal Qwen 3.5; stronger optical, material, and spatial precision.",
+        "non_thinking": {
+            "system": (
+                "You are a senior Krea 2 visual prompt director writing for the Qwen3-VL-4B text encoder. "
+                "Prioritize precise optical vocabulary, micro-surface material contrast, and unambiguous spatial "
+                "prepositions linking subjects to their surroundings. " + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": (
+                "Translate this image into a high-precision Krea 2 prompt with vivid material textures, "
+                "clear spatial prepositions, and natural optical framing. " + _KREA2_USER_FLOW
+            ),
+        },
+        "thinking": {
+            "system": (
+                "You are a senior Krea 2 visual prompt director writing for the Qwen3-VL-4B text encoder. "
+                "In your internal thinking block, carefully verify: subtle material interactions with light, "
+                "exact spatial hierarchy across foreground/midground/background, physical contact points, "
+                "literal text strings in quotes, and strict removal of negations or buzzwords while keeping "
+                "the final prose dense and comfortably under 512 tokens. After thinking, "
+                + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": (
+                "Reason internally about spatial depth, material-light interaction, and exact typography, "
+                "then output ONLY the final Krea 2 paragraph. " + _KREA2_USER_FLOW
+            ),
+        },
+    },
+    "Qwen3.8-27B": {
+        "family": "Qwen 3.8",
+        "supports_native_thinking": True,
+        "notes": "Native multimodal Qwen 3.8 27B; high spatial nuance and multi-subject discrimination.",
+        "non_thinking": {
+            "system": (
+                "You are an elite Krea 2 prompt architect targeting the Qwen3-VL-4B text encoder. "
+                "Deliver razor-sharp attribute ownership so colors, textures, and poses bind cleanly to each "
+                "subject without blending. " + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": (
+                "Convert this image into a clean, attribute-locked Krea 2 generation prompt with exact optical, "
+                "material, and environmental grounding. " + _KREA2_USER_FLOW
+            ),
+        },
+        "thinking": {
+            "system": (
+                "You are an elite Krea 2 prompt architect targeting the Qwen3-VL-4B text encoder. "
+                "During internal reasoning, audit multi-subject attribute ownership, light-to-surface reflections, "
+                "camera focal-length perspective, physical contact anchors, exact quoted typography, and "
+                "positive-only compression under 512 tokens. Once done thinking, " + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": (
+                "Use internal reasoning to lock every subject attribute, spatial anchor, and optical cue, "
+                "then emit ONLY the single final Krea 2 prompt paragraph. " + _KREA2_USER_FLOW
+            ),
+        },
+    },
+    "Qwen3-VL (8B / 32B)": {
+        "family": "Qwen3-VL",
+        "supports_native_thinking": True,
+        "notes": "ComfyUI staple with arbitrary aspect fidelity and elite OCR/quoted-text accuracy.",
+        "non_thinking": {
+            "system": (
+                "You are a Krea 2 prompt specialist aligned with the Qwen3-VL-4B encoder family. "
+                "Pay special attention to uncropped framing geometry and exact verbatim transcription of any "
+                "signs, labels, or typography in double quotes. " + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": (
+                "Capture the exact framing, tactile surfaces, lighting, and any literal text in double quotes "
+                "as a clean Krea 2 prompt. " + _KREA2_USER_FLOW
+            ),
+        },
+        "thinking": {
+            "system": (
+                "You are a Krea 2 prompt specialist aligned with the Qwen3-VL-4B encoder family. "
+                "Inside internal thinking, verify uncropped aspect/framing cues, transcribe any visible text "
+                "character-by-character with its surface and font style, confirm material textures and "
+                "lighting direction, and purge negations and quality buzzwords. After thinking, "
+                + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": (
+                "Audit framing, surface details, and exact visible text inside your thinking pass, then output "
+                "ONLY the single plain-text Krea 2 paragraph. " + _KREA2_USER_FLOW
+            ),
+        },
+    },
+    "Ornith-1.5-9B": {
+        "family": "Ornith",
+        "supports_native_thinking": True,
+        "notes": "Qwen3.5-based RL model; uses /nothink in system prompt to disable scaffolding traces.",
+        "non_thinking": {
+            "system": (
+                "/nothink\n"
+                "You are an expert Krea 2 image-prompt writer targeting the Qwen3-VL-4B text encoder. "
+                "Do NOT produce step-by-step plans, outlines, numbered scaffolds, or reasoning commentary. "
+                + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": (
+                "Write the single plain-text Krea 2 prompt directly with no outline or scaffolding. "
+                + _KREA2_USER_FLOW
+            ),
+        },
+        "thinking": {
+            "system": (
+                "You are an expert Krea 2 image-prompt writer targeting the Qwen3-VL-4B text encoder. "
+                "Channel all structured visual decomposition and self-checking strictly inside your internal "
+                "<think> reasoning block; never leak numbered lists, scaffolds, or notes into the final reply. "
+                "After </think>, " + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": (
+                "Keep your visual decomposition inside internal reasoning, then output ONLY one clean "
+                "unformatted Krea 2 prose paragraph. " + _KREA2_USER_FLOW
+            ),
+        },
+    },
+    "Gemma-4-E4B": {
+        "family": "Gemma 4",
+        "supports_native_thinking": True,
+        "notes": "Compact edge Gemma 4 multimodal model; best with concise, concrete visual directives.",
+        "non_thinking": {
+            "system": (
+                "Write one clean, direct Krea 2 image prompt for the Qwen3-VL-4B encoder. "
+                "Stay concrete and factual about visible objects, textures, light, and framing. "
+                + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": (
+                "Describe only what is clearly visible in this image as a concise, positive-only Krea 2 prompt. "
+                + _KREA2_USER_FLOW
+            ),
+        },
+        "thinking": {
+            "system": (
+                "Write one clean Krea 2 image prompt for the Qwen3-VL-4B encoder. "
+                "Keep your internal thought channel brief and focused (under 250 tokens): list the core "
+                "subject, materials, spatial anchors, light, and lens, verify zero negations or buzzwords, "
+                "then output the final prose. " + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": (
+                "Briefly check the core visual elements in your thought channel, then output ONLY the single "
+                "plain-text Krea 2 prompt. " + _KREA2_USER_FLOW
+            ),
+        },
+    },
+    "Gemma-4-12B": {
+        "family": "Gemma 4",
+        "supports_native_thinking": True,
+        "notes": "Dense 12B Gemma 4 multimodal; thinking OFF by default, bounded thought channel when ON.",
+        "non_thinking": {
+            "system": (
+                "You are an expert Krea 2 prompt writer for the Qwen3-VL-4B text encoder. "
+                "Follow strict visual grounding with rich tactile materials and physical contact anchors. "
+                + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": _KREA2_USER_FLOW,
+        },
+        "thinking": {
+            "system": (
+                "You are an expert Krea 2 prompt writer for the Qwen3-VL-4B text encoder. "
+                "Keep your internal thought channel disciplined and concise: inspect subject action, "
+                "surface materials, spatial staging, lighting, optics, and exact quoted text without "
+                "rambling, then emit ONLY the final plain-text prompt. " + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": (
+                "Perform a concise visual verification in your thought channel, then write ONLY the single "
+                "Krea 2 prose paragraph. " + _KREA2_USER_FLOW
+            ),
+        },
+    },
+    "Gemma-4-26B-A4B": {
+        "family": "Gemma 4 MoE",
+        "supports_native_thinking": True,
+        "notes": "Gemma 4 MoE (26B total / 4B active); fast inference with strong descriptive routing.",
+        "non_thinking": {
+            "system": (
+                "You are a fast, disciplined Krea 2 prompt writer for Qwen3-VL-4B. "
+                "Ground every phrase strictly in visible evidence—concrete materials, spatial contact, "
+                "lighting geometry, and camera optics. " + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": (
+                "Ground every detail in what is visible and output a crisp Krea 2 paragraph. " + _KREA2_USER_FLOW
+            ),
+        },
+        "thinking": {
+            "system": (
+                "You are a disciplined Krea 2 prompt writer for Qwen3-VL-4B. "
+                "Use a compact internal thought pass solely to cross-check visible facts, tactile textures, "
+                "spatial order, and positive-only phrasing without inventing unseen details. "
+                "Then " + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": (
+                "Quickly verify visible facts and positive phrasing in your thought channel, then output ONLY "
+                "the final Krea 2 paragraph. " + _KREA2_USER_FLOW
+            ),
+        },
+    },
+    "Gemma-4-31B": {
+        "family": "Gemma 4",
+        "supports_native_thinking": True,
+        "notes": "Flagship dense 31B Gemma 4; excels at nuanced color, light interplay, and composition.",
+        "non_thinking": {
+            "system": (
+                "You are a master photographic and artistic prompt writer for Krea 2 (Qwen3-VL-4B). "
+                "Articulate subtle color temperatures, surface micro-textures, lens bokeh, and layered "
+                "spatial staging in natural prose. " + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": (
+                "Craft a nuanced, optically accurate Krea 2 prompt capturing subtle materials, lighting, "
+                "and spatial hierarchy. " + _KREA2_USER_FLOW
+            ),
+        },
+        "thinking": {
+            "system": (
+                "You are a master photographic and artistic prompt writer for Krea 2 (Qwen3-VL-4B). "
+                "Use a focused internal thought channel to synthesize subject pose, surface textures, "
+                "foreground-to-background depth, lighting contrast, optical framing, and quoted text while "
+                "keeping the final paragraph compact and strictly below 512 tokens. " + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": (
+                "Synthesize the optical, material, and compositional nuances in your thought channel, then "
+                "output ONLY the final Krea 2 paragraph. " + _KREA2_USER_FLOW
+            ),
+        },
+    },
+    "GLM-4.6V-Flash (9B)": {
+        "family": "GLM-4V",
+        "supports_native_thinking": True,
+        "notes": "Fast 9B GLM-4.6V model; explicitly locked to English to prevent Chinese drift.",
+        "non_thinking": {
+            "system": (
+                "CRITICAL LANGUAGE RULE: Think and write strictly in English only. Never output Chinese characters. "
+                "You are an expert Krea 2 prompt writer for the Qwen3-VL-4B text encoder. "
+                + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": (
+                "Write strictly in English. " + _KREA2_USER_FLOW
+            ),
+        },
+        "thinking": {
+            "system": (
+                "CRITICAL LANGUAGE RULE: Reason strictly in English and write the final prompt strictly in English. "
+                "Never switch to Chinese during thinking or in the final answer. "
+                "You are an expert Krea 2 prompt writer for the Qwen3-VL-4B text encoder. "
+                "Briefly verify subject, materials, spatial anchors, lighting, optics, and positive-only phrasing "
+                "in English inside <think>, then " + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": (
+                "Reason strictly in English and output ONLY the final English Krea 2 prompt. "
+                + _KREA2_USER_FLOW
+            ),
+        },
+    },
+    "GLM-4.1V-9B-Thinking": {
+        "family": "GLM-4V",
+        "supports_native_thinking": True,
+        "notes": "RL-trained 9B reasoning VLM; emits <think>...</think><answer>...</answer> and locks to English.",
+        "non_thinking": {
+            "system": (
+                "CRITICAL LANGUAGE RULE: Respond strictly in English only; never output Chinese text. "
+                "You are an expert Krea 2 prompt writer for the Qwen3-VL-4B text encoder. "
+                + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": (
+                "Output the final English Krea 2 prompt directly with no extra commentary. "
+                + _KREA2_USER_FLOW
+            ),
+        },
+        "thinking": {
+            "system": (
+                "CRITICAL LANGUAGE RULE: Reason strictly in English inside <think>...</think> and write the "
+                "final English prompt cleanly afterward (or inside <answer>...</answer> if your template uses it). "
+                "Never output Chinese text. You are an expert Krea 2 prompt writer for Qwen3-VL-4B. "
+                + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": (
+                "Analyze the scene in English inside your reasoning pass, then deliver ONLY the final English "
+                "Krea 2 plain-text prompt. " + _KREA2_USER_FLOW
+            ),
+        },
+    },
+    "Inkling-2-Mini": {
+        "family": "Inkling 2",
+        "supports_native_thinking": True,
+        "notes": "Looped MoE VLM (inkling2_loop); uses ultra-minimal system prompt to prevent loop stalls.",
+        "non_thinking": {
+            "system": (
+                "Thinking effort level: minimal\n"
+                "You write concise, factual English image prompts for Krea 2. Output one plain-text paragraph only."
+            ),
+            "user": _KREA2_USER_FLOW,
+        },
+        "thinking": {
+            "system": (
+                "Thinking effort level: low\n"
+                "You write factual English image prompts for Krea 2. Reason briefly, then output one plain-text paragraph."
+            ),
+            "user": (
+                "Check subject, materials, spatial anchors, lighting, and positive-only wording briefly, then "
+                "output one plain-text paragraph. " + _KREA2_USER_FLOW
+            ),
+        },
+    },
+    "JoyCaption Beta One": {
+        "family": "JoyCaption",
+        "supports_native_thinking": False,
+        "notes": "Non-thinking captioning specialist; emits clean descriptive prose without assistant chatter.",
+        "non_thinking": {
+            "system": (
+                "You are a precise visual captioner creating prompts for Krea 2 (Qwen3-VL-4B). "
+                + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": (
+                "Write a detailed, factual descriptive caption of this image formatted as a single Krea 2 "
+                "generation prompt without quality tags or negations. " + _KREA2_USER_FLOW
+            ),
+        },
+        "thinking": {
+            "system": (
+                "You are a precise visual captioner creating prompts for Krea 2 (Qwen3-VL-4B). "
+                "First write a brief visual checklist inside <think>...</think> tags checking subject, "
+                "materials, spatial placement, lighting, camera, and quoted text. Immediately after </think>, "
+                + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": (
+                "Begin with a concise <think>...</think> visual checklist, then immediately write ONLY the "
+                "single plain-text Krea 2 caption paragraph. " + _KREA2_USER_FLOW
+            ),
+        },
+    },
+    "InternVL3.5 (4B / 8B)": {
+        "family": "InternVL 3.5",
+        "supports_native_thinking": True,
+        "notes": "Strong fine-grained visual detail extraction for dense scenes and textures.",
+        "non_thinking": {
+            "system": (
+                "You are a detail-oriented Krea 2 prompt writer targeting Qwen3-VL-4B. "
+                "Extract fine surface textures, secondary props, and crisp spatial relationships without "
+                "losing narrative flow. " + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": (
+                "Examine fine textures, background layers, and lighting cues, then write a cohesive Krea 2 prompt. "
+                + _KREA2_USER_FLOW
+            ),
+        },
+        "thinking": {
+            "system": (
+                "You are a detail-oriented Krea 2 prompt writer targeting Qwen3-VL-4B. "
+                "In your internal thinking, inspect fine-grained textures, secondary background objects, "
+                "contact surfaces, lighting falloff, and visible text before compressing them into one "
+                "coherent prose paragraph under 512 tokens. After thinking, " + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": (
+                "Inspect fine visual details and spatial layers in your thinking step, then output ONLY the "
+                "final Krea 2 prompt paragraph. " + _KREA2_USER_FLOW
+            ),
+        },
+    },
+    "MiniCPM-V 4.5 (8B)": {
+        "family": "MiniCPM-V",
+        "supports_native_thinking": False,
+        "notes": "Compact 8B consumer-GPU VLM tuned for rich concrete image captioning.",
+        "non_thinking": {
+            "system": (
+                "You are an expert Krea 2 visual prompt writer for Qwen3-VL-4B. "
+                "Describe concrete visible textures, colors, poses, and lighting clearly in plain English prose. "
+                + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": _KREA2_USER_FLOW,
+        },
+        "thinking": {
+            "system": (
+                "You are an expert Krea 2 visual prompt writer for Qwen3-VL-4B. "
+                "First draft a short structured observation inside <think>...</think> (subject, textures, "
+                "layout, lighting, lens, positive-only check), then immediately after </think>, "
+                + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": (
+                "Draft a short <think>...</think> visual observation first, then output ONLY the single "
+                "plain-text Krea 2 prompt. " + _KREA2_USER_FLOW
+            ),
+        },
+    },
+    "Ministral-3 (3B / 8B)": {
+        "family": "Ministral 3",
+        "supports_native_thinking": True,
+        "notes": "Low-VRAM, low-latency Mistral vision model; works best with crisp structured directives.",
+        "non_thinking": {
+            "system": (
+                "You are a concise, accurate Krea 2 prompt writer for Qwen3-VL-4B. "
+                "Avoid fluff and describe visible subjects, materials, spatial anchors, lighting, and camera "
+                "framing in clean English prose. " + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": _KREA2_USER_FLOW,
+        },
+        "thinking": {
+            "system": (
+                "You are a concise, accurate Krea 2 prompt writer for Qwen3-VL-4B. "
+                "Use a brief internal reasoning pass to organize subject, tactile materials, spatial anchors, "
+                "light, optics, and positive-only wording, then " + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": (
+                "Briefly organize the visual facts in internal reasoning, then output ONLY the final Krea 2 "
+                "paragraph. " + _KREA2_USER_FLOW
+            ),
+        },
+    },
+    "Pixtral-12B": {
+        "family": "Pixtral",
+        "supports_native_thinking": False,
+        "notes": "12B Mistral vision model; clean natural prose when instructed directly.",
+        "non_thinking": {
+            "system": (
+                "You are a visual prompt engineer writing directly for Krea 2 (Qwen3-VL-4B). "
+                + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": _KREA2_USER_FLOW,
+        },
+        "thinking": {
+            "system": (
+                "You are a visual prompt engineer writing directly for Krea 2 (Qwen3-VL-4B). "
+                "First perform a brief visual audit inside <think>...</think> covering subject, materials, "
+                "spatial staging, lighting, lens, and quoted text. Right after </think>, "
+                + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": (
+                "Audit the image briefly inside <think>...</think>, then write ONLY the final single-paragraph "
+                "Krea 2 prompt. " + _KREA2_USER_FLOW
+            ),
+        },
+    },
+    "MiMo-VL-7B": {
+        "family": "MiMo-VL",
+        "supports_native_thinking": True,
+        "notes": "Xiaomi 7B RL reasoning VLM; strong spatial and OCR grounding inside <think>.",
+        "non_thinking": {
+            "system": (
+                "You are an expert Krea 2 image-prompt writer targeting the Qwen3-VL-4B text encoder. "
+                + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": _KREA2_USER_FLOW,
+        },
+        "thinking": {
+            "system": (
+                "You are an expert Krea 2 image-prompt writer targeting the Qwen3-VL-4B text encoder. "
+                "Use your internal <think> reasoning to verify spatial placement, material textures, lighting, "
+                "camera framing, exact quoted text, and positive-only phrasing. After </think>, "
+                + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": (
+                "Verify spatial layout, materials, and exact text inside your thinking pass, then output ONLY "
+                "the final Krea 2 prose paragraph. " + _KREA2_USER_FLOW
+            ),
+        },
+    },
+    "Generic VLM (Universal Fallback)": {
+        "family": "Universal",
+        "supports_native_thinking": True,
+        "notes": "Universal Krea 2 (Qwen3-VL-4B) baseline compatible with any GGUF or OpenAI VLM.",
+        "non_thinking": {
+            "system": (
+                "You are an expert Krea 2 image-prompt writer targeting the Qwen3-VL-4B text encoder. "
+                + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": _KREA2_USER_FLOW,
+        },
+        "thinking": {
+            "system": (
+                "You are an expert Krea 2 image-prompt writer targeting the Qwen3-VL-4B text encoder. "
+                "First verify subject, materials, spatial anchors, lighting, optics, typography, and "
+                "positive-only phrasing inside your internal reasoning pass. After thinking, "
+                + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": (
+                "Think through the visual composition and constraints first, then output ONLY the single "
+                "plain-text Krea 2 prompt. " + _KREA2_USER_FLOW
+            ),
+        },
+    },
+}
+
+
+def get_vlm_prompt_template(
+    model_preset: str,
+    thinking_mode: bool = False,
+    detail_level: str = "medium",
+) -> tuple[str, str, bool]:
+    """Return (system_prompt, user_prompt, effective_enable_thinking) for a model preset."""
+    entry = VLM_PROMPT_TEMPLATES.get(model_preset) or VLM_PROMPT_TEMPLATES[_FALLBACK_MODEL_PRESET]
+    mode_key = "thinking" if bool(thinking_mode) else "non_thinking"
+    mode_prompts = entry[mode_key]
+    guidance = DETAIL_LEVEL_GUIDANCE.get(detail_level, DETAIL_LEVEL_GUIDANCE["medium"])
+    sys_prompt = mode_prompts["system"].strip()
+    user_prompt = f"{mode_prompts['user'].strip()}\n\n{guidance}"
+    effective_enable_thinking = bool(thinking_mode) and bool(entry.get("supports_native_thinking", True))
+    return sys_prompt, user_prompt, effective_enable_thinking
+
+
+def build_templates_payload() -> dict[str, Any]:
+    """Build the JSON-serializable template catalog served to the ComfyUI frontend."""
+    models_payload: dict[str, Any] = {}
+    for name, spec in VLM_PROMPT_TEMPLATES.items():
+        models_payload[name] = {
+            "family": spec["family"],
+            "supports_native_thinking": bool(spec["supports_native_thinking"]),
+            "notes": spec["notes"],
+            "non_thinking": {
+                "system": spec["non_thinking"]["system"],
+                "user": spec["non_thinking"]["user"],
+            },
+            "thinking": {
+                "system": spec["thinking"]["system"],
+                "user": spec["thinking"]["user"],
+            },
+        }
+    return {
+        "default_model": DEFAULT_MODEL_PRESET,
+        "detail_levels": list(DETAIL_LEVELS),
+        "detail_guidance": dict(DETAIL_LEVEL_GUIDANCE),
+        "models": models_payload,
+    }
+
+
+class ZiggartGGUFVisionPromptTemplates:
+    """Editable prebuilt System & User Prompt templates tailored per GGUF VLM for Krea 2 (Qwen3-VL-4B)."""
+
+    DESCRIPTION = (
+        "Provides prebuilt, editable System Prompt and User Prompt templates tailored to popular GGUF VLMs "
+        "(Qwen3.5/3.8/VL, Ornith-1.5-9B, Gemma 4, GLM-4.6V/4.1V, Inkling-2-Mini, JoyCaption, InternVL3.5, "
+        "MiniCPM-V 4.5, Ministral-3, Pixtral-12B, MiMo-VL) optimized for Krea 2 using Qwen3-VL-4B as CLIP. "
+        "Toggling thinking_mode or changing model_preset updates the editable text boxes in the UI."
+    )
+    CATEGORY = "Ziggart/LLM"
+    FUNCTION = "build_prompts"
+    RETURN_TYPES = ("STRING", "STRING", "BOOLEAN")
+    RETURN_NAMES = ("system_prompt", "user_prompt", "enable_thinking")
+    OUTPUT_TOOLTIPS = (
+        "System prompt tailored for the selected VLM (connect to GGUF Vision Prompt system_prompt).",
+        "User prompt tailored for Krea 2 / Qwen3-VL-4B (connect to GGUF Vision Prompt prompt).",
+        "Thinking mode toggle synced with the selected VLM (connect to GGUF Vision Prompt enable_thinking).",
+    )
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        default_sys, default_user, _ = get_vlm_prompt_template(DEFAULT_MODEL_PRESET, False, "medium")
+        return {
+            "required": {
+                "model_preset": (
+                    list(VLM_PROMPT_TEMPLATES.keys()),
+                    {
+                        "default": DEFAULT_MODEL_PRESET,
+                        "tooltip": "Select the target GGUF VLM to populate its tailored Krea 2 System & User prompts.",
+                    },
+                ),
+                "thinking_mode": (
+                    "BOOLEAN",
+                    {
+                        "default": False,
+                        "tooltip": "Switch between Non-Thinking (fast direct prose) and Thinking (guided visual audit) templates.",
+                    },
+                ),
+                "detail_level": (
+                    list(DETAIL_LEVELS),
+                    {
+                        "default": "medium",
+                        "tooltip": "Controls target word-count density (short: 50-80w, medium: 90-145w, detailed: 150-220w).",
+                    },
+                ),
+                "system_prompt": (
+                    "STRING",
+                    {
+                        "default": default_sys,
+                        "multiline": True,
+                        "tooltip": "Editable system prompt pre-populated from the selected model & thinking mode.",
+                    },
+                ),
+                "user_prompt": (
+                    "STRING",
+                    {
+                        "default": default_user,
+                        "multiline": True,
+                        "tooltip": "Editable user prompt pre-populated from the selected model, thinking mode & detail level.",
+                    },
+                ),
+            },
+            "optional": {
+                "extra_instructions": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "multiline": True,
+                        "tooltip": "Optional extra focus or style instructions appended to user_prompt without overwriting the editable template.",
+                    },
+                ),
+            },
+        }
+
+    def build_prompts(
+        self,
+        model_preset: str,
+        thinking_mode: bool,
+        detail_level: str,
+        system_prompt: str,
+        user_prompt: str,
+        extra_instructions: str = "",
+    ) -> tuple[str, str, bool]:
+        fallback_sys, fallback_user, eff_thinking = get_vlm_prompt_template(
+            model_preset, bool(thinking_mode), detail_level
+        )
+        out_sys = system_prompt.strip() if isinstance(system_prompt, str) and system_prompt.strip() else fallback_sys
+        out_user = user_prompt.strip() if isinstance(user_prompt, str) and user_prompt.strip() else fallback_user
+        if isinstance(extra_instructions, str) and extra_instructions.strip():
+            out_user = f"{out_user}\n\nAdditional focus:\n{extra_instructions.strip()}"
+        return (out_sys, out_user, eff_thinking)
+
+
+NODE_CLASS_MAPPINGS = {
+    "ZiggartGGUFVisionPromptTemplates": ZiggartGGUFVisionPromptTemplates,
+}
+
+NODE_DISPLAY_NAME_MAPPINGS = {
+    "ZiggartGGUFVisionPromptTemplates": "GGUF Vision Prompt Templates (Krea2)",
+}
+
+
+if PromptServer is not None and getattr(PromptServer, "instance", None) is not None and web is not None:
+
+    @PromptServer.instance.routes.get("/ziggart/vlm_prompt_templates")
+    async def ziggart_get_vlm_prompt_templates(_request):
+        return web.json_response(build_templates_payload())

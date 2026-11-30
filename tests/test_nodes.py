@@ -130,6 +130,20 @@ class EmbeddedManagerTests(unittest.TestCase):
         )
         self.assertEqual(answer, "Clean final prompt")
 
+    def test_strip_thinking_tags_unwraps_answer_tags(self):
+        self.assertEqual(
+            embedded_model.strip_thinking_tags("<think>reasoning</think>\n<answer>Clean Krea2 prompt.</answer>"),
+            "Clean Krea2 prompt.",
+        )
+        self.assertEqual(
+            embedded_model.strip_thinking_tags("<answer>Direct wrapped answer.</answer>"),
+            "Direct wrapped answer.",
+        )
+        self.assertEqual(
+            embedded_model.strip_thinking_tags("<think>reasoning</think>\n<answer>Truncated answer"),
+            "Truncated answer",
+        )
+
     def test_is_compatible_loaded_config_ignores_thread_differences_and_chat_batch(self):
         cfg_a = embedded_model.ModelConfig(
             model_path="model.gguf",

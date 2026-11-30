@@ -224,17 +224,21 @@ _THOUGHT_TAG_UNCLOSED_RE = re.compile(
 )
 
 _ALL_THINK_MARKERS_RE = re.compile(
-    r"</?think>|<\|?thought\|?>|</\|?thought\|?>|<\|channel\|?>\s*thought\b|<\|?channel\|?>",
+    r"</?think>|<\|?thought\|?>|</\|?thought\|?>|<\|channel\|?>\s*thought\b|<\|?channel\|?>|</?answer>",
     re.IGNORECASE,
 )
+
+# GLM-4.1V-Thinking wraps final output in <answer>...</answer>
+_ANSWER_TAG_RE = re.compile(r"</?answer>", re.IGNORECASE)
 
 
 def strip_thinking_tags(text: str) -> str:
     """
     Removes <think>...</think>, Gemma 4 <|channel>thought...<channel|>, and
-    <thought>...</thought> reasoning blocks emitted by thinking VLMs while handling
-    truncated unclosed blocks and preserving fallback content if the entire response
-    was inside a thinking block.
+    <thought>...</thought> reasoning blocks emitted by thinking VLMs, unwraps
+    <answer>...</answer> tags (e.g. GLM-4.1V-9B-Thinking), handles truncated
+    unclosed blocks, and preserves fallback content if the entire response was
+    inside a thinking block.
     """
     if not isinstance(text, str) or not text:
         return ""
@@ -246,6 +250,8 @@ def strip_thinking_tags(text: str) -> str:
         and "<channel|>" not in low
         and "<thought>" not in low
         and "<|thought|>" not in low
+        and "<answer" not in low
+        and "</answer>" not in low
     ):
         return text.strip()
 
@@ -269,7 +275,7 @@ def strip_thinking_tags(text: str) -> str:
         before_open = _THOUGHT_TAG_UNCLOSED_RE.sub("", cleaned).strip()
         cleaned = before_open if before_open else ""
 
-    cleaned = cleaned.strip()
+    cleaned = _ANSWER_TAG_RE.sub("", cleaned).strip()
     if cleaned:
         return cleaned
 
