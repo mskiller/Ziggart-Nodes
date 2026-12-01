@@ -14,6 +14,7 @@ from .detailer_nodes import (
     SAMPLER_NAMES,
     SCHEDULER_NAMES,
     ZiggartDetailerKrea2,
+    _safe_interpolate_nhwc,
     create_feathered_mask,
     crop_with_padding,
     detect_objects_with_vlm,
@@ -36,6 +37,25 @@ from .nodes import (
     _resolve_gguf,
     image_to_data_uri,
 )
+
+
+def _extract_first_json_object(text: str) -> dict[str, Any] | None:
+    """Extracts the first balanced JSON object from raw model text."""
+    decoder = json.JSONDecoder()
+    idx = 0
+    n = len(text)
+    while idx < n:
+        brace_pos = text.find("{", idx)
+        if brace_pos == -1:
+            return None
+        try:
+            obj, _end = decoder.raw_decode(text, brace_pos)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+        idx = brace_pos + 1
+    return None
 
 
 def _build_vlm_config(
@@ -234,8 +254,8 @@ class ZiggartAutoPromptDetailer(ZiggartDetailerKrea2):
             "optional": {
                 "detector_model_override": ("STRING", {"default": ""}),
                 "detector_mmproj_override": ("STRING", {"default": ""}),
-                "gpu_layers": ("INT", {"default": -1, "min": -1, "max": 256}),
-                "context_size": ("INT", {"default": 4096, "min": 1024, "max": 32768}),
+                "gpu_layers": ("INT", {"default": -1, "min": -1, "max": 999}),
+                "context_size": ("INT", {"default": 4096, "min": 1024, "max": 262144}),
                 "use_latent_mask": ("BOOLEAN", {"default": True}),
                 "skip_upscale_if_larger": ("BOOLEAN", {"default": True}),
                 "vlm_config": ("GGUF_VL_MODEL",),
@@ -315,7 +335,7 @@ class ZiggartAutoPromptDetailer(ZiggartDetailerKrea2):
 
                 frame_prompts: list[str] = []
                 if boxes:
-                    unload_comfy = getattr(config, "backend", "in_process_gguf") == "in_process_gguf"
+                    unload_comfy = bool(getattr(config, "uses_local_vram", True))
                     MODEL_MANAGER.load(config, unload_comfy_models=unload_comfy)
                     crop_tensors: list[torch.Tensor] = []
                     crop_coords: list[tuple[int, int, int, int]] = []
@@ -384,10 +404,7 @@ class ZiggartAutoPromptDetailer(ZiggartDetailerKrea2):
                 if target_h == ch and target_w == cw:
                     crop_high = crop_orig.clone()
                 else:
-                    crop_perm = crop_orig.permute(0, 3, 1, 2)
-                    crop_high = F.interpolate(
-                        crop_perm, size=(target_h, target_w), mode="bicubic", align_corners=False
-                    ).permute(0, 2, 3, 1).clamp(0.0, 1.0)
+                    crop_high = _safe_interpolate_nhwc(crop_orig, size=(target_h, target_w), mode="bicubic")
 
                 cropped_base_list.append(crop_high[:, :, :, :3].clone())
 
@@ -424,10 +441,7 @@ class ZiggartAutoPromptDetailer(ZiggartDetailerKrea2):
                 if refined_high.shape[1] == ch and refined_high.shape[2] == cw:
                     refined_orig = refined_high.clamp(0.0, 1.0)
                 else:
-                    refined_perm = refined_high.permute(0, 3, 1, 2)
-                    refined_orig = F.interpolate(
-                        refined_perm, size=(ch, cw), mode="bicubic", align_corners=False
-                    ).permute(0, 2, 3, 1).clamp(0.0, 1.0)
+                    refined_orig = _safe_interpolate_nhwc(refined_high, size=(ch, cw), mode="bicubic")
 
                 refined_orig = refined_orig.to(device=out_frame.device, dtype=out_frame.dtype)
                 feather_m = create_feathered_mask(cw, ch, feather_radius=feather_mask).to(
@@ -535,8 +549,8 @@ class ZiggartVLMImageCritic:
                 ),
                 "model_path_override": ("STRING", {"default": ""}),
                 "mmproj_path_override": ("STRING", {"default": ""}),
-                "gpu_layers": ("INT", {"default": -1, "min": -1, "max": 256}),
-                "context_size": ("INT", {"default": 4096, "min": 1024, "max": 32768}),
+                "gpu_layers": ("INT", {"default": -1, "min": -1, "max": 999}),
+                "context_size": ("INT", {"default": 4096, "min": 1024, "max": 262144}),
                 "vlm_config": ("GGUF_VL_MODEL",),
             },
         }
@@ -582,7 +596,7 @@ class ZiggartVLMImageCritic:
         any_defect_found = False
 
         try:
-            unload_comfy = getattr(config, "backend", "in_process_gguf") == "in_process_gguf"
+            unload_comfy = bool(getattr(config, "uses_local_vram", True))
             MODEL_MANAGER.load(config, unload_comfy_models=unload_comfy)
             critic_schema = build_json_schema_response_format(
                 "vlm_image_critic",
@@ -643,15 +657,7 @@ class ZiggartVLMImageCritic:
                     response_format=critic_schema,
                 )
 
-                parsed_json: dict[str, Any] | None = None
-                json_match = re.search(r"\{[\s\S]*\}", raw_response)
-                if json_match:
-                    try:
-                        cand = json.loads(json_match.group(0))
-                        if isinstance(cand, dict):
-                            parsed_json = cand
-                    except Exception:
-                        parsed_json = None
+                parsed_json = _extract_first_json_object(strip_thinking_tags(raw_response))
 
                 if parsed_json is not None and isinstance(parsed_json.get("boxes"), list):
                     boxes = parse_bounding_boxes(json.dumps(parsed_json["boxes"]), img_w, img_h)
@@ -885,10 +891,7 @@ class ZiggartCropByBBox:
             if target_h == ch and target_w == cw:
                 crop_high = crop_orig.clone()
             else:
-                crop_perm = crop_orig.permute(0, 3, 1, 2)
-                crop_high = F.interpolate(
-                    crop_perm, size=(target_h, target_w), mode="bicubic", align_corners=False
-                ).permute(0, 2, 3, 1).clamp(0.0, 1.0)
+                crop_high = _safe_interpolate_nhwc(crop_orig, size=(target_h, target_w), mode="bicubic")
 
             crops_list.append(crop_high)
             scaled_feather = (
@@ -1006,10 +1009,7 @@ class ZiggartStitchByBBox:
             if crop_tensor.shape[1] == ch and crop_tensor.shape[2] == cw:
                 resized_crop = crop_tensor.clamp(0.0, 1.0)
             else:
-                c_perm = crop_tensor.permute(0, 3, 1, 2)
-                resized_crop = F.interpolate(
-                    c_perm, size=(ch, cw), mode="bicubic", align_corners=False
-                ).permute(0, 2, 3, 1).clamp(0.0, 1.0)
+                resized_crop = _safe_interpolate_nhwc(crop_tensor, size=(ch, cw), mode="bicubic")
 
             resized_crop = resized_crop.to(device=out_image.device, dtype=out_image.dtype)
             if (
@@ -1123,8 +1123,8 @@ class ZiggartVLMInpaintPrompter:
                 ),
                 "model_path_override": ("STRING", {"default": ""}),
                 "mmproj_path_override": ("STRING", {"default": ""}),
-                "gpu_layers": ("INT", {"default": -1, "min": -1, "max": 256}),
-                "context_size": ("INT", {"default": 4096, "min": 1024, "max": 32768}),
+                "gpu_layers": ("INT", {"default": -1, "min": -1, "max": 999}),
+                "context_size": ("INT", {"default": 4096, "min": 1024, "max": 262144}),
                 "vlm_config": ("GGUF_VL_MODEL",),
             },
         }
@@ -1166,7 +1166,7 @@ class ZiggartVLMInpaintPrompter:
         bboxes_payload: list[dict[str, Any]] = []
 
         try:
-            unload_comfy = getattr(config, "backend", "in_process_gguf") == "in_process_gguf"
+            unload_comfy = bool(getattr(config, "uses_local_vram", True))
             MODEL_MANAGER.load(config, unload_comfy_models=unload_comfy)
             for b in range(batch_size):
                 frame = image[b]
@@ -1349,8 +1349,8 @@ class ZiggartSmartTileUpscaler(ZiggartDetailerKrea2):
                 "vlm_mmproj": (projectors, {"tooltip": "Matching mmproj GGUF."}),
                 "vlm_model_override": ("STRING", {"default": ""}),
                 "vlm_mmproj_override": ("STRING", {"default": ""}),
-                "gpu_layers": ("INT", {"default": -1, "min": -1, "max": 256}),
-                "context_size": ("INT", {"default": 4096, "min": 1024, "max": 32768}),
+                "gpu_layers": ("INT", {"default": -1, "min": -1, "max": 999}),
+                "context_size": ("INT", {"default": 4096, "min": 1024, "max": 262144}),
                 "use_latent_mask": ("BOOLEAN", {"default": True}),
                 "vlm_config": ("GGUF_VL_MODEL",),
             },
@@ -1389,10 +1389,7 @@ class ZiggartSmartTileUpscaler(ZiggartDetailerKrea2):
         up_h = max(64, int(round(img_h * max(1.0, upscale_by) / 8.0)) * 8)
 
         # Bicubic upscale full batch
-        img_perm = image.permute(0, 3, 1, 2)
-        upscaled_base = F.interpolate(
-            img_perm, size=(up_h, up_w), mode="bicubic", align_corners=False
-        ).permute(0, 2, 3, 1).clamp(0.0, 1.0)
+        upscaled_base = _safe_interpolate_nhwc(image, size=(up_h, up_w), mode="bicubic")
 
         tiles = _compute_tile_grid(up_w, up_h, tile_size=tile_size, overlap=tile_overlap)
         base_suffix = base_positive_prompt.strip()
@@ -1413,7 +1410,7 @@ class ZiggartSmartTileUpscaler(ZiggartDetailerKrea2):
                 label_prefix="vlm",
             )
             try:
-                unload_comfy = getattr(config, "backend", "in_process_gguf") == "in_process_gguf"
+                unload_comfy = bool(getattr(config, "uses_local_vram", True))
                 MODEL_MANAGER.load(config, unload_comfy_models=unload_comfy)
                 tile_inst = (
                     "Briefly describe only the visible content, textures, and lighting in this image tile "
@@ -1509,12 +1506,7 @@ class ZiggartSmartTileUpscaler(ZiggartDetailerKrea2):
                 all_refined_tiles.append(refined_tile.clone())
 
                 if refined_tile.shape[1] != th or refined_tile.shape[2] != tw:
-                    refined_tile = F.interpolate(
-                        refined_tile.permute(0, 3, 1, 2),
-                        size=(th, tw),
-                        mode="bicubic",
-                        align_corners=False,
-                    ).permute(0, 2, 3, 1)
+                    refined_tile = _safe_interpolate_nhwc(refined_tile, size=(th, tw), mode="bicubic")
                 refined_tile = refined_tile.clamp(0.0, 1.0).to(
                     device=frame_up.device, dtype=frame_up.dtype
                 )
@@ -1618,8 +1610,8 @@ class ZiggartMultiSubjectDetailer(ZiggartDetailerKrea2):
             "optional": {
                 "detector_model_override": ("STRING", {"default": ""}),
                 "detector_mmproj_override": ("STRING", {"default": ""}),
-                "gpu_layers": ("INT", {"default": -1, "min": -1, "max": 256}),
-                "context_size": ("INT", {"default": 4096, "min": 1024, "max": 32768}),
+                "gpu_layers": ("INT", {"default": -1, "min": -1, "max": 999}),
+                "context_size": ("INT", {"default": 4096, "min": 1024, "max": 262144}),
                 "use_latent_mask": ("BOOLEAN", {"default": True}),
                 "skip_upscale_if_larger": ("BOOLEAN", {"default": True}),
                 "vlm_config": ("GGUF_VL_MODEL",),
@@ -1757,12 +1749,7 @@ class ZiggartMultiSubjectDetailer(ZiggartDetailerKrea2):
                 if target_h == ch and target_w == cw:
                     crop_high = crop_orig.clone()
                 else:
-                    crop_high = F.interpolate(
-                        crop_orig.permute(0, 3, 1, 2),
-                        size=(target_h, target_w),
-                        mode="bicubic",
-                        align_corners=False,
-                    ).permute(0, 2, 3, 1).clamp(0.0, 1.0)
+                    crop_high = _safe_interpolate_nhwc(crop_orig, size=(target_h, target_w), mode="bicubic")
 
                 pos_cond = self._encode_single_prompt(clip, pos_prompt)
                 latent_noise_mask = None
@@ -1795,12 +1782,7 @@ class ZiggartMultiSubjectDetailer(ZiggartDetailerKrea2):
                 if refined_high.shape[1] == ch and refined_high.shape[2] == cw:
                     refined_orig = refined_high.clamp(0.0, 1.0)
                 else:
-                    refined_orig = F.interpolate(
-                        refined_high.permute(0, 3, 1, 2),
-                        size=(ch, cw),
-                        mode="bicubic",
-                        align_corners=False,
-                    ).permute(0, 2, 3, 1).clamp(0.0, 1.0)
+                    refined_orig = _safe_interpolate_nhwc(refined_high, size=(ch, cw), mode="bicubic")
 
                 refined_orig = refined_orig.to(device=out_frame.device, dtype=out_frame.dtype)
                 feather_m = create_feathered_mask(cw, ch, feather_radius=feather_mask).to(
@@ -2143,12 +2125,7 @@ def match_color_and_frequency_tensor(
     orig = original_rgb[:, :, :, :3].float().clamp(0.0, 1.0)
     ref = refined_rgb[:, :, :, :3].float().clamp(0.0, 1.0)
     if ref.shape[1] != orig.shape[1] or ref.shape[2] != orig.shape[2]:
-        ref = F.interpolate(
-            ref.permute(0, 3, 1, 2),
-            size=(orig.shape[1], orig.shape[2]),
-            mode="bicubic",
-            align_corners=False,
-        ).permute(0, 2, 3, 1).clamp(0.0, 1.0)
+        ref = _safe_interpolate_nhwc(ref, size=(orig.shape[1], orig.shape[2]), mode="bicubic")
 
     # Compute masked or full-frame statistics
     if isinstance(weight_mask, torch.Tensor):
@@ -2309,7 +2286,7 @@ def _score_crop_with_vlm_or_signal(
     sig_score = _score_crop_signal_quality(crop_rgb)
     has_vlm = vlm_config is not None and (
         bool(getattr(vlm_config, "model_path", ""))
-        or getattr(vlm_config, "backend", "in_process_gguf") == "openai_compatible"
+        or not bool(getattr(vlm_config, "uses_local_vram", True))
     )
     if not has_vlm:
         return sig_score, "signal_sharpness_and_contrast"
@@ -2342,7 +2319,7 @@ def _score_crop_with_vlm_or_signal(
                 "required": ["score", "fix_hint"],
             },
         )
-        unload_comfy = getattr(vlm_config, "backend", "in_process_gguf") == "in_process_gguf"
+        unload_comfy = bool(getattr(vlm_config, "uses_local_vram", True))
         MODEL_MANAGER.load(vlm_config, unload_comfy_models=unload_comfy)
         raw = MODEL_MANAGER.chat(
             messages=messages,
@@ -2536,7 +2513,7 @@ class ZiggartClosedLoopSelfHealingDetailer(ZiggartDetailerKrea2):
                 )
                 initial_evals.append((r_idx, f_idx, cx0, cy0, cx1, cy1, crop_orig, initial_score, init_note))
         finally:
-            if MODEL_MANAGER.is_loaded() and getattr(vlm_config, "backend", "in_process_gguf") == "in_process_gguf":
+            if MODEL_MANAGER.is_loaded() and bool(getattr(vlm_config, "uses_local_vram", True)):
                 MODEL_MANAGER.unload()
 
         try:
@@ -2567,12 +2544,7 @@ class ZiggartClosedLoopSelfHealingDetailer(ZiggartDetailerKrea2):
                 if target_h == ch and target_w == cw:
                     crop_high = crop_orig.clone()
                 else:
-                    crop_high = F.interpolate(
-                        crop_orig.permute(0, 3, 1, 2),
-                        size=(target_h, target_w),
-                        mode="bicubic",
-                        align_corners=False,
-                    ).permute(0, 2, 3, 1).clamp(0.0, 1.0)
+                    crop_high = _safe_interpolate_nhwc(crop_orig, size=(target_h, target_w), mode="bicubic")
 
                 best_crop_orig = crop_orig.clone()
                 best_score = initial_score if never_degrade else -1.0
@@ -2597,7 +2569,7 @@ class ZiggartClosedLoopSelfHealingDetailer(ZiggartDetailerKrea2):
                     cur_seed = (int(seed) + r_idx * 313 + it * 101) & 0xFFFFFFFFFFFFFFFF
 
                     # Evict local GGUF VLM before diffusion sampling to prevent dual-model VRAM contention
-                    if MODEL_MANAGER.is_loaded() and getattr(vlm_config, "backend", "in_process_gguf") == "in_process_gguf":
+                    if MODEL_MANAGER.is_loaded() and bool(getattr(vlm_config, "uses_local_vram", True)):
                         MODEL_MANAGER.unload()
 
                     iter_prompt = (
@@ -2632,12 +2604,9 @@ class ZiggartClosedLoopSelfHealingDetailer(ZiggartDetailerKrea2):
                     if cand_high.shape[1] == ch and cand_high.shape[2] == cw:
                         cand_orig = cand_high[:, :, :, :3].clamp(0.0, 1.0)
                     else:
-                        cand_orig = F.interpolate(
-                            cand_high[:, :, :, :3].permute(0, 3, 1, 2),
-                            size=(ch, cw),
-                            mode="bicubic",
-                            align_corners=False,
-                        ).permute(0, 2, 3, 1).clamp(0.0, 1.0)
+                        cand_orig = _safe_interpolate_nhwc(
+                            cand_high[:, :, :, :3], size=(ch, cw), mode="bicubic"
+                        )
 
                     cand_orig = cand_orig.to(device=crop_orig.device, dtype=crop_orig.dtype)
                     if lock_color_and_lighting:
@@ -2718,7 +2687,7 @@ class ZiggartClosedLoopSelfHealingDetailer(ZiggartDetailerKrea2):
                     }
                 )
         finally:
-            if MODEL_MANAGER.is_loaded() and getattr(vlm_config, "backend", "in_process_gguf") == "in_process_gguf":
+            if MODEL_MANAGER.is_loaded() and bool(getattr(vlm_config, "uses_local_vram", True)):
                 MODEL_MANAGER.unload()
 
         final_avg_score = round(sum(region_scores) / max(1, len(region_scores)), 2) if region_scores else 0.0

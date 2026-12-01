@@ -1,4 +1,4 @@
-# Ziggart Nodes for ComfyUI (`v1.11.0`)
+# Ziggart Nodes for ComfyUI (`v1.11.1`)
 
 A complete collection of **67 local, in-process & API-hybrid ComfyUI nodes** combining:
 - **Zero-Freeze 700+ MB Wildcard & Canonical Theme Engines** (Way A + Way C architectures + **`🎲 Pre-Generate Prompt (Test Without Queue)`** UI button + Token Inspector/Compressor)
@@ -40,7 +40,7 @@ A complete collection of **67 local, in-process & API-hybrid ComfyUI nodes** com
 | **Ziggart Closed-Loop Self-Healing Detailer (Iterative Krea2)** | `ZiggartClosedLoopSelfHealingDetailer` | `Ziggart/Detailer` | Autonomous `1..max_iterations` self-healing loop: scores each crop (`1–10`), skips crops already `>= target_score`, iteratively resamples failing crops with contour matting & color lock, and retains the highest-scoring pass. |
 | **Ziggart Color & Frequency Matcher (Reinhard Tone Lock)** | `ZiggartColorAndFrequencyMatcher` | `Ziggart/Detailer` | Eliminates skin-tone shifts and lighting seams after high-denoise passes using perceptual Reinhard color transfer and frequency-separated detail blending. |
 | **Krea2 VLM Smart Tile Upscaler** | `ZiggartSmartTileUpscaler` | `Ziggart/Detailer` | Overlapping tiled upscaler (1.0×–4.0×) with optional per-tile VLM captioning (preventing background hallucinations) or fast pure-Krea2 tiled upscaling. |
-| **GGUF Vision Prompt** | `ZiggartGGUFVisionPrompt` | `Ziggart/LLM` | Multimodal prompt generation, image analysis (`caption_preset`, `verbosity`), pure text-only LLM mode (`[None (Text-Only LLM)]`, optional `image`), specialist passes (Composition, Subject, Style), and `vision_session` export for interactive review. |
+| **GGUF Vision Prompt** | `ZiggartGGUFVisionPrompt` | `Ziggart/LLM` | Multimodal prompt generation, image analysis (`caption_preset`, `verbosity`), pure text-only LLM mode (`[None (Text-Only LLM)]`, optional `image`), optional `json_schema` structured output via `prompt_bundle` (preserving 100% `v1.11.0` widget compatibility; dedicated UI widget deferred to `v1.12.0`), specialist passes (Composition, Subject, Style), and `vision_session` export for interactive review. |
 | **GGUF Vision Prompt Templates (Krea2)** | `ZiggartGGUFVisionPromptTemplates` | `Ziggart/LLM` | Prebuilt, live-editable System/User Prompt & official sampling templates (`temperature`, `top_p`, `top_k`, `min_p`, `repeat_penalty`, `presence_penalty`, `max_tokens`, `context_size`) for **19 popular GGUF VLMs** (Thinking & Non-Thinking) optimized for **Krea 2 (`Qwen3-VL-4B` CLIP)**, with 1-wire `prompt_bundle` pipe into `GGUF Vision Prompt`. |
 | **GGUF VLM Loader** | `ZiggartGGUFVLMLoader` | `Ziggart/LLM` | Reusable `GGUF_VL_MODEL` configuration node shared across all Ziggart VLM & Detailer nodes, with `[None (Text-Only LLM)]` mode, `kv_cache_type` quantization (`f16`/`q8_0`/`q4_0`), `n_batch`, and prefix caching. |
 | **Ziggart OpenAI-Compatible VLM Loader (API / Ollama / LM Studio)** | `ZiggartOpenAIVLMLoader` | `Ziggart/LLM` | Builds a drop-in `GGUF_VL_MODEL` handle pointing to any OpenAI-compatible HTTP endpoint (Ollama, LM Studio, `llama-server`, vLLM, OpenAI API) with SSE streaming and JSON schema support. |
@@ -735,7 +735,7 @@ Decouples Ziggart's mod-8 padded cropping and Gaussian feathered compositing so 
 
 *Classes: `ZiggartGGUFVisionPrompt`, `ZiggartGGUFVLMLoader`, `ZiggartOpenAIVLMLoader`, `ZiggartBatchFolderVisionCaptioner` | Category: `Ziggart/LLM`*
 
-- **GGUF Vision Prompt (`ZiggartGGUFVisionPrompt`)**: Sends optional images (`image`, `detail_crop`, `reference_image`) to a local or remote VLM—or runs in pure text-only LLM mode when `image` is omitted or `mmproj = "[None (Text-Only LLM)]"` (standalone or via `ZiggartGGUFVLMLoader`)—with custom system/user instructions, optional `min_p`/`repeat_penalty`/`presence_penalty` controls, 1-wire `prompt_bundle` (`ZIGGART_VLM_PROMPT_BUNDLE`) input (warning automatically if a connected `vlm_config` has a smaller `context_size` than the bundle recommends), built-in **`caption_preset`** templates & **`verbosity`** levels (`short`, `medium`, `detailed`), optional `verbose_cli` toggle for live `[Ziggart VLM]` console lifecycle logs and `tok/s` stats, independent **Composition**, **Subject**, and **Style** specialist passes, and a `vision_session` (`ZIGGART_VISION_SESSION`) output for interactive multi-turn review.
+- **GGUF Vision Prompt (`ZiggartGGUFVisionPrompt`)**: Sends optional images (`image`, `detail_crop`, `reference_image`) to a local or remote VLM—or runs in pure text-only LLM mode when `image` is omitted or `mmproj = "[None (Text-Only LLM)]"` (standalone or via `ZiggartGGUFVLMLoader`)—with custom system/user instructions, optional `min_p`/`repeat_penalty`/`presence_penalty` controls, 1-wire `prompt_bundle` (`ZIGGART_VLM_PROMPT_BUNDLE`) input (warning automatically if a connected `vlm_config` has a smaller `context_size` than the bundle recommends, and supporting optional `json_schema` dicts/JSON strings passed through to `response_format` while preserving 100% `v1.11.0` widget-order compatibility—a dedicated `json_schema` UI widget is deferred to `v1.12.0`), built-in **`caption_preset`** templates & **`verbosity`** levels (`short`, `medium`, `detailed`), optional `verbose_cli` toggle for live `[Ziggart VLM]` console lifecycle logs and `tok/s` stats, independent **Composition**, **Subject**, and **Style** specialist passes, and a `vision_session` (`ZIGGART_VISION_SESSION`) output for interactive multi-turn review.
 - **GGUF Vision Prompt Templates (Krea2) (`ZiggartGGUFVisionPromptTemplates` | `web/ziggart_vlm_prompt_templates.js`)**: Provides prebuilt, editable `system_prompt` and `user_prompt` templates, a synced `enable_thinking` boolean output, and official model-recommended sampling & loop-control widgets (`temperature`, `top_p`, `top_k`, `min_p`, `repeat_penalty`, `presence_penalty`, `max_tokens`, `context_size`) plus a 1-wire `prompt_bundle` (`ZIGGART_VLM_PROMPT_BUNDLE`) pipe tailored to **19 open-source GGUF VLMs** (`Qwen3.5-9B`, `Qwen3.5-27B`, `Qwen3.8-27B`, `Qwen3-VL (8B / 32B)`, `Ornith-1.5-9B`, `Gemma-4-E4B`, `Gemma-4-12B`, `Gemma-4-26B-A4B`, `Gemma-4-31B`, `GLM-4.6V-Flash (9B)`, `GLM-4.1V-9B-Thinking`, `Inkling-2-Mini`, `JoyCaption Beta One`, `InternVL3.5 (4B / 8B)`, `MiniCPM-V 4.5 (8B)`, `Ministral-3 (3B / 8B)`, `Pixtral-12B`, `MiMo-VL-7B`, and `Generic VLM (Universal Fallback)`). Every template enforces Krea 2 / `Qwen3-VL-4B` rules (single continuous plain-text paragraph under 512 tokens, front-loaded subject & tactile materials, physical contact anchors, positive-only phrasing without quality buzzwords, and quoted typography) alongside model-specific thinking/non-thinking controls (e.g. `/nothink` for Ornith, English-only lock for GLM-4V, ultra-minimal system prompt for Inkling-2-Mini). Changing `model_preset`, `thinking_mode`, or `detail_level` (`short`, `medium`, `detailed`) live-populates both the editable prompt boxes and sampling widgets in the UI without overwriting saved edits on workflow reload, and includes a **`🔄 Reset to Selected Template`** button plus optional `extra_instructions`. Connect either the single **`prompt_bundle`** wire (recommended) or individual `(system_prompt, user_prompt, enable_thinking, ...)` wires into **GGUF Vision Prompt** with `caption_preset` set to `custom (use system_prompt & prompt)`.
 - **GGUF VLM Loader (`ZiggartGGUFVLMLoader`)**: Outputs a `GGUF_VL_MODEL` (`vlm_config`) pin shared across any Ziggart VLM or Detailer node; supports `[None (Text-Only LLM)]` mode, `kv_cache_type` (`f16`, `q8_0`, `q4_0`), `n_batch`, `enable_prefix_cache`, `prefix_cache_mb`, `image_min_tokens`, `verbose_cli` (shared across connected nodes), `request_timeout` (`default: 300s`, up to `3600s`), and `backend` selection (`auto`, `in_process_gguf`, `llama_server` with optional `llama_server_path` and `auto_download_llama_server` for official `ggml-org/llama.cpp` `b12774+` Windows CUDA builds into gitignored `bin/llama.cpp/`). Managed `llama_server` runs with `--parallel 1` (dedicating 100% of `--ctx-size` to the active request), streams SSE tokens internally so `request_timeout` acts as a per-token idle timeout during long thinking passes, and appends recent `llama-server` stderr lines on HTTP/timeout failures.
 - **Multi-Architecture VLM Support**: Automatically reads GGUF header metadata (`general.architecture`, `tokenizer.chat_template`) to select the native `llama-cpp-python` handler (`Gemma4ChatHandler`, `Gemma3ChatHandler`, `Qwen35ChatHandler`, `Qwen3VLChatHandler`, `Qwen25VLChatHandler`, `GenericMTMDChatHandler`, or `MTMDChatHandler`), sets Gemma 4 `n_ubatch` sizing, propagates `enable_thinking` live per turn, guards in-process multimodal runs against M-RoPE / Qwen3.5 physical KV cache exhaustion (pre-flight vision KV estimation + `max_tokens` clamping, plus automatic `model.reset()` and clear guidance if KV slots fill up), strips `<think>`, Gemma 4 `<|channel>thought...<channel|>`, and `<thought>` reasoning blocks cleanly, and unwraps `<answer>...</answer>` tags (such as `GLM-4.1V-9B-Thinking`). When `backend = "auto"`, models using newer `llama.cpp` architectures not yet in your installed `llama-cpp-python` wheel (such as **Inkling-2-Mini** `inkling2_loop` from `unsloth/Inkling-2-Mini-GGUF`) automatically fail over to the managed local `llama-server` subprocess and cleanly terminate it on unload to free VRAM. *(Note: earlier third-party `Inkling-2-Mini` quants using the pre-mainline `inkling2` metadata/`block_count=48` schema must be replaced with updated `unsloth/Inkling-2-Mini-GGUF` `inkling2_loop` weights.)*
@@ -903,7 +903,7 @@ Takes an `IMAGE`, a `MASK` (drawn in ComfyUI's MaskEditor or from a detector), a
 
 ## 3D Generation Suite (`Ziggart/3D` — RTX 3070 Ti 8GB–16GB VRAM Optimized)
 
-All nodes in `Ziggart/3D` share `Ziggart3DModelManager`, which automatically evicts loaded ComfyUI checkpoints/VLMs before running 3D generation (`unload_comfy_models = True`), ensures only **one** 3D model is in VRAM at a time, and **automatically downloads/caches missing weights (`PedroMarinhoDev/Idol-ComfyUI`, `VAST-AI/TripoSplat`, `BiRefNet`) and SDKs (`stable-point-aware-3d`, `Hunyuan3D-2`) on first execution**.
+All nodes in `Ziggart/3D` share `Ziggart3DModelManager`, which coordinates cross-manager VRAM eviction (`release_ziggart_vram(exclude="3d")` + `uses_local_vram` / `release_comfy_vram()` when `unload_comfy_models = True`), ensures only **one** 3D model is in VRAM at a time, and automatically downloads/caches missing Hugging Face weights (`PedroMarinhoDev/Idol-ComfyUI`, `VAST-AI/TripoSplat`, `BiRefNet`, `Direct3D-V3`) when `auto_download_weights = True`. *(Runtime `git clone` / `pip install` of external 3D SDKs is disabled by default for safety; install via `pip install -e ".[3d]"` or set `ZIGGART_ALLOW_RUNTIME_PIP=1` to opt in.)*
 
 ### 22. Idol Image to 3D Gaussian Splat (PLY)
 *Class: `ZiggartIdolImageToGaussian` | Category: `Ziggart/3D`*
@@ -948,7 +948,7 @@ All nodes in `Ziggart/3D` share `Ziggart3DModelManager`, which automatically evi
 ### 25. Hunyuan3D-2mini Image to 3D Mesh (GLB)
 *Class: `ZiggartHunyuan3DImageToMesh` | Category: `Ziggart/3D`*
 - Runs Tencent's **`Hunyuan3D-2mini (0.6B - 6GB VRAM)`** (`octree_resolution = 256`, `num_chunks = 8000`) for ultra-sharp watertight geometry, with automatic `transformers` v5 Dinov2 `SingleImageEncoder` `state_dict` compatibility patching.
-- **Sequential VRAM Protection**: When `generate_texture = True`, it unloads the Shape DiT model and empties CUDA cache **before** loading `Hunyuan3DPaintPipeline` with CPU offload (automatically enabling `trust_remote_code=True` for `hy3dgen`'s local `diffusers` `custom_pipeline`).
+- **Sequential VRAM Protection**: When `generate_texture = True`, it unloads the Shape DiT model and empties CUDA cache **before** loading `Hunyuan3DPaintPipeline` with CPU offload (passing `trust_remote_code=True` only at the direct `Hunyuan3DPaintPipeline.from_pretrained` call site).
 
 ### 26. 3D Gaussian / Mesh Turntable Renderer
 *Class: `Ziggart3DTurntableRenderer` | Category: `Ziggart/3D`*
@@ -970,7 +970,7 @@ All nodes in `Ziggart/3D` share `Ziggart3DModelManager`, which automatically evi
   - `sharp_edges`: Enables **Sparse Dual Contouring** to preserve crisp hard edges on armor, props, and architecture.
   - `guidance_method`: Supports `cfg`, `apg` (gentler projected guidance), and `fdg` (boosts fine surface creases), plus `skip_guidance_last_steps`.
   - `speed_mode`: `lossless` (Triton INT8 + window cache), `fast`, `fastest`, or `off` (FP16 dequant).
-  - `color_transfer`: `transfer_from_coarse` (projects coarse vertex colors onto the refined mesh), `none`, or `hunyuan3d_paint` (sequentially unloads Direct3D-V3 before running `Hunyuan3DPaintPipeline` with automatic `diffusers` `custom_pipeline` `trust_remote_code=True`).
+  - `color_transfer`: `transfer_from_coarse` (projects coarse vertex colors onto the refined mesh), `none`, or `hunyuan3d_paint` (sequentially unloads Direct3D-V3 before running `Hunyuan3DPaintPipeline` with `trust_remote_code=True` at the call site; requires `.glb` output and automatically falls back to `transfer_from_coarse` with a warning for `.obj`/`.ply`).
 - **Outputs**: `mesh_path` (`STRING`), `mesh_data` (`ZIGGART_MESH`), `preview_image` (`IMAGE` 2×2 shaded contact sheet), `refinement_info` (`STRING` JSON report).
 
 ### 26C. Direct3D-V3 Refine Mesh Multiview (6-View)
@@ -998,10 +998,12 @@ Turns any 2D character image into an articulated, expressive **`.vrm` / `.glb` 3
 ### 26C. HairDeck 3D Hair Cards & Spring-Bone Generator
 *Class: `ZiggartHairDeckGenerator` | Category: `Ziggart/3D/Avatar`*
 - Generates stylized 3D Hair Cards (`.glb` + `ZIGGART_HAIR`) with V-profile specular anime shading and hierarchical 4-joint VRM Spring-Bone chains (`anime_layered`, `long_flowing`, `twin_tails`, `short_spiky`).
+- **Engine Transparency**: Uses the built-in procedural geometric strand-card & spring-bone synthesizer (`"engine_used": "procedural_geometric"` in output metadata) and defaults `auto_download_weights = False` so workflows run offline without unexpected downloads.
 
 ### 26D. Avatar 3D Humanoid Auto-Rigger (MIA / UniRig / Geometric)
 *Class: `ZiggartAutoRigger` | Category: `Ziggart/3D/Avatar`*
 - Fits a standard 25-bone VRM Humanoid skeleton (`hips`, `spine`, `chest`, `upperChest`, `neck`, `head`, `leftEye`, `rightEye`, `jaw`, shoulders, arms, hands, legs, feet, toes) to any `ZIGGART_MESH` and computes smooth 4-bone skinning weights (`JOINTS_0`, `WEIGHTS_0`) + glTF 2.0 `inverseBindMatrices`.
+- **Engine Transparency**: Uses the built-in procedural geometric capsule-heat humanoid rigger (`"engine_used": "procedural_geometric"` in output metadata) and defaults `auto_download_weights = False`.
 
 ### 26E. Avatar Facial BlendShapes & Viseme Builder
 *Class: `ZiggartFacialBlendshapeBuilder` | Category: `Ziggart/3D/Avatar`*
@@ -1062,7 +1064,7 @@ A complete monocular video-to-mocap and live webcam animation pipeline built on 
 
 ### 26I. FlowHMR 3D Mocap Model Loader & Cache Manager
 *Class: `ZiggartFlowHMRModelLoader` | Category: `Ziggart/3D/Mocap`*
-- Downloads and manages FlowHMR weights (`ZeyuLing/Motius-FlowHMR-Base` or `flowhmr_latest` GRPO physics-refined) inside `ComfyUI/models/3d/ziggart_mocap/` with automatic persistent caching and manifest tracking.
+- Manages FlowHMR weights (`ZeyuLing/Motius-FlowHMR-Base` or `flowhmr_latest` GRPO physics-refined) inside `ComfyUI/models/3d/ziggart_mocap/` with manifest tracking, defaulting `auto_download_weights = False` to avoid unexpected downloads.
 - Supports FP16/BF16/FP32 precision and integrates with `release_comfy_vram()` for low-VRAM environments.
 
 ### 26J. FlowHMR Webcam Live Stream & Video Buffer
@@ -1071,8 +1073,8 @@ A complete monocular video-to-mocap and live webcam animation pipeline built on 
 
 ### 26K. FlowHMR Video-to-Mocap 3D Motion Extractor
 *Class: `ZiggartFlowHMRVideoExtractor` | Category: `Ziggart/3D/Mocap`*
-- Processes video frames or webcam clips with FlowHMR continuous flow matching to extract 52-joint SMPL-H motion data with true 3D spatial root translations.
-- Includes `--static_camera` optimization for webcams and fixed shots, skipping dynamic camera estimation to cut VRAM and inference latency in half.
+- Processes video frames or webcam clips using the built-in procedural optical-energy & kinetic motion baseline (`"backend_used": "procedural_optical_baseline"` in output metadata and extraction summary) to extract 52-joint SMPL-H poses and grounded root translations without external runtime dependencies.
+- Includes `--static_camera` optimization for webcams and fixed shots.
 
 ### 26L. FlowHMR Mocap to VRM 25-Bone Retargeter
 *Class: `ZiggartMocapRetargetVRM` | Category: `Ziggart/3D/Mocap`*
@@ -1214,6 +1216,21 @@ cd C:\path\to\ComfyUI_windows_portable
 
 *(Ensure the CUDA version matches your PyTorch build: `cu121`, `cu124`, etc.)*
 
+To install the optional 3D mesh dependencies (`trimesh`, `pygltflib`, `omegaconf`, `safetensors`, `scipy`):
+
+```bash
+pip install -e ".[3d]"
+```
+
+### 3. Environment Variables & Security Controls
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `ZIGGART_ALLOWED_PATH_ROOTS` | *(ComfyUI input/output/temp + Ziggart root)* | Optional semicolon/path-separator-delimited list of extra directories permitted for local file/folder/model API routes and batch loaders. |
+| `ZIGGART_ALLOW_EXTERNAL_PATHS` | `0` | Set to `1` only in trusted single-user environments to bypass host directory allowlist checks on local path APIs. |
+| `ZIGGART_ALLOW_RUNTIME_PIP` | `0` | Set to `1` to allow 3D/Avatar nodes to run `git clone` / `pip install` automatically at runtime when optional 3D SDKs are missing; disabled by default for safety. |
+| `ZIGGART_HEADLESS` | `0` | Set to `1` in headless/CI environments so interactive browser gates (such as `ZiggartGGUFVisionPromptChatGate`) do not block waiting on UI interaction. |
+
 ---
 
 ## Models Download & Setup
@@ -1278,7 +1295,7 @@ ComfyUI/
 | **16 GB** | `WeVisOne-VL-4B-Q4_K_M.gguf`, `free_vram_after: True`, `target_detail_resolution: 768`, `gpu_layers: -1`. |
 | **24 GB+** | `WeVisOne-VL-4B-BF16.gguf`, `free_vram_after: False` (instant repeated inference), `target_detail_resolution: 1024`. |
 
-When `free_vram_after` is enabled, the node closes both the vision model and native `MTMDChatHandler` projector, runs garbage collection, and asks ComfyUI to empty its accelerator cache before the diffusion model samples.
+When `free_vram_after` is enabled, the node closes both the vision model and native `MTMDChatHandler` projector, runs garbage collection, and asks ComfyUI to empty its accelerator cache before the diffusion model samples. Cross-manager VRAM coordination (`register_vram_evictor` / `release_ziggart_vram`, plus `uses_local_vram` checking so remote API loaders do not unnecessarily evict local ComfyUI checkpoints) ensures VLM and 3D pipelines (`MODEL_MANAGER`, `THREED_MANAGER`) automatically evict each other cleanly before loading heavy weights.
 
 ---
 

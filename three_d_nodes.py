@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import atexit
+import contextlib
 import gc
 import importlib
 import json
@@ -1680,24 +1681,44 @@ def _patch_hy3dgen_dinov2_v5_compat() -> None:
     SingleImageEncoder._ziggart_v5_patched = True
 
 
-def _patch_diffusers_trust_remote_code_for_hy3dgen() -> None:
-    """Default trust_remote_code=True for hy3dgen's local custom_pipeline calls."""
+def _runtime_pip_allowed() -> bool:
+    """Returns True only when runtime git clone / pip install is explicitly opted in."""
+    return os.environ.get("ZIGGART_ALLOW_RUNTIME_PIP", "").strip() == "1"
+
+
+@contextlib.contextmanager
+def _temporary_env(**updates: str | None):
+    """Temporarily set environment variables and restore prior values on exit."""
+    sentinel = object()
+    previous: dict[str, Any] = {}
+    for key, val in updates.items():
+        if val is None:
+            continue
+        previous[key] = os.environ.get(key, sentinel)
+        os.environ[key] = val
     try:
-        from diffusers import DiffusionPipeline
+        yield
+    finally:
+        for key, old_val in previous.items():
+            if old_val is sentinel:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = old_val
+
+
+def _release_other_ziggart_vram() -> None:
+    """Safely ask other Ziggart VRAM managers (e.g. VLM/Detailer) to evict before 3D loads."""
+    try:
+        mod = (
+            importlib.import_module(".embedded_model", __package__)
+            if __package__
+            else importlib.import_module("embedded_model")
+        )
+        fn = getattr(mod, "release_ziggart_vram", None)
+        if callable(fn):
+            fn(exclude="3d")
     except Exception:
-        return
-    if getattr(DiffusionPipeline, "_ziggart_trust_remote_patched", False):
-        return
-    orig_from_pretrained = DiffusionPipeline.from_pretrained.__func__
-
-    @classmethod
-    def _patched_from_pretrained(cls, pretrained_model_name_or_path, *args, **kwargs):
-        if kwargs.get("custom_pipeline") and "trust_remote_code" not in kwargs:
-            kwargs["trust_remote_code"] = True
-        return orig_from_pretrained(cls, pretrained_model_name_or_path, *args, **kwargs)
-
-    DiffusionPipeline.from_pretrained = _patched_from_pretrained  # type: ignore[assignment]
-    DiffusionPipeline._ziggart_trust_remote_patched = True
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -2040,6 +2061,7 @@ def _install_zero_build_3d_shims(vendor_root: Path, auto_install: bool = True) -
     import types
 
     vendor_root.mkdir(parents=True, exist_ok=True)
+    allow_runtime_install = bool(auto_install) and _runtime_pip_allowed()
 
     # 1. Ensure CLIP & AlphaCLIP are importable for SPAR3D
     extra_git_deps = [
@@ -2047,37 +2069,55 @@ def _install_zero_build_3d_shims(vendor_root: Path, auto_install: bool = True) -
         ("alpha_clip", "https://github.com/SunzeY/AlphaCLIP.git", "AlphaCLIP"),
     ]
     git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    missing_git_deps: list[tuple[str, str, Path]] = []
     for mod_name, repo_url, folder_name in extra_git_deps:
         repo_dir = vendor_root / folder_name
         if repo_dir.is_dir() and str(repo_dir) not in sys.path:
             sys.path.insert(0, str(repo_dir))
         if importlib.util.find_spec(mod_name) is None and auto_install:
             if not (repo_dir / ".git").exists():
-                try:
-                    subprocess.run(
-                        ["git", "clone", "--depth", "1", repo_url, str(repo_dir)],
-                        check=False,
-                        capture_output=True,
-                        text=True,
-                        timeout=180,
-                        env=git_env,
-                    )
-                except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
-                    pass
+                if allow_runtime_install:
+                    try:
+                        subprocess.run(
+                            ["git", "clone", "--depth", "1", repo_url, str(repo_dir)],
+                            check=False,
+                            capture_output=True,
+                            text=True,
+                            timeout=180,
+                            env=git_env,
+                        )
+                    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+                        pass
+                else:
+                    missing_git_deps.append((mod_name, repo_url, repo_dir))
             if repo_dir.is_dir() and str(repo_dir) not in sys.path:
                 sys.path.insert(0, str(repo_dir))
 
+    if missing_git_deps:
+        cmds = "; ".join(f"git clone --depth 1 {url} \"{dst}\"" for _, url, dst in missing_git_deps)
+        logger.warning(
+            "Runtime git clone disabled (set ZIGGART_ALLOW_RUNTIME_PIP=1 to allow). "
+            "Missing optional 3D repos: %s",
+            cmds,
+        )
+
     if importlib.util.find_spec("loralib") is None and auto_install:
-        try:
-            subprocess.run(
-                [sys.executable, "-m", "pip", "install", "loralib", "ftfy", "regex"],
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=180,
+        if allow_runtime_install:
+            try:
+                subprocess.run(
+                    [sys.executable, "-m", "pip", "install", "loralib", "ftfy", "regex"],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=180,
+                )
+            except subprocess.TimeoutExpired:
+                pass
+        else:
+            logger.warning(
+                "Runtime pip install disabled (set ZIGGART_ALLOW_RUNTIME_PIP=1 to allow). "
+                "Install manually if needed: pip install loralib ftfy regex"
             )
-        except subprocess.TimeoutExpired:
-            pass
 
     # 1a. Ensure Hunyuan3D / SPAR3D pure-wheel mesh dependencies are installed
     if auto_install:
@@ -2093,19 +2133,26 @@ def _install_zero_build_3d_shims(vendor_root: Path, auto_install: bool = True) -
             if importlib.util.find_spec(mod_check) is None:
                 missing_mesh_pkgs.append(pip_pkg)
         if missing_mesh_pkgs:
-            try:
-                subprocess.run(
-                    [sys.executable, "-m", "pip", "install", *missing_mesh_pkgs],
-                    check=False,
-                    capture_output=True,
-                    text=True,
-                    timeout=180,
-                )
-                import importlib
+            if allow_runtime_install:
+                try:
+                    subprocess.run(
+                        [sys.executable, "-m", "pip", "install", *missing_mesh_pkgs],
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                        timeout=180,
+                    )
+                    import importlib as _il
 
-                importlib.invalidate_caches()
-            except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
-                pass
+                    _il.invalidate_caches()
+                except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+                    pass
+            else:
+                logger.warning(
+                    "Runtime pip install disabled (set ZIGGART_ALLOW_RUNTIME_PIP=1 to allow). "
+                    "Install missing 3D mesh packages with: pip install %s (or pip install -e \".[3d]\")",
+                    " ".join(missing_mesh_pkgs),
+                )
 
     # 1a-bis. Pure-Python `pymeshlab` fallback shim if `pymeshlab` wheel is unavailable for the current Python/OS
     if "pymeshlab" not in sys.modules and importlib.util.find_spec("pymeshlab") is None:
@@ -2340,8 +2387,20 @@ def _ensure_backend_installed(package_name: str, auto_install: bool = True) -> b
         return False
 
     repo_url, folder_name = _BACKEND_REPOS[package_name]
-    vendor_root.mkdir(parents=True, exist_ok=True)
     target_dir = vendor_root / folder_name
+    if not _runtime_pip_allowed():
+        logger.warning(
+            "3D backend '%s' is not installed and runtime git clone / pip install is disabled "
+            "(set ZIGGART_ALLOW_RUNTIME_PIP=1 to opt in). Install manually with:\n"
+            "  git clone --depth 1 %s \"%s\" && pip install -e \"%s\"",
+            package_name,
+            repo_url,
+            target_dir,
+            target_dir,
+        )
+        return False
+
+    vendor_root.mkdir(parents=True, exist_ok=True)
 
     git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
     if not (target_dir / ".git").exists():
@@ -2424,6 +2483,7 @@ class Ziggart3DModelManager:
         if self._pipeline is not None and self._active_kind == kind and self._active_key == key:
             return True
         self.unload()
+        _release_other_ziggart_vram()
         if unload_comfy_models:
             release_comfy_vram()
         return False
@@ -2445,28 +2505,13 @@ class Ziggart3DModelManager:
         prune_opacity_threshold: float = 0.05,
     ) -> tuple[Path, Image.Image]:
         with self._lock:
-            if hf_token and hf_token.strip():
-                os.environ["HF_TOKEN"] = hf_token.strip()
-                os.environ["HUGGING_FACE_HUB_TOKEN"] = hf_token.strip()
-
+            _release_other_ziggart_vram()
             if unload_comfy_models:
                 release_comfy_vram()
 
             key = ("idol", model_id_or_path, precision)
             if self._active_kind != "idol" or self._active_key != key:
                 self.unload()
-
-            if auto_download_weights:
-                try:
-                    ensure_all_idol_models_cached(
-                        precision=precision,
-                        auto_download=True,
-                        hf_token=hf_token,
-                    )
-                except Exception:
-                    pass
-
-            _ensure_backend_installed("idol", auto_install=True)
 
             # Guard against broken/stub flash_attn packages on Windows where
             # importlib.util.find_spec("flash_attn") is not None but flash_attn_func is None
@@ -2480,68 +2525,164 @@ class Ziggart3DModelManager:
             except Exception:
                 has_working_flash_attn = False
 
+            env_updates: dict[str, str | None] = {}
+            if hf_token and hf_token.strip():
+                tok = hf_token.strip()
+                env_updates["HF_TOKEN"] = tok
+                env_updates["HUGGING_FACE_HUB_TOKEN"] = tok
             if not has_working_flash_attn:
-                os.environ["ATTN_BACKEND"] = "sdpa"
+                env_updates["ATTN_BACKEND"] = "sdpa"
 
-            # Strategy 1: Direct Python SDK (`idol` package from `speridlabs/idol-sdk`)
-            try:
-                import idol  # type: ignore[import-not-found]
-
-                try:
-                    from idol.models import layers as idol_layers  # type: ignore[import-not-found]
-
-                    if not has_working_flash_attn and getattr(idol_layers, "ATTN_BACKEND", None) == "flash_attn":
-                        idol_layers.ATTN_BACKEND = "sdpa"
-                except Exception:
-                    pass
-
-                if self._pipeline is None:
-                    loader_fn = (
-                        getattr(idol, "IdolPipeline", None)
-                        or getattr(idol, "load_pipeline", None)
-                        or getattr(idol, "Idol", None)
-                    )
-                    if loader_fn is not None:
-                        dinov3_dtype = "bf16" if precision in ("bf16", "fp16") else "fp32"
-                        if hasattr(loader_fn, "from_pretrained"):
-                            try:
-                                self._pipeline = loader_fn.from_pretrained(
-                                    model_id_or_path,
-                                    dinov3_dtype=dinov3_dtype,
-                                )
-                            except TypeError:
-                                self._pipeline = loader_fn.from_pretrained(model_id_or_path)
-                        else:
-                            self._pipeline = loader_fn(model_id_or_path)
-                        self._active_kind = "idol"
-                        self._active_key = key
-
-                if self._pipeline is not None:
-                    result = self._pipeline(
-                        pil_image,
-                        mode=mode,
-                        num_gaussians=int(num_gaussians),
-                        seed=int(seed),
-                    )
-                    if hasattr(result, "gaussian") and hasattr(result.gaussian, "save_ply"):
-                        result.gaussian.save_ply(str(output_ply_path))
-                    elif hasattr(result, "save_ply"):
-                        result.save_ply(str(output_ply_path))
-                    elif isinstance(result, dict) and "ply_path" in result:
-                        shutil.copyfile(result["ply_path"], output_ply_path)
-                    elif isinstance(result, (str, Path)) and Path(result).is_file():
-                        shutil.copyfile(result, output_ply_path)
-
-                    if isinstance(result, dict):
-                        preprocessed = result.get("preprocessed_image") or result.get("input_image") or pil_image
-                    else:
-                        preprocessed = (
-                            getattr(result, "preprocessed_image", None)
-                            or getattr(result, "input_image", None)
-                            or pil_image
+            with _temporary_env(**env_updates):
+                if auto_download_weights:
+                    try:
+                        ensure_all_idol_models_cached(
+                            precision=precision,
+                            auto_download=True,
+                            hf_token=hf_token,
                         )
+                    except Exception:
+                        pass
+
+                _ensure_backend_installed("idol", auto_install=_runtime_pip_allowed())
+
+                # Strategy 1: Direct Python SDK (`idol` package from `speridlabs/idol-sdk`)
+                try:
+                    import idol  # type: ignore[import-not-found]
+
+                    try:
+                        from idol.models import layers as idol_layers  # type: ignore[import-not-found]
+
+                        if not has_working_flash_attn and getattr(idol_layers, "ATTN_BACKEND", None) == "flash_attn":
+                            idol_layers.ATTN_BACKEND = "sdpa"
+                    except Exception:
+                        pass
+
+                    if self._pipeline is None:
+                        loader_fn = (
+                            getattr(idol, "IdolPipeline", None)
+                            or getattr(idol, "load_pipeline", None)
+                            or getattr(idol, "Idol", None)
+                        )
+                        if loader_fn is not None:
+                            dinov3_dtype = "bf16" if precision in ("bf16", "fp16") else "fp32"
+                            if hasattr(loader_fn, "from_pretrained"):
+                                try:
+                                    self._pipeline = loader_fn.from_pretrained(
+                                        model_id_or_path,
+                                        dinov3_dtype=dinov3_dtype,
+                                    )
+                                except TypeError:
+                                    self._pipeline = loader_fn.from_pretrained(model_id_or_path)
+                            else:
+                                self._pipeline = loader_fn(model_id_or_path)
+                            self._active_kind = "idol"
+                            self._active_key = key
+
+                    if self._pipeline is not None:
+                        result = self._pipeline(
+                            pil_image,
+                            mode=mode,
+                            num_gaussians=int(num_gaussians),
+                            seed=int(seed),
+                        )
+                        if hasattr(result, "gaussian") and hasattr(result.gaussian, "save_ply"):
+                            result.gaussian.save_ply(str(output_ply_path))
+                        elif hasattr(result, "save_ply"):
+                            result.save_ply(str(output_ply_path))
+                        elif isinstance(result, dict) and "ply_path" in result:
+                            shutil.copyfile(result["ply_path"], output_ply_path)
+                        elif isinstance(result, (str, Path)) and Path(result).is_file():
+                            shutil.copyfile(result, output_ply_path)
+
+                        if isinstance(result, dict):
+                            preprocessed = result.get("preprocessed_image") or result.get("input_image") or pil_image
+                        else:
+                            preprocessed = (
+                                getattr(result, "preprocessed_image", None)
+                                or getattr(result, "input_image", None)
+                                or pil_image
+                            )
+                        if free_vram_after:
+                            self.unload()
+                        if output_ply_path.is_file() and float(prune_opacity_threshold) > 0.0:
+                            try:
+                                s = load_gaussian_ply(output_ply_path)
+                                pr = prune_gaussian_splat(s, opacity_threshold=float(prune_opacity_threshold))
+                                save_gaussian_ply(
+                                    output_ply_path,
+                                    positions=pr["positions"],
+                                    colors=pr["colors"],
+                                    opacities=pr.get("opacities"),
+                                    scales=pr.get("scales"),
+                                    rotations=pr.get("rotations"),
+                                )
+                            except Exception:
+                                pass
+                        return output_ply_path, preprocessed
+                except ImportError:
+                    pass
+                except Exception as exc:
                     if free_vram_after:
                         self.unload()
+                    raise Ziggart3DError(f"Idol Python pipeline failed: {exc}") from exc
+
+                # Strategy 2: Official CLI entrypoint `python -m idol.sample`
+                self.unload()
+                try:
+                    import importlib.util
+
+                    has_idol_sample = importlib.util.find_spec("idol") is not None
+                except Exception:
+                    has_idol_sample = False
+
+                if not has_idol_sample:
+                    raise Ziggart3DError(
+                        "speridlabs/idol-sdk is not installed in this Python environment "
+                        "(runtime git/pip auto-install is disabled unless ZIGGART_ALLOW_RUNTIME_PIP=1). "
+                        "Install it manually with:\n"
+                        "  git clone https://github.com/speridlabs/idol-sdk.git && pip install -e idol-sdk\n"
+                        "And accept the gated Hugging Face terms for facebook/dinov3-vith16plus-pretrain-lvd1689m "
+                        "and black-forest-labs/FLUX.2-dev."
+                    )
+
+                with tempfile.TemporaryDirectory(prefix="ziggart_idol_") as tmp_dir:
+                    tmp_path = Path(tmp_dir)
+                    in_img_path = tmp_path / "input.png"
+                    out_dir = tmp_path / "out"
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    pil_image.save(in_img_path, format="PNG")
+
+                    cmd = [
+                        sys.executable,
+                        "-m",
+                        "idol.sample",
+                        "--image",
+                        str(in_img_path),
+                        "--mode",
+                        str(mode),
+                        "--out",
+                        str(out_dir),
+                    ]
+                    env = os.environ.copy()
+                    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+                    if proc.returncode != 0:
+                        err_msg = (proc.stderr or proc.stdout or "Unknown error").strip()
+                        raise Ziggart3DError(f"idol.sample failed (exit {proc.returncode}): {err_msg}")
+
+                    ply_candidates = sorted(out_dir.rglob("*.ply"))
+                    if not ply_candidates:
+                        ply_candidates = sorted(tmp_path.rglob("*.ply"))
+                    if not ply_candidates:
+                        raise Ziggart3DError("idol.sample finished but did not produce a .ply file.")
+
+                    shutil.copyfile(ply_candidates[0], output_ply_path)
+                    input_pngs = sorted(out_dir.rglob("*_input.png"))
+                    if input_pngs:
+                        with Image.open(input_pngs[0]) as in_pil:
+                            preprocessed = in_pil.convert("RGBA")
+                    else:
+                        preprocessed = pil_image
                     if output_ply_path.is_file() and float(prune_opacity_threshold) > 0.0:
                         try:
                             s = load_gaussian_ply(output_ply_path)
@@ -2557,83 +2698,6 @@ class Ziggart3DModelManager:
                         except Exception:
                             pass
                     return output_ply_path, preprocessed
-            except ImportError:
-                pass
-            except Exception as exc:
-                if free_vram_after:
-                    self.unload()
-                raise Ziggart3DError(f"Idol Python pipeline failed: {exc}") from exc
-
-            # Strategy 2: Official CLI entrypoint `python -m idol.sample`
-            self.unload()
-            try:
-                import importlib.util
-
-                has_idol_sample = importlib.util.find_spec("idol") is not None
-            except Exception:
-                has_idol_sample = False
-
-            if not has_idol_sample:
-                raise Ziggart3DError(
-                    "speridlabs/idol-sdk is not installed in this Python environment. "
-                    "Install it with:\n"
-                    "  git clone https://github.com/speridlabs/idol-sdk.git && pip install -e idol-sdk\n"
-                    "And accept the gated Hugging Face terms for facebook/dinov3-vith16plus-pretrain-lvd1689m "
-                    "and black-forest-labs/FLUX.2-dev."
-                )
-
-            with tempfile.TemporaryDirectory(prefix="ziggart_idol_") as tmp_dir:
-                tmp_path = Path(tmp_dir)
-                in_img_path = tmp_path / "input.png"
-                out_dir = tmp_path / "out"
-                out_dir.mkdir(parents=True, exist_ok=True)
-                pil_image.save(in_img_path, format="PNG")
-
-                cmd = [
-                    sys.executable,
-                    "-m",
-                    "idol.sample",
-                    "--image",
-                    str(in_img_path),
-                    "--mode",
-                    str(mode),
-                    "--out",
-                    str(out_dir),
-                ]
-                env = os.environ.copy()
-                proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
-                if proc.returncode != 0:
-                    err_msg = (proc.stderr or proc.stdout or "Unknown error").strip()
-                    raise Ziggart3DError(f"idol.sample failed (exit {proc.returncode}): {err_msg}")
-
-                ply_candidates = sorted(out_dir.rglob("*.ply"))
-                if not ply_candidates:
-                    ply_candidates = sorted(tmp_path.rglob("*.ply"))
-                if not ply_candidates:
-                    raise Ziggart3DError("idol.sample finished but did not produce a .ply file.")
-
-                shutil.copyfile(ply_candidates[0], output_ply_path)
-                input_pngs = sorted(out_dir.rglob("*_input.png"))
-                if input_pngs:
-                    with Image.open(input_pngs[0]) as in_pil:
-                        preprocessed = in_pil.convert("RGBA")
-                else:
-                    preprocessed = pil_image
-                if output_ply_path.is_file() and float(prune_opacity_threshold) > 0.0:
-                    try:
-                        s = load_gaussian_ply(output_ply_path)
-                        pr = prune_gaussian_splat(s, opacity_threshold=float(prune_opacity_threshold))
-                        save_gaussian_ply(
-                            output_ply_path,
-                            positions=pr["positions"],
-                            colors=pr["colors"],
-                            opacities=pr.get("opacities"),
-                            scales=pr.get("scales"),
-                            rotations=pr.get("rotations"),
-                        )
-                    except Exception:
-                        pass
-                return output_ply_path, preprocessed
 
     def run_spar3d(
         self,
@@ -2651,147 +2715,151 @@ class Ziggart3DModelManager:
         output_ply_path: Path,
     ) -> tuple[Path, Path, dict[str, Any]]:
         with self._lock:
+            env_updates: dict[str, str | None] = {}
             if hf_token and hf_token.strip():
-                os.environ["HF_TOKEN"] = hf_token.strip()
-                os.environ["HUGGING_FACE_HUB_TOKEN"] = hf_token.strip()
+                tok = hf_token.strip()
+                env_updates["HF_TOKEN"] = tok
+                env_updates["HUGGING_FACE_HUB_TOKEN"] = tok
             if low_vram_mode:
-                os.environ["SPAR3D_LOW_VRAM"] = "1"
+                env_updates["SPAR3D_LOW_VRAM"] = "1"
 
             key = ("spar3d", model_id_or_path, bool(low_vram_mode))
             already_loaded = self._prepare_vram("spar3d", key, unload_comfy_models)
 
-            try:
-                if not already_loaded:
-                    _ensure_backend_installed("spar3d", auto_install=True)
-                    spar3d_cls = None
-                    for mod_name, attr_name in (
-                        ("spar3d.models.mesh", "SPAR3D"),
-                        ("spar3d.system", "SPAR3D"),
-                        ("spar3d.systems.spar3d", "SPAR3DSystem"),
-                        ("spar3d", "SPAR3D"),
-                    ):
+            with _temporary_env(**env_updates):
+                try:
+                    if not already_loaded:
+                        _ensure_backend_installed("spar3d", auto_install=_runtime_pip_allowed())
+                        spar3d_cls = None
+                        for mod_name, attr_name in (
+                            ("spar3d.models.mesh", "SPAR3D"),
+                            ("spar3d.system", "SPAR3D"),
+                            ("spar3d.systems.spar3d", "SPAR3DSystem"),
+                            ("spar3d", "SPAR3D"),
+                        ):
+                            try:
+                                mod = __import__(mod_name, fromlist=[attr_name])
+                                spar3d_cls = getattr(mod, attr_name, None)
+                                if spar3d_cls is not None:
+                                    break
+                            except ImportError:
+                                continue
+
+                        if spar3d_cls is None:
+                            raise Ziggart3DError(
+                                "SPAR3D is not installed in this Python environment "
+                                "(runtime git/pip auto-install is disabled unless ZIGGART_ALLOW_RUNTIME_PIP=1). "
+                                "Install it manually from https://github.com/Stability-AI/stable-point-aware-3d."
+                            )
+
+                        device = "cuda" if (torch is not None and torch.cuda.is_available()) else "cpu"
                         try:
-                            mod = __import__(mod_name, fromlist=[attr_name])
-                            spar3d_cls = getattr(mod, attr_name, None)
-                            if spar3d_cls is not None:
-                                break
-                        except ImportError:
-                            continue
+                            model = spar3d_cls.from_pretrained(
+                                model_id_or_path,
+                                config_name="config.yaml",
+                                weight_name="model.safetensors",
+                                low_vram_mode=bool(low_vram_mode),
+                            )
+                        except TypeError:
+                            model = spar3d_cls.from_pretrained(model_id_or_path)
 
-                    if spar3d_cls is None:
-                        raise Ziggart3DError(
-                            "SPAR3D is not installed in this Python environment. "
-                            "Install it from https://github.com/Stability-AI/stable-point-aware-3d."
-                        )
+                        if hasattr(model, "to"):
+                            model = model.to(device)
+                        if hasattr(model, "eval"):
+                            model.eval()
+                        self._pipeline = model
+                        self._active_kind = "spar3d"
+                        self._active_key = key
 
-                    device = "cuda" if (torch is not None and torch.cuda.is_available()) else "cpu"
-                    try:
-                        model = spar3d_cls.from_pretrained(
-                            model_id_or_path,
-                            config_name="config.yaml",
-                            weight_name="model.safetensors",
-                            low_vram_mode=bool(low_vram_mode),
-                        )
-                    except TypeError:
-                        model = spar3d_cls.from_pretrained(model_id_or_path)
+                    model = self._pipeline
+                    rgba_image = remove_background_fallback(pil_image)
 
-                    if hasattr(model, "to"):
-                        model = model.to(device)
-                    if hasattr(model, "eval"):
-                        model.eval()
-                    self._pipeline = model
-                    self._active_kind = "spar3d"
-                    self._active_key = key
+                    effective_remesh = remesh_option if remesh_option != "none" else "none"
+                    if effective_remesh != "none":
+                        try:
+                            import spar3d.models.mesh as _spar_mesh  # type: ignore[import-not-found]
 
-                model = self._pipeline
-                rgba_image = remove_background_fallback(pil_image)
-
-                effective_remesh = remesh_option if remesh_option != "none" else "none"
-                if effective_remesh != "none":
-                    try:
-                        import spar3d.models.mesh as _spar_mesh  # type: ignore[import-not-found]
-
-                        if effective_remesh == "triangle" and not getattr(_spar_mesh, "TRIANGLE_REMESH_AVAILABLE", False):
+                            if effective_remesh == "triangle" and not getattr(_spar_mesh, "TRIANGLE_REMESH_AVAILABLE", False):
+                                effective_remesh = "none"
+                            elif effective_remesh == "quad" and not getattr(_spar_mesh, "QUAD_REMESH_AVAILABLE", False):
+                                effective_remesh = "none"
+                        except Exception:
                             effective_remesh = "none"
-                        elif effective_remesh == "quad" and not getattr(_spar_mesh, "QUAD_REMESH_AVAILABLE", False):
-                            effective_remesh = "none"
-                    except Exception:
-                        effective_remesh = "none"
 
-                point_cloud = None
-                if hasattr(model, "run_image"):
-                    res = model.run_image(
-                        rgba_image,
-                        bake_resolution=int(bake_resolution),
-                        remesh=effective_remesh,
-                        vertex_count=int(target_vertex_count) if target_vertex_count > 0 else -1,
-                        return_points=True,
-                    )
-                    if isinstance(res, tuple) and len(res) >= 2:
-                        mesh_obj, point_cloud = res[0], res[1]
+                    point_cloud = None
+                    if hasattr(model, "run_image"):
+                        res = model.run_image(
+                            rgba_image,
+                            bake_resolution=int(bake_resolution),
+                            remesh=effective_remesh,
+                            vertex_count=int(target_vertex_count) if target_vertex_count > 0 else -1,
+                            return_points=True,
+                        )
+                        if isinstance(res, tuple) and len(res) >= 2:
+                            mesh_obj, point_cloud = res[0], res[1]
+                        else:
+                            mesh_obj = res
+                    elif hasattr(model, "generate_mesh"):
+                        mesh_obj = model.generate_mesh(rgba_image)
                     else:
-                        mesh_obj = res
-                elif hasattr(model, "generate_mesh"):
-                    mesh_obj = model.generate_mesh(rgba_image)
-                else:
-                    mesh_obj = model(rgba_image)
+                        mesh_obj = model(rgba_image)
 
-                if isinstance(mesh_obj, (list, tuple)) and len(mesh_obj) > 0:
-                    mesh_obj = mesh_obj[0]
+                    if isinstance(mesh_obj, (list, tuple)) and len(mesh_obj) > 0:
+                        mesh_obj = mesh_obj[0]
 
-                mesh_arrays = _extract_trimesh_arrays(mesh_obj)
-                if hasattr(mesh_obj, "export"):
-                    mesh_obj.export(str(output_glb_path))
-                else:
-                    export_mesh_file(
-                        output_glb_path,
-                        mesh_arrays["vertices"],
-                        mesh_arrays["faces"],
-                        mesh_arrays["vertex_colors"],
-                        mesh_arrays["normals"],
-                    )
-
-                pc_saved = False
-                if isinstance(point_cloud, dict) and "pointcloud" in point_cloud and torch is not None:
-                    try:
-                        pc_t = point_cloud["pointcloud"]
-                        if hasattr(pc_t, "detach"):
-                            pc_np = pc_t.detach().cpu().numpy()
-                            if pc_np.ndim == 3:
-                                pc_np = pc_np[0]
-                            if pc_np.ndim == 2 and pc_np.shape[1] >= 6:
-                                save_gaussian_ply(
-                                    output_ply_path,
-                                    pc_np[:, :3].astype(np.float32),
-                                    np.clip(pc_np[:, 3:6].astype(np.float32), 0.0, 1.0),
-                                )
-                                pc_saved = True
-                    except Exception:
-                        pc_saved = False
-
-                if not pc_saved:
-                    if point_cloud is not None and hasattr(point_cloud, "export"):
-                        point_cloud.export(str(output_ply_path))
+                    mesh_arrays = _extract_trimesh_arrays(mesh_obj)
+                    if hasattr(mesh_obj, "export"):
+                        mesh_obj.export(str(output_glb_path))
                     else:
-                        save_gaussian_ply(
-                            output_ply_path,
+                        export_mesh_file(
+                            output_glb_path,
                             mesh_arrays["vertices"],
+                            mesh_arrays["faces"],
                             mesh_arrays["vertex_colors"],
+                            mesh_arrays["normals"],
                         )
 
-                if free_vram_after:
-                    self.unload()
+                    pc_saved = False
+                    if isinstance(point_cloud, dict) and "pointcloud" in point_cloud and torch is not None:
+                        try:
+                            pc_t = point_cloud["pointcloud"]
+                            if hasattr(pc_t, "detach"):
+                                pc_np = pc_t.detach().cpu().numpy()
+                                if pc_np.ndim == 3:
+                                    pc_np = pc_np[0]
+                                if pc_np.ndim == 2 and pc_np.shape[1] >= 6:
+                                    save_gaussian_ply(
+                                        output_ply_path,
+                                        pc_np[:, :3].astype(np.float32),
+                                        np.clip(pc_np[:, 3:6].astype(np.float32), 0.0, 1.0),
+                                    )
+                                    pc_saved = True
+                        except Exception:
+                            pc_saved = False
 
-                mesh_arrays["path"] = str(output_glb_path)
-                return output_glb_path, output_ply_path, mesh_arrays
-            except Ziggart3DError:
-                if free_vram_after:
-                    self.unload()
-                raise
-            except Exception as exc:
-                if free_vram_after:
-                    self.unload()
-                raise Ziggart3DError(f"SPAR3D inference failed: {exc}") from exc
+                    if not pc_saved:
+                        if point_cloud is not None and hasattr(point_cloud, "export"):
+                            point_cloud.export(str(output_ply_path))
+                        else:
+                            save_gaussian_ply(
+                                output_ply_path,
+                                mesh_arrays["vertices"],
+                                mesh_arrays["vertex_colors"],
+                            )
+
+                    if free_vram_after:
+                        self.unload()
+
+                    mesh_arrays["path"] = str(output_glb_path)
+                    return output_glb_path, output_ply_path, mesh_arrays
+                except Ziggart3DError:
+                    if free_vram_after:
+                        self.unload()
+                    raise
+                except Exception as exc:
+                    if free_vram_after:
+                        self.unload()
+                    raise Ziggart3DError(f"SPAR3D inference failed: {exc}") from exc
 
     def run_hunyuan3d(
         self,
@@ -2829,13 +2897,15 @@ class Ziggart3DModelManager:
             key = ("hunyuan3d_shape", repo_id, subfolder)
             already_loaded = self._prepare_vram("hunyuan3d_shape", key, unload_comfy_models)
 
-            _ensure_backend_installed("hy3dgen", auto_install=True)
+            _ensure_backend_installed("hy3dgen", auto_install=_runtime_pip_allowed())
             try:
                 from hy3dgen.shapegen import Hunyuan3DDiTFlowMatchingPipeline  # type: ignore[import-not-found]
             except ImportError as exc:
                 raise Ziggart3DError(
                     f"hy3dgen (Hunyuan3D-2) import failed ({exc}). "
-                    "Install missing dependencies or install from https://github.com/Tencent/Hunyuan3D-2 (pip install -e .)."
+                    "Runtime git/pip auto-install is disabled unless ZIGGART_ALLOW_RUNTIME_PIP=1. "
+                    "Install missing dependencies (pip install -e \".[3d]\") or install from "
+                    "https://github.com/Tencent/Hunyuan3D-2 (pip install -e .)."
                 ) from exc
 
             _patch_hy3dgen_dinov2_v5_compat()
@@ -2889,8 +2959,13 @@ class Ziggart3DModelManager:
                     try:
                         from hy3dgen.texgen import Hunyuan3DPaintPipeline  # type: ignore[import-not-found]
 
-                        _patch_diffusers_trust_remote_code_for_hy3dgen()
-                        paint_pipe = Hunyuan3DPaintPipeline.from_pretrained("tencent/Hunyuan3D-2")
+                        try:
+                            paint_pipe = Hunyuan3DPaintPipeline.from_pretrained(
+                                "tencent/Hunyuan3D-2",
+                                trust_remote_code=True,
+                            )
+                        except TypeError:
+                            paint_pipe = Hunyuan3DPaintPipeline.from_pretrained("tencent/Hunyuan3D-2")
                         if hasattr(paint_pipe, "enable_model_cpu_offload"):
                             paint_pipe.enable_model_cpu_offload()
                         mesh_obj = paint_pipe(mesh=mesh_obj, image=rgba_image)
@@ -2964,6 +3039,7 @@ class Ziggart3DModelManager:
 
         with self._lock:
             self.unload()
+            _release_other_ziggart_vram()
             if unload_comfy_models:
                 release_comfy_vram()
             try:
@@ -3004,6 +3080,17 @@ class Ziggart3DModelManager:
 
 THREED_MANAGER = Ziggart3DModelManager()
 atexit.register(THREED_MANAGER.unload)
+try:
+    _embedded_mod = (
+        importlib.import_module(".embedded_model", __package__)
+        if __package__
+        else importlib.import_module("embedded_model")
+    )
+    _reg_evictor = getattr(_embedded_mod, "register_vram_evictor", None)
+    if callable(_reg_evictor):
+        _reg_evictor("3d", lambda: THREED_MANAGER.unload())
+except Exception:
+    pass
 
 
 # ---------------------------------------------------------------------------

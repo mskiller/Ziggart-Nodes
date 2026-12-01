@@ -170,10 +170,10 @@ Pipeline complet des **8 nœuds `Ziggart/3D/Avatar`** pour la création d'avatar
 
 ### 14. [`14_3D_FlowHMR_Video_and_Webcam_Mocap_to_VRM_Avatar.json`](./14_3D_FlowHMR_Video_and_Webcam_Mocap_to_VRM_Avatar.json)
 Pipeline complet **FlowHMR 3D Video & Webcam Mocap vers Avatar VRM** (`Ziggart/3D/Mocap`) :
-- **`ZiggartFlowHMRModelLoader` (Auto-Download & Cache FlowHMR)** :
-  - Télécharge et gère automatiquement les poids `ZeyuLing/Motius-FlowHMR-Base` ou `flowhmr_latest` (affiné par RL GRPO physique) dans `ComfyUI/models/3d/ziggart_mocap/`.
+- **`ZiggartFlowHMRModelLoader` (Cache & Gestionnaire de Poids FlowHMR)** :
+  - Gère et met en cache les poids `ZeyuLing/Motius-FlowHMR-Base` ou `flowhmr_latest` (affiné par RL GRPO physique) dans `ComfyUI/models/3d/ziggart_mocap/` (`auto_download_weights = False` par défaut pour éviter les téléchargements inattendus).
 - **`ZiggartFlowHMRWebcamCapture` & `ZiggartFlowHMRVideoExtractor`** :
-  - Capture des séquences vidéo ou le flux webcam OpenCV / buffer interactif et applique le flow matching pour extraire 52 articulations SMPL-H ainsi que la trajectoire 3D réelle de translation globale de la racine, sans glissement de pied ni pénétration.
+  - Capture des séquences vidéo ou le flux webcam OpenCV / buffer interactif et extrait 52 articulations SMPL-H ainsi que la translation globale de la racine via le moteur intégré `procedural_optical_baseline` (sans dépendance externe requise).
   - Comprend l'optimisation `--static_camera` pour les webcams et plans fixes, divisant la consommation VRAM par deux.
 - **`ZiggartMocapRetargetVRM` (Retargeting SMPL-H ➔ 25 Os VRM)** :
   - Convertit les 52 articulations SMPL-H en angles d'Euler pour l'armature humanoïde VRM 25 os, applique le verrouillage de contact au sol ($Y \ge 0$) et un lissage temporel anti-bruit (EMA).

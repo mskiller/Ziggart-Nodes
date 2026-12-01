@@ -414,7 +414,7 @@ def detect_objects_with_vlm(
             mmproj_on_gpu=True,
         )
     )
-    unload_comfy = getattr(config, "backend", "in_process_gguf") == "in_process_gguf"
+    unload_comfy = bool(getattr(config, "uses_local_vram", True))
     MODEL_MANAGER.load(config, unload_comfy_models=unload_comfy)
 
     system_instruction = (

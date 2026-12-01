@@ -204,20 +204,27 @@ def ensure_avatar_model_cached(
     # Also ensure the git wrapper/code repo is cloned in .cache/vendor_3d if specified
     git_repo = spec.get("git_repo", "")
     vendor_dir = Path(__file__).resolve().parent / ".cache" / "vendor_3d" / (spec.get("subfolder") or model_key)
+    vendor_clone_notice: str | None = None
     if git_repo and not (vendor_dir / ".git").exists():
-        vendor_dir.parent.mkdir(parents=True, exist_ok=True)
-        git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
-        try:
-            subprocess.run(
-                ["git", "clone", "--depth", "1", git_repo, str(vendor_dir)],
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=180,
-                env=git_env,
+        if os.environ.get("ZIGGART_ALLOW_RUNTIME_PIP", "").strip() == "1":
+            vendor_dir.parent.mkdir(parents=True, exist_ok=True)
+            git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+            try:
+                subprocess.run(
+                    ["git", "clone", "--depth", "1", git_repo, str(vendor_dir)],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=180,
+                    env=git_env,
+                )
+            except Exception:
+                pass
+        else:
+            vendor_clone_notice = (
+                f"Runtime git clone is disabled by default (set ZIGGART_ALLOW_RUNTIME_PIP=1 to enable, "
+                f"or manually run: git clone --depth 1 {git_repo} \"{vendor_dir}\")."
             )
-        except Exception:
-            pass
     if vendor_dir.is_dir() and str(vendor_dir) not in sys.path:
         sys.path.insert(0, str(vendor_dir))
 
@@ -253,6 +260,8 @@ def ensure_avatar_model_cached(
     }
     if download_error:
         manifest["download_note"] = download_error
+    if vendor_clone_notice:
+        manifest["vendor_clone_notice"] = vendor_clone_notice
     if status == "ready":
         try:
             manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
@@ -625,6 +634,7 @@ def generate_stylized_hair_cards_and_chains(
         "style_preset": style_preset,
         "head_center": list(head_center),
         "head_radius": r_head,
+        "engine_used": "procedural_geometric",
     }
 
 
@@ -811,6 +821,7 @@ def auto_rig_humanoid_mesh(
         "inverse_bind_matrices": inverse_bind_matrices,
         "morph_targets": {},
         "rig_backend_used": rig_backend,
+        "engine_used": "procedural_geometric",
     }
 
 
@@ -1423,6 +1434,31 @@ def export_vrm_avatar_file(
         mesh_entry["weights"] = [0.0] * len(target_names)
         mesh_entry["extras"] = {"targetNames": target_names}
 
+    serializable_springs: list[dict[str, Any]] = []
+    for chain in spring_chains:
+        if not isinstance(chain, dict):
+            continue
+        c_joints = chain.get("joints")
+        joints_list = (
+            np.asarray(c_joints, dtype=np.float32).tolist()
+            if c_joints is not None
+            else []
+        )
+        c_out: dict[str, Any] = {
+            "name": str(chain.get("name", "hair_spring")),
+            "parent_bone": str(chain.get("parent_bone", "head")),
+            "joints": joints_list,
+            "stiffness": float(chain.get("stiffness", 0.45)),
+            "gravity_power": float(chain.get("gravity_power", 0.08)),
+            "drag_force": float(chain.get("drag_force", 0.35)),
+            "hit_radius": float(chain.get("hit_radius", 0.02)),
+        }
+        if "vertex_start" in chain:
+            c_out["vertex_start"] = int(chain["vertex_start"])
+        if "vertex_count" in chain:
+            c_out["vertex_count"] = int(chain["vertex_count"])
+        serializable_springs.append(c_out)
+
     gltf_dict: dict[str, Any] = {
         "asset": {"version": "2.0", "generator": "Ziggart-Nodes 3D VRM Avatar Suite"},
         "scene": 0,
@@ -1447,6 +1483,7 @@ def export_vrm_avatar_file(
         "buffers": [{"byteLength": current_offset}],
         "bufferViews": buffer_views,
         "accessors": accessors,
+        "extras": {"ziggart_spring_chains": serializable_springs},
         "extensionsUsed": ["VRMC_vrm", "VRMC_springBone", "VRM"],
         "extensions": {
             "VRMC_vrm": {
@@ -1637,7 +1674,100 @@ def load_vrm_or_glb_avatar(path: str | Path) -> dict[str, Any] | None:
         if isinstance(extras_springs, list):
             rigged["spring_chains"] = extras_springs
         else:
-            rigged.setdefault("spring_chains", [])
+            # Fallback: reconstruct spring chains from VRMC_springBone or VRM.secondaryAnimation
+            gltf_nodes = gltf.get("nodes") or []
+            child_set: set[int] = set()
+            for n_entry in gltf_nodes:
+                if isinstance(n_entry, dict):
+                    for c_id in n_entry.get("children") or []:
+                        if isinstance(c_id, int):
+                            child_set.add(c_id)
+            root_indices: list[int] = []
+            scenes = gltf.get("scenes") or []
+            if scenes and isinstance(scenes[0], dict) and isinstance(scenes[0].get("nodes"), list):
+                root_indices = [i for i in scenes[0]["nodes"] if isinstance(i, int)]
+            if not root_indices:
+                root_indices = [i for i in range(len(gltf_nodes)) if i not in child_set]
+
+            node_world_pos: dict[int, np.ndarray] = {}
+            stack: list[tuple[int, np.ndarray]] = [(r_i, np.zeros(3, dtype=np.float32)) for r_i in root_indices]
+            visited: set[int] = set()
+            while stack:
+                n_idx, parent_pos = stack.pop()
+                if n_idx in visited or n_idx < 0 or n_idx >= len(gltf_nodes):
+                    continue
+                visited.add(n_idx)
+                n_dict = gltf_nodes[n_idx] if isinstance(gltf_nodes[n_idx], dict) else {}
+                t_raw = n_dict.get("translation")
+                t_vec = (
+                    np.asarray(t_raw[:3], dtype=np.float32)
+                    if isinstance(t_raw, (list, tuple)) and len(t_raw) >= 3
+                    else np.zeros(3, dtype=np.float32)
+                )
+                w_pos = parent_pos + t_vec
+                node_world_pos[n_idx] = w_pos
+                for c_id in n_dict.get("children") or []:
+                    if isinstance(c_id, int):
+                        stack.append((c_id, w_pos))
+
+            parsed_springs: list[dict[str, Any]] = []
+            exts = gltf.get("extensions") or {}
+            vrm1_sb = (exts.get("VRMC_springBone") or {}).get("springs")
+            if isinstance(vrm1_sb, list) and vrm1_sb:
+                for sp_idx, sp in enumerate(vrm1_sb):
+                    if not isinstance(sp, dict):
+                        continue
+                    j_meta = sp.get("joints") or []
+                    pts = [
+                        node_world_pos[j["node"]].tolist()
+                        for j in j_meta
+                        if isinstance(j, dict) and isinstance(j.get("node"), int) and j["node"] in node_world_pos
+                    ]
+                    if len(pts) < 2:
+                        continue
+                    first_j = next((j for j in j_meta if isinstance(j, dict)), {})
+                    parsed_springs.append(
+                        {
+                            "name": str(sp.get("name") or f"spring_{sp_idx:03d}"),
+                            "parent_bone": "head",
+                            "joints": pts,
+                            "stiffness": float(first_j.get("stiffness", 0.45)),
+                            "gravity_power": float(first_j.get("gravityPower", 0.08)),
+                            "drag_force": float(first_j.get("dragForce", 0.35)),
+                            "hit_radius": float(first_j.get("hitRadius", 0.02)),
+                        }
+                    )
+            else:
+                vrm0_groups = ((exts.get("VRM") or {}).get("secondaryAnimation") or {}).get("boneGroups")
+                if isinstance(vrm0_groups, list):
+                    for g_idx, grp in enumerate(vrm0_groups):
+                        if not isinstance(grp, dict):
+                            continue
+                        for b_root in grp.get("bones") or []:
+                            if not isinstance(b_root, int) or b_root not in node_world_pos:
+                                continue
+                            pts = []
+                            cur_idx: int | None = b_root
+                            seen_chain: set[int] = set()
+                            while cur_idx is not None and cur_idx not in seen_chain and 0 <= cur_idx < len(gltf_nodes):
+                                seen_chain.add(cur_idx)
+                                if cur_idx in node_world_pos:
+                                    pts.append(node_world_pos[cur_idx].tolist())
+                                ch_list = (gltf_nodes[cur_idx].get("children") or []) if isinstance(gltf_nodes[cur_idx], dict) else []
+                                cur_idx = ch_list[0] if ch_list and isinstance(ch_list[0], int) else None
+                            if len(pts) >= 2:
+                                parsed_springs.append(
+                                    {
+                                        "name": str(grp.get("comment") or f"spring_{g_idx:03d}"),
+                                        "parent_bone": "head",
+                                        "joints": pts,
+                                        "stiffness": float(grp.get("stiffiness", grp.get("stiffness", 0.45))),
+                                        "gravity_power": float(grp.get("gravityPower", 0.08)),
+                                        "drag_force": float(grp.get("dragForce", 0.35)),
+                                        "hit_radius": float(grp.get("hitRadius", 0.02)),
+                                    }
+                                )
+            rigged["spring_chains"] = parsed_springs
         rigged["vrm_path"] = str(p)
         rigged["path"] = str(p)
         return rigged
@@ -1970,14 +2100,23 @@ def render_avatar_multipass(
 
 _STUDIO_LIVE_CAPTURE_CACHE: dict[str, dict[str, Any]] = {}
 _STUDIO_LOCK = threading.RLock()
-_STUDIO_CACHE_MAX_ENTRIES = 32
+_STUDIO_CACHE_MAX_ENTRIES = 16
 _STUDIO_CACHE_TTL_SEC = 3600.0
+_STUDIO_MAX_PAYLOAD_BYTES = 4 * 1024 * 1024
 
 
 def store_live_studio_capture(session_id: str, payload: dict[str, Any]) -> None:
     key = str(session_id or "default")
     now = time.time()
     entry = dict(payload) if isinstance(payload, dict) else {"value": payload}
+    try:
+        payload_bytes = len(json.dumps(entry, separators=(",", ":"), default=str).encode("utf-8"))
+    except Exception as exc:
+        raise ValueError(f"Invalid live studio capture payload: {exc}") from exc
+    if payload_bytes > _STUDIO_MAX_PAYLOAD_BYTES:
+        raise ValueError(
+            f"Live studio capture payload exceeds 4 MB limit ({payload_bytes} bytes > {_STUDIO_MAX_PAYLOAD_BYTES})"
+        )
     entry["_stored_at"] = now
     with _STUDIO_LOCK:
         # Evict expired entries first
@@ -2058,10 +2197,26 @@ if PromptServer is not None and web is not None and getattr(PromptServer, "insta
     @routes.post("/ziggart/avatar/sync_capture")
     async def _api_ziggart_avatar_sync_capture(request: Any) -> Any:
         try:
-            data = await request.json()
+            content_len = getattr(request, "content_length", None)
+            if content_len is not None and int(content_len) > _STUDIO_MAX_PAYLOAD_BYTES:
+                return web.json_response(
+                    {"ok": False, "error": "Payload exceeds 4 MB limit"},
+                    status=413,
+                )
+            raw_bytes = await request.read()
+            if len(raw_bytes) > _STUDIO_MAX_PAYLOAD_BYTES:
+                return web.json_response(
+                    {"ok": False, "error": "Payload exceeds 4 MB limit"},
+                    status=413,
+                )
+            data = json.loads(raw_bytes.decode("utf-8"))
+            if not isinstance(data, dict):
+                return web.json_response({"ok": False, "error": "Expected JSON object"}, status=400)
             session_id = str(data.get("session_id") or "default")
             store_live_studio_capture(session_id, data)
             return web.json_response({"ok": True, "session_id": session_id})
+        except ValueError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=413)
         except Exception as exc:
             return web.json_response({"ok": False, "error": str(exc)}, status=400)
 
@@ -2241,8 +2396,9 @@ class ZiggartHairDeckGenerator:
 
     DESCRIPTION = (
         "Generates animation-ready 3D stylized Hair Cards and hierarchical VRM Spring-Bone physics chains "
-        "from a character image. Automatically caches HairDeck weights in ComfyUI/models/3d/ziggart_avatars/hairdeck "
-        "on first run and includes a built-in strand-card & spring-bone synthesizer."
+        "from a character image using the built-in procedural geometric strand-card & spring-bone engine "
+        "(\"engine_used\": \"procedural_geometric\"). Optionally downloads/caches hyz317/HairDeck weights "
+        "in ComfyUI/models/3d/ziggart_avatars/hairdeck when auto_download_weights is enabled."
     )
     CATEGORY = "Ziggart/3D/Avatar"
     FUNCTION = "generate_hair"
@@ -2250,7 +2406,7 @@ class ZiggartHairDeckGenerator:
     RETURN_TYPES = ("ZIGGART_HAIR", "STRING", "IMAGE")
     RETURN_NAMES = ("hair_data", "hair_glb_path", "preview_image")
     OUTPUT_TOOLTIPS = (
-        "3D HairDeck strand cards and VRM Spring-Bone physics chains ready to connect to ZiggartVRMAssembler.",
+        "3D HairDeck strand cards and VRM Spring-Bone physics chains (engine_used='procedural_geometric') ready to connect to ZiggartVRMAssembler.",
         "File path to the exported 3D hair .glb mesh.",
         "4-view orthographic preview contact sheet of the generated 3D hair cards.",
     )
@@ -2274,8 +2430,8 @@ class ZiggartHairDeckGenerator:
                 "auto_download_weights": (
                     "BOOLEAN",
                     {
-                        "default": True,
-                        "tooltip": "Automatically download and cache hyz317/HairDeck weights on first run.",
+                        "default": False,
+                        "tooltip": "Optional: download/cache hyz317/HairDeck weights (this node currently runs the built-in procedural geometric strand engine).",
                     },
                 ),
                 "seed": ("INT", {"default": 42, "min": 0, "max": 2147483647, "step": 1}),
@@ -2298,7 +2454,7 @@ class ZiggartHairDeckGenerator:
         spring_stiffness: float = 0.45,
         gravity_power: float = 0.08,
         drag_force: float = 0.35,
-        auto_download_weights: bool = True,
+        auto_download_weights: bool = False,
         seed: int = 42,
         filename_prefix: str = "ziggart_hairdeck",
         hair_mask: Any = None,
@@ -2336,6 +2492,7 @@ class ZiggartHairDeckGenerator:
             seed=int(seed),
         )
         hair_data["model_cache"] = cache_info
+        hair_data["engine_used"] = "procedural_geometric"
 
         out_glb = _next_output_path(filename_prefix or "ziggart_hairdeck", "glb")
         export_mesh_file(
@@ -2361,8 +2518,9 @@ class ZiggartAutoRigger:
 
     DESCRIPTION = (
         "Automatically generates a 25-bone VRM Humanoid armature and smooth 4-bone skinning weights "
-        "for any ZIGGART_MESH (from Hunyuan3D, SPAR3D, or Idol GaussianToMesh). Automatically caches "
-        "Make-It-Animatable / UniRig weights on first run and includes a built-in capsule-heat humanoid rigger."
+        "for any ZIGGART_MESH (from Hunyuan3D, SPAR3D, or Idol GaussianToMesh) using the built-in "
+        "procedural geometric capsule-heat humanoid rigger (\"engine_used\": \"procedural_geometric\"). "
+        "Optionally caches Make-It-Animatable / UniRig weights when auto_download_weights is enabled."
     )
     CATEGORY = "Ziggart/3D/Avatar"
     FUNCTION = "rig_character"
@@ -2370,7 +2528,7 @@ class ZiggartAutoRigger:
     RETURN_TYPES = ("ZIGGART_RIGGED_MESH", "STRING", "IMAGE")
     RETURN_NAMES = ("rigged_mesh", "rigged_glb_path", "skeleton_preview")
     OUTPUT_TOOLTIPS = (
-        "Rigged 3D character dictionary containing the 25-bone VRM Humanoid skeleton, skinning weights, and inverse bind matrices.",
+        "Rigged 3D character dictionary containing the 25-bone VRM Humanoid skeleton, skinning weights, inverse bind matrices, and engine_used='procedural_geometric'.",
         "File path to the exported skinned .glb character file.",
         "Preview image overlaying the 25-bone OpenPose/VRM humanoid armature on the 3D character mesh.",
     )
@@ -2382,7 +2540,10 @@ class ZiggartAutoRigger:
                 "mesh_data": ("ZIGGART_MESH", {"tooltip": "Input 3D character mesh from Hunyuan3D, SPAR3D, or GaussianToMesh."}),
                 "rig_backend": (
                     ["auto (MIA / Geometric)", "make_it_animatable", "unirig", "geometric_capsule_heat"],
-                    {"default": "auto (MIA / Geometric)"},
+                    {
+                        "default": "auto (MIA / Geometric)",
+                        "tooltip": "Rigging mode selector (currently executes the built-in procedural geometric capsule-heat engine).",
+                    },
                 ),
                 "skinning_smoothness": (
                     "FLOAT",
@@ -2397,8 +2558,8 @@ class ZiggartAutoRigger:
                 "auto_download_weights": (
                     "BOOLEAN",
                     {
-                        "default": True,
-                        "tooltip": "Automatically download and cache Make-It-Animatable / UniRig weights on first run.",
+                        "default": False,
+                        "tooltip": "Optional: download/cache Make-It-Animatable / UniRig weights (this node currently runs the built-in procedural geometric capsule-heat engine).",
                     },
                 ),
                 "filename_prefix": ("STRING", {"default": "ziggart_rigged_avatar"}),
@@ -2413,7 +2574,7 @@ class ZiggartAutoRigger:
         mesh_data: dict[str, Any],
         rig_backend: str = "auto (MIA / Geometric)",
         skinning_smoothness: float = 0.085,
-        auto_download_weights: bool = True,
+        auto_download_weights: bool = False,
         filename_prefix: str = "ziggart_rigged_avatar",
         hf_token: str = "",
     ) -> tuple[dict[str, Any], str, Any]:
@@ -2433,6 +2594,7 @@ class ZiggartAutoRigger:
             normalize_scale=True,
         )
         rigged["model_cache"] = cache_info
+        rigged["engine_used"] = "procedural_geometric"
 
         out_glb = _next_output_path(filename_prefix or "ziggart_rigged_avatar", "glb")
         export_vrm_avatar_file(out_glb, rigged, avatar_title="Ziggart Rigged Avatar")
@@ -2577,8 +2739,8 @@ class ZiggartVRMAssembler:
         head_pos = bone_positions[head_idx]
         spring_chains: list[dict[str, Any]] = list(rigged_mesh.get("spring_chains") or [])
 
-        hair_vertex_start = len(verts)
-        hair_vertex_count = 0
+        hair_vertex_start = int(rigged_mesh.get("hair_vertex_start", len(verts)))
+        hair_vertex_count = int(rigged_mesh.get("hair_vertex_count", 0))
 
         def _append_attachment_mesh(att: dict[str, Any], scale_f: float = 1.0, offset_y: float = 0.0) -> None:
             nonlocal verts, faces, cols, joints_0, weights_0
@@ -2734,6 +2896,9 @@ class ZiggartAvatarFunFX:
         updated["fun_fx_config"] = fx_config
 
         if add_accessory != "keep_existing" and updated.get("accessory") != add_accessory:
+            preserved_hair_start = int(updated.get("hair_vertex_start", 0))
+            preserved_hair_count = int(updated.get("hair_vertex_count", 0))
+            preserved_springs = list(updated.get("spring_chains") or [])
             assembler = ZiggartVRMAssembler()
             updated, _, _ = assembler.assemble_vrm(
                 rigged_mesh=updated,
@@ -2742,6 +2907,11 @@ class ZiggartAvatarFunFX:
                 export_extension="vrm",
                 accessory=add_accessory,
             )
+            if preserved_hair_count > 0:
+                updated["hair_vertex_start"] = preserved_hair_start
+                updated["hair_vertex_count"] = preserved_hair_count
+            if preserved_springs and not updated.get("spring_chains"):
+                updated["spring_chains"] = preserved_springs
             updated["fun_fx_config"] = fx_config
 
         return (updated, json.dumps(fx_config, indent=2))
@@ -2827,7 +2997,7 @@ class ZiggartVRMPoseAndMocapStudio:
             live_cap = get_live_studio_capture(session_id)
             ts = live_cap.get("_stored_at") if isinstance(live_cap, dict) else 0.0
             return f"{studio_mode}:{session_id}:{ts}:{len(webcam_pose_json or '')}"
-        return f"{studio_mode}:{session_id}"
+        return None
 
     def execute_studio(
         self,

@@ -37,6 +37,7 @@ except Exception:
     PromptServer = None
     web = None
 
+from .detailer_nodes import _safe_interpolate_nhwc
 from .embedded_model import (
     MODEL_MANAGER,
     EmbeddedLlamaError,
@@ -47,6 +48,7 @@ from .nodes import (
     NO_MMPROJ,
     NO_MODEL,
     _gguf_files,
+    _is_remote_http_request,
     _resolve_gguf,
     image_to_data_uri,
 )
@@ -2145,7 +2147,7 @@ class ZiggartWildcardVLMEnhancer:
         ]
 
         try:
-            MODEL_MANAGER.load(config, unload_comfy_models=True)
+            MODEL_MANAGER.load(config, unload_comfy_models=bool(getattr(config, "uses_local_vram", True)))
             harmonized = MODEL_MANAGER.chat(
                 messages,
                 max_tokens=int(max_tokens),
@@ -2263,12 +2265,11 @@ class ZiggartWildcardRecipeSaver:
                 b_idx = min(b, base_image.shape[0] - 1)
                 base_frame = base_image[b_idx : b_idx + 1]
                 if base_frame.shape[1:3] != refined_frame.shape[1:3]:
-                    base_frame = F.interpolate(
-                        base_frame.permute(0, 3, 1, 2),
+                    base_frame = _safe_interpolate_nhwc(
+                        base_frame,
                         size=(refined_frame.shape[1], refined_frame.shape[2]),
                         mode="bicubic",
-                        align_corners=False,
-                    ).permute(0, 2, 3, 1)
+                    )
                 c_min = min(base_frame.shape[-1], refined_frame.shape[-1])
                 grid_frame = torch.cat([base_frame[..., :c_min], refined_frame[..., :c_min]], dim=2)
                 output_tensors.append(grid_frame)
@@ -5577,15 +5578,34 @@ def _resolve_node_preview_prompt(cls_type: str, inputs: dict[str, Any], seed_val
     return process_wildcards(source_text, seed=seed_val, extra_dir=custom_dir)
 
 
+_TRUSTED_WILDCARD_DIRS: set[str] = set()
+
+
+def _get_trusted_wildcard_dirs() -> set[str]:
+    roots: set[str] = set(discover_default_wildcard_dirs()) | set(_TRUSTED_WILDCARD_DIRS)
+    extra_env = os.environ.get("ZIGGART_ALLOWED_PATH_ROOTS", "")
+    for entry in extra_env.split(os.pathsep):
+        cleaned = entry.strip()
+        if not cleaned:
+            continue
+        try:
+            p = Path(os.path.expandvars(os.path.expanduser(cleaned))).resolve()
+            if p.is_dir():
+                roots.add(str(p))
+        except OSError:
+            continue
+    return roots
+
+
 def _is_allowed_wildcard_dir(candidate_dir: str) -> bool:
-    """Returns True only if `candidate_dir` resolves inside an already-configured wildcard root."""
+    """Returns True only if `candidate_dir` resolves inside a trusted wildcard root."""
     if not candidate_dir or not candidate_dir.strip():
         return True
     try:
         cand = Path(os.path.expandvars(os.path.expanduser(candidate_dir.strip()))).resolve()
         if not cand.is_dir():
             return False
-        allowed_roots = set(discover_default_wildcard_dirs()) | set(WILDCARD_INDEX._dirs)
+        allowed_roots = _get_trusted_wildcard_dirs()
         return any(_is_path_within_dir(root, cand) for root in allowed_roots)
     except Exception:
         return False
@@ -5615,10 +5635,12 @@ if PromptServer is not None and getattr(PromptServer, "instance", None) is not N
         inputs = data.get("inputs")
         if isinstance(inputs, dict):
             custom_dir = str(inputs.get("custom_wildcards_dir", "") or "")
-            if custom_dir and not _is_allowed_wildcard_dir(custom_dir):
+            is_remote = _is_remote_http_request(request)
+            strict_local = os.environ.get("ZIGGART_STRICT_LOCAL_PATHS", "").strip().lower() in ("1", "true", "yes")
+            if custom_dir and (is_remote or strict_local) and not _is_allowed_wildcard_dir(custom_dir):
                 return web.json_response(
                     {"error": "custom_wildcards_dir must resolve inside a configured wildcard directory."},
-                    status=400,
+                    status=403,
                 )
             if "wildcard_text" not in inputs and "text" in data:
                 inputs["wildcard_text"] = str(data.get("text", ""))
@@ -5685,11 +5707,10 @@ if PromptServer is not None and getattr(PromptServer, "instance", None) is not N
                     mode = "fixed"
 
                 existing_pop = str(inputs.get("populated_text", "") or "").strip()
-                if mode == "fixed":
-                    continue
-                if mode == "reproduce" and existing_pop:
+                if mode in ("fixed", "reproduce") and existing_pop:
                     # Keep the pre-generated or previously populated text locked on Queue!
-                    _send_node_feedback(node_id, "populated_text", existing_pop)
+                    if mode == "reproduce":
+                        _send_node_feedback(node_id, "populated_text", existing_pop)
                     continue
 
                 raw_seed = inputs.get("seed", 0)

@@ -11,10 +11,12 @@ Credits & Licenses:
 """
 from __future__ import annotations
 
+import contextlib
 import gc
 import importlib
 import importlib.util
 import json
+import logging
 import math
 import os
 import sys
@@ -71,6 +73,8 @@ VIEW_DIRECTIONS: dict[str, tuple[float, float, float]] = {
     "top": (0.0, 1.0, 0.0),
     "bottom": (0.0, -1.0, 0.0),
 }
+
+logger = logging.getLogger(__name__)
 
 
 def _empty_cuda_cache() -> None:
@@ -963,7 +967,12 @@ def forward_with_cached_windows(
     else:
         target_dtype = cond.dtype
     x, t, cond = x.to(target_dtype), t.to(target_dtype), cond.to(target_dtype)
-    with torch.amp.autocast("cuda", dtype=target_dtype, enabled=x.is_cuda):
+    autocast_ctx = (
+        torch.amp.autocast("cuda", dtype=target_dtype)
+        if (x.is_cuda and torch.cuda.is_available())
+        else contextlib.nullcontext()
+    )
+    with autocast_ctx:
         t_emb = model.t_embedder(t * model.time_factor)
         s = model.x_embedder(x)
         c = t_emb
@@ -1581,14 +1590,90 @@ def run_direct3d_v3_pipeline(
         Ziggart3DError,
         _ensure_backend_installed,
         _extract_trimesh_arrays,
+        _runtime_pip_allowed,
+        _temporary_env,
         compute_vertex_normals,
         export_mesh_file,
         remove_background_fallback,
     )
 
+    env_updates: dict[str, str | None] = {}
     if hf_token and hf_token.strip():
-        os.environ["HF_TOKEN"] = hf_token.strip()
-        os.environ["HUGGING_FACE_HUB_TOKEN"] = hf_token.strip()
+        tok = hf_token.strip()
+        env_updates["HF_TOKEN"] = tok
+        env_updates["HUGGING_FACE_HUB_TOKEN"] = tok
+
+    with _temporary_env(**env_updates):
+        return _run_direct3d_v3_pipeline_impl(
+            view_images=view_images,
+            coarse_vertices=coarse_vertices,
+            coarse_faces=coarse_faces,
+            coarse_colors=coarse_colors,
+            model_precision=model_precision,
+            resolution=resolution,
+            start_from=start_from,
+            steps=steps,
+            guidance_scale=guidance_scale,
+            guidance_method=guidance_method,
+            skip_guidance_last_steps=skip_guidance_last_steps,
+            speed_mode=speed_mode,
+            multiview_speed=multiview_speed,
+            max_tokens=max_tokens,
+            fit_large_meshes=fit_large_meshes,
+            sharp_edges=sharp_edges,
+            target_faces=target_faces,
+            color_transfer=color_transfer,
+            seed=seed,
+            custom_model_path=custom_model_path,
+            image_encoder_override=image_encoder_override,
+            hf_token=hf_token,
+            auto_download_weights=auto_download_weights,
+            output_mesh_path=output_mesh_path,
+            Ziggart3DError=Ziggart3DError,
+            _ensure_backend_installed=_ensure_backend_installed,
+            _extract_trimesh_arrays=_extract_trimesh_arrays,
+            _runtime_pip_allowed=_runtime_pip_allowed,
+            compute_vertex_normals=compute_vertex_normals,
+            export_mesh_file=export_mesh_file,
+            remove_background_fallback=remove_background_fallback,
+        )
+
+
+def _run_direct3d_v3_pipeline_impl(
+    *,
+    view_images: dict[str, Image.Image],
+    coarse_vertices: np.ndarray,
+    coarse_faces: np.ndarray,
+    coarse_colors: np.ndarray | None,
+    model_precision: str,
+    resolution: int,
+    start_from: str,
+    steps: int,
+    guidance_scale: float,
+    guidance_method: str,
+    skip_guidance_last_steps: int,
+    speed_mode: str,
+    multiview_speed: str,
+    max_tokens: int,
+    fit_large_meshes: bool,
+    sharp_edges: bool,
+    target_faces: int,
+    color_transfer: str,
+    seed: int,
+    custom_model_path: str,
+    image_encoder_override: str,
+    hf_token: str,
+    auto_download_weights: bool,
+    output_mesh_path: Path,
+    Ziggart3DError: type[Exception],
+    _ensure_backend_installed: Any,
+    _extract_trimesh_arrays: Any,
+    _runtime_pip_allowed: Any,
+    compute_vertex_normals: Any,
+    export_mesh_file: Any,
+    remove_background_fallback: Any,
+) -> tuple[Path, dict[str, Any], str]:
+    assert torch is not None
 
     if not torch.cuda.is_available():
         raise Ziggart3DError("Direct3D-V3 requires a CUDA-enabled GPU.")
@@ -1612,10 +1697,12 @@ def run_direct3d_v3_pipeline(
 
     # Ensure Direct3D-V3 SDK is installed and shims are registered BEFORE importing `direct3d`
     shim_status = install_direct3d_v3_shims()
-    if not _ensure_backend_installed("direct3d", auto_install=True):
+    if not _ensure_backend_installed("direct3d", auto_install=_runtime_pip_allowed()):
         raise Ziggart3DError(
-            "DreamTechAI/Direct3D-V3 SDK could not be imported or cloned. "
-            "Install it with: git clone https://github.com/DreamTechAI/Direct3D-V3.git"
+            "DreamTechAI/Direct3D-V3 SDK could not be imported "
+            "(runtime git clone / pip install is disabled unless ZIGGART_ALLOW_RUNTIME_PIP=1). "
+            "Install it manually with: git clone --depth 1 https://github.com/DreamTechAI/Direct3D-V3.git "
+            "and pip install -e Direct3D-V3 (or pip install -e \".[3d]\")."
         )
 
     from direct3d.models.image_encoder import DINOv3FeatureExtractor  # type: ignore[import-not-found]
@@ -1682,7 +1769,12 @@ def run_direct3d_v3_pipeline(
         for st in active_stages:
             img_sz = int(stage_configs[st]["image_size"])
             stage_conds[st] = {}
-            with torch.autocast("cuda", dtype=dtype):
+            autocast_ctx = (
+                torch.autocast("cuda", dtype=dtype)
+                if torch.cuda.is_available()
+                else contextlib.nullcontext()
+            )
+            with autocast_ctx:
                 for vn, pix in prepared_pixels.items():
                     stage_conds[st][vn] = encoder(pix, img_sz)
     finally:
@@ -1727,7 +1819,12 @@ def run_direct3d_v3_pipeline(
         eff_cfg = float(guidance_scale)
 
         try:
-            with torch.autocast("cuda", dtype=dtype):
+            autocast_ctx = (
+                torch.autocast("cuda", dtype=dtype)
+                if torch.cuda.is_available()
+                else contextlib.nullcontext()
+            )
+            with autocast_ctx:
                 sdf = sample_x0_advanced(
                     denoiser,
                     coords.int(),
@@ -1765,6 +1862,15 @@ def run_direct3d_v3_pipeline(
 
     # 3. Color projection & decimation
     ct_mode = str(color_transfer or "transfer_from_coarse").lower().strip()
+    output_format = output_mesh_path.suffix.lower().lstrip(".")
+    if ct_mode == "hunyuan3d_paint" and output_format != "glb":
+        logger.warning(
+            "Direct3D-V3 color_transfer='hunyuan3d_paint' requires '.glb' output_format (got '%s'); "
+            "falling back to 'transfer_from_coarse' before loading Hunyuan3DPaintPipeline.",
+            output_mesh_path.suffix or output_format,
+        )
+        ct_mode = "transfer_from_coarse"
+
     v_cols: np.ndarray | None = None
     if ct_mode == "transfer_from_coarse" and coarse_colors is not None and len(coarse_colors) == len(coarse_vertices):
         v_cols = transfer_vertex_colors_from_coarse(ref_verts, coarse_vertices, coarse_colors)
@@ -1780,25 +1886,35 @@ def run_direct3d_v3_pipeline(
     # Optional sequential Hunyuan3DPaint texture pass (Direct3D-V3 is already completely unloaded)
     if ct_mode == "hunyuan3d_paint" and primary_rgba is not None:
         import trimesh as _tm  # type: ignore[import-not-found]
-        from .three_d_nodes import (
-            _install_zero_build_3d_shims,
-            _patch_diffusers_trust_remote_code_for_hy3dgen,
-        )
+        from .three_d_nodes import _install_zero_build_3d_shims
 
         vendor_root = Path(__file__).resolve().parent / ".cache" / "vendor_3d"
-        _install_zero_build_3d_shims(vendor_root, auto_install=True)
-        _ensure_backend_installed("hy3dgen", auto_install=True)
+        allow_runtime_pip = _runtime_pip_allowed()
+        _install_zero_build_3d_shims(vendor_root, auto_install=allow_runtime_pip)
+        _ensure_backend_installed("hy3dgen", auto_install=allow_runtime_pip)
         paint_pipe = None
         try:
-            from hy3dgen.texgen import Hunyuan3DPaintPipeline  # type: ignore[import-not-found]
+            try:
+                from hy3dgen.texgen import Hunyuan3DPaintPipeline  # type: ignore[import-not-found]
+            except ImportError as exc:
+                raise Ziggart3DError(
+                    f"hy3dgen (Hunyuan3DPaintPipeline) is not installed ({exc}). "
+                    "Runtime git clone / pip install is disabled unless ZIGGART_ALLOW_RUNTIME_PIP=1. "
+                    "Install manually from https://github.com/Tencent/Hunyuan3D-2 (pip install -e .)."
+                ) from exc
 
             tm_obj = _tm.Trimesh(vertices=ref_verts, faces=ref_faces, process=False)
-            _patch_diffusers_trust_remote_code_for_hy3dgen()
-            paint_pipe = Hunyuan3DPaintPipeline.from_pretrained("tencent/Hunyuan3D-2")
+            try:
+                paint_pipe = Hunyuan3DPaintPipeline.from_pretrained(
+                    "tencent/Hunyuan3D-2",
+                    trust_remote_code=True,
+                )
+            except TypeError:
+                paint_pipe = Hunyuan3DPaintPipeline.from_pretrained("tencent/Hunyuan3D-2")
             if hasattr(paint_pipe, "enable_model_cpu_offload"):
                 paint_pipe.enable_model_cpu_offload()
             painted = paint_pipe(mesh=tm_obj, image=primary_rgba)
-            if hasattr(painted, "export") and output_mesh_path.suffix.lower() == ".glb":
+            if hasattr(painted, "export") and output_format == "glb":
                 painted.export(str(output_mesh_path))
                 painted_arr = _extract_trimesh_arrays(painted)
                 mesh_data = {

@@ -207,6 +207,7 @@ class ThreeDNodesMockedInferenceTests(unittest.TestCase):
 
         class FakeSPAR3D:
             low_vram_passed = None
+            low_vram_env_during_run = None
 
             @classmethod
             def from_pretrained(cls, repo_id, **kwargs):
@@ -220,11 +221,13 @@ class ThreeDNodesMockedInferenceTests(unittest.TestCase):
                 return self
 
             def run_image(self, image, **kwargs):
+                type(self).low_vram_env_during_run = os.environ.get("SPAR3D_LOW_VRAM")
                 return FakeMesh(), None
 
         fake_mod = types.ModuleType("spar3d")
         fake_mod.SPAR3D = FakeSPAR3D
 
+        prior_low_vram = os.environ.get("SPAR3D_LOW_VRAM")
         with tempfile.TemporaryDirectory() as tmp:
             node = three_d_nodes.ZiggartSPAR3DImageToMesh()
             with (
@@ -237,7 +240,8 @@ class ThreeDNodesMockedInferenceTests(unittest.TestCase):
                     bake_resolution=1024,
                 )
                 self.assertTrue(FakeSPAR3D.low_vram_passed)
-                self.assertEqual(os.environ.get("SPAR3D_LOW_VRAM"), "1")
+                self.assertEqual(FakeSPAR3D.low_vram_env_during_run, "1")
+                self.assertEqual(os.environ.get("SPAR3D_LOW_VRAM"), prior_low_vram)
                 self.assertTrue(Path(glb_path).is_file())
                 self.assertTrue(Path(ply_path).is_file())
                 self.assertEqual(len(mesh_data["faces"]), 1)
@@ -548,36 +552,42 @@ class ThreeDNodesMockedInferenceTests(unittest.TestCase):
             self.assertEqual(tuple(images.shape), (3, 128, 128, 3))
             self.assertEqual(tuple(masks.shape), (3, 128, 128))
 
-    def test_patch_diffusers_trust_remote_code_for_hy3dgen(self):
-        import sys
-        import types
-
+    def test_diffusers_not_globally_monkey_patched(self):
         class FakeDiffusionPipeline:
             @classmethod
             def from_pretrained(cls, pretrained_model_name_or_path, *args, **kwargs):
                 return (cls, pretrained_model_name_or_path, args, dict(kwargs))
 
+        orig_from_pretrained = FakeDiffusionPipeline.from_pretrained.__func__
         diffusers_mod = types.ModuleType("diffusers")
         diffusers_mod.DiffusionPipeline = FakeDiffusionPipeline
 
-        with mock.patch.dict(sys.modules, {"diffusers": diffusers_mod}):
-            three_d_nodes._patch_diffusers_trust_remote_code_for_hy3dgen()
-            self.assertTrue(getattr(FakeDiffusionPipeline, "_ziggart_trust_remote_patched", False))
-            # Calling a second time is idempotent
-            patched_ref = FakeDiffusionPipeline.from_pretrained.__func__
-            three_d_nodes._patch_diffusers_trust_remote_code_for_hy3dgen()
-            self.assertIs(FakeDiffusionPipeline.from_pretrained.__func__, patched_ref)
+        self.assertFalse(hasattr(three_d_nodes, "_patch_diffusers_trust_remote_code_for_hy3dgen"))
 
-            _, _, _, kw1 = FakeDiffusionPipeline.from_pretrained("tencent/Hunyuan3D-2", custom_pipeline="local_pipe")
-            self.assertIs(kw1.get("trust_remote_code"), True)
+        try:
+            with (
+                mock.patch.dict(sys.modules, {"diffusers": diffusers_mod}),
+                mock.patch.object(embedded_model, "register_vram_evictor"),
+            ):
+                reloaded = load_module("three_d_nodes_check", "three_d_nodes.py")
+                self.assertFalse(hasattr(reloaded, "_patch_diffusers_trust_remote_code_for_hy3dgen"))
+                self.assertIs(FakeDiffusionPipeline.from_pretrained.__func__, orig_from_pretrained)
+                self.assertFalse(getattr(FakeDiffusionPipeline, "_ziggart_trust_remote_patched", False))
+        finally:
+            sys.modules.pop(f"{PACKAGE}.three_d_nodes_check", None)
 
-            _, _, _, kw2 = FakeDiffusionPipeline.from_pretrained(
-                "tencent/Hunyuan3D-2", custom_pipeline="local_pipe", trust_remote_code=False
-            )
-            self.assertIs(kw2.get("trust_remote_code"), False)
-
-            _, _, _, kw3 = FakeDiffusionPipeline.from_pretrained("tencent/Hunyuan3D-2")
-            self.assertNotIn("trust_remote_code", kw3)
+        # Verify _temporary_env cleanly restores env vars (both unset and pre-existing) on exception
+        unset_key = "ZIGGART_TEST_TEMP_ENV_UNSET"
+        existing_key = "ZIGGART_TEST_TEMP_ENV_EXISTING"
+        os.environ.pop(unset_key, None)
+        with mock.patch.dict(os.environ, {existing_key: "original_val"}):
+            with self.assertRaises(RuntimeError):
+                with three_d_nodes._temporary_env(**{unset_key: "temp_1", existing_key: "overridden"}):
+                    self.assertEqual(os.environ.get(unset_key), "temp_1")
+                    self.assertEqual(os.environ.get(existing_key), "overridden")
+                    raise RuntimeError("boom")
+            self.assertNotIn(unset_key, os.environ)
+            self.assertEqual(os.environ.get(existing_key), "original_val")
 
 
 if __name__ == "__main__":

@@ -5,9 +5,12 @@ import base64
 from collections import deque
 from dataclasses import dataclass
 import gc
+import hashlib
 import inspect
 import io
+import ipaddress
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -16,11 +19,13 @@ import socket
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
 from typing import Any, Callable
 import urllib.error
+from urllib.parse import urlparse
 import urllib.request
 import zipfile
 
@@ -174,6 +179,35 @@ def _to_openai_response_format(
     return dict(response_format)
 
 
+def _is_openai_backend(backend: str | None) -> bool:
+    return (backend or "in_process_gguf").strip().lower() in ("openai_compatible", "openai_api")
+
+
+def _validate_openai_base_url(base_url: str, *, error_cls: type[Exception] = EmbeddedLlamaError) -> str:
+    cleaned = (base_url or "").strip().rstrip("/")
+    if not cleaned.startswith(("http://", "https://")):
+        raise error_cls(
+            f"Invalid OpenAI-compatible api_base_url: '{cleaned}'. Must start with http:// or https://."
+        )
+    parsed = urlparse(cleaned)
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise error_cls(f"Invalid OpenAI-compatible api_base_url: '{cleaned}'. Hostname is missing.")
+    if host == "169.254.169.254":
+        raise error_cls(
+            f"Blocked OpenAI-compatible api_base_url '{cleaned}': link-local cloud metadata host is not allowed."
+        )
+    try:
+        ip_obj = ipaddress.ip_address(host)
+        if ip_obj.is_link_local:
+            raise error_cls(
+                f"Blocked OpenAI-compatible api_base_url '{cleaned}': link-local host '{host}' is not allowed."
+            )
+    except ValueError:
+        pass
+    return cleaned
+
+
 @dataclass(frozen=True)
 class ModelConfig:
     model_path: str = ""
@@ -196,6 +230,11 @@ class ModelConfig:
     auto_download_llama_server: bool = False
     image_min_tokens: int = -1
     verbose_cli: bool = False
+
+    @property
+    def uses_local_vram(self) -> bool:
+        """True for any backend occupying local GPU VRAM (in_process_gguf, auto, llama_server)."""
+        return not _is_openai_backend(self.backend)
 
 
 _THINK_BLOCK_RE = re.compile(r"<think>[\s\S]*?</think>", re.IGNORECASE)
@@ -288,6 +327,32 @@ def strip_thinking_tags(text: str) -> str:
     # unwrap the inner text (returning "" if there were only empty markers).
     inner = _ALL_THINK_MARKERS_RE.sub("", text).strip()
     return inner
+
+
+_VRAM_EVICTORS_LOCK = threading.Lock()
+_VRAM_EVICTORS: dict[str, Callable[[], None]] = {}
+
+
+def register_vram_evictor(name: str, fn: Callable[[], None]) -> None:
+    """Register a named VRAM eviction callback for cross-manager coordination."""
+    key = (name or "").strip()
+    if not key or not callable(fn):
+        raise ValueError("register_vram_evictor requires a non-empty name and callable fn.")
+    with _VRAM_EVICTORS_LOCK:
+        _VRAM_EVICTORS[key] = fn
+
+
+def release_ziggart_vram(exclude: str | None = None) -> None:
+    """Invoke all registered Ziggart VRAM evictors except `exclude`."""
+    with _VRAM_EVICTORS_LOCK:
+        snapshot = list(_VRAM_EVICTORS.items())
+    for name, fn in snapshot:
+        if exclude is not None and name == exclude:
+            continue
+        try:
+            fn()
+        except Exception as exc:
+            logging.warning(f"[Ziggart VRAM] Evictor '{name}' failed: {exc}")
 
 
 def release_comfy_vram() -> None:
@@ -549,6 +614,96 @@ def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> None:
                 shutil.copyfileobj(src, dst)
 
 
+def _validate_archive_relpath(raw_name: str) -> list[str]:
+    if not raw_name or "\x00" in raw_name:
+        raise EmbeddedLlamaError(f"Blocked unsafe archive entry name: {raw_name!r}")
+    if raw_name.startswith(("/", "\\")) or Path(raw_name).is_absolute():
+        raise EmbeddedLlamaError(f"Blocked absolute archive entry path: {raw_name!r}")
+    normalized = raw_name.replace("\\", "/")
+    parts = [p for p in normalized.split("/") if p not in ("", ".")]
+    if any(p == ".." for p in parts) or any(":" in p for p in parts):
+        raise EmbeddedLlamaError(f"Blocked archive path traversal entry: {raw_name!r}")
+    return parts
+
+
+def _safe_extract_tar_gz(archive_path: Path, dest_path: Path) -> None:
+    dest_resolved = dest_path.resolve()
+    with tarfile.open(archive_path, "r:gz") as tf:
+        for member in tf.getmembers():
+            parts = _validate_archive_relpath(member.name)
+            if not parts:
+                continue
+            target_path = (dest_resolved / Path(*parts)).resolve()
+            if not target_path.is_relative_to(dest_resolved):
+                raise EmbeddedLlamaError(f"Blocked unsafe tar entry path: {member.name}")
+
+            if member.issym() or member.islnk():
+                linkname = member.linkname or ""
+                link_parts = _validate_archive_relpath(linkname)
+                if not link_parts:
+                    raise EmbeddedLlamaError(
+                        f"Blocked unsafe tar link entry '{member.name}' -> '{linkname}'"
+                    )
+                if member.issym():
+                    link_target = (target_path.parent / Path(*link_parts)).resolve()
+                else:
+                    link_target = (dest_resolved / Path(*link_parts)).resolve()
+                if not link_target.is_relative_to(dest_resolved):
+                    raise EmbeddedLlamaError(
+                        f"Blocked tar link escaping destination '{member.name}' -> '{linkname}'"
+                    )
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                if target_path.exists() or target_path.is_symlink():
+                    target_path.unlink()
+                if member.issym():
+                    os.symlink(linkname, target_path)
+                else:
+                    if link_target.exists():
+                        os.link(link_target, target_path)
+                continue
+
+            if member.isdir():
+                target_path.mkdir(parents=True, exist_ok=True)
+                continue
+
+            if not member.isfile():
+                raise EmbeddedLlamaError(f"Blocked unsupported tar entry type for: {member.name}")
+
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            src = tf.extractfile(member)
+            if src is None:
+                continue
+            with src, open(target_path, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+            if member.mode:
+                try:
+                    os.chmod(target_path, member.mode & 0o777)
+                except OSError:
+                    pass
+
+
+def _verify_asset_sha256(archive_path: Path, asset: dict[str, Any]) -> None:
+    digest = str(asset.get("digest") or "").strip()
+    if not digest.lower().startswith("sha256:"):
+        return
+    expected = digest.split(":", 1)[1].strip().lower()
+    if not expected:
+        raise EmbeddedLlamaError(f"Malformed sha256 digest metadata for '{asset.get('name', '')}': {digest!r}")
+    hasher = hashlib.sha256()
+    with open(archive_path, "rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    actual = hasher.hexdigest().lower()
+    if actual != expected:
+        raise EmbeddedLlamaError(
+            f"SHA-256 verification failed for '{asset.get('name', archive_path.name)}': "
+            f"expected {expected}, got {actual}."
+        )
+
+
 def _select_official_llama_assets(assets: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Select the best matching Windows CUDA (or CPU fallback) assets from a llama.cpp release."""
     by_name = {str(a.get("name") or ""): a for a in assets if a.get("browser_download_url")}
@@ -572,7 +727,7 @@ def _select_official_llama_assets(assets: list[dict[str, Any]]) -> list[dict[str
     else:
         for linux_tag in ("ubuntu-x64", "ubuntu-vulkan-x64"):
             main_matches = [
-                n for n in names if n.startswith("llama-") and linux_tag in n and (n.endswith(".zip") or n.endswith(".tar.gz"))
+                n for n in names if n.startswith("llama-") and linux_tag in n and n.endswith((".zip", ".tar.gz", ".tgz"))
             ]
             if main_matches:
                 return [by_name[main_matches[0]]]
@@ -649,8 +804,13 @@ def download_official_llama_server(
                     f"Failed to download llama.cpp asset '{asset_name}': {exc}"
                 ) from exc
 
-            if asset_name.endswith(".zip"):
+            _verify_asset_sha256(archive_path, asset)
+
+            lower_name = asset_name.lower()
+            if lower_name.endswith(".zip"):
                 _safe_extract_zip(archive_path, dest_path)
+            elif lower_name.endswith((".tar.gz", ".tgz")):
+                _safe_extract_tar_gz(archive_path, dest_path)
 
     # Flatten nested subfolder if release archive packaged binaries inside a subdirectory
     exe_name = "llama-server.exe" if os.name == "nt" else "llama-server"
@@ -799,6 +959,7 @@ class EmbeddedModelManager:
         self._handler_name: str = ""
         self._arch: str = ""
         self.last_stats: dict[str, Any] = {}
+        self.last_schema_fallback: bool = False
         self.load_count: int = 0
         self.reuse_count: int = 0
         self.batch_calls_count: int = 0
@@ -828,7 +989,7 @@ class EmbeddedModelManager:
     def _active_openai_url(self) -> str:
         if self._server_proc is not None and self._server_base_url:
             return self._server_base_url
-        if self._config is not None and getattr(self._config, "backend", "in_process_gguf") == "openai_compatible":
+        if self._config is not None and _is_openai_backend(getattr(self._config, "backend", "in_process_gguf")):
             return self._config.api_base_url.rstrip("/")
         return ""
 
@@ -836,7 +997,7 @@ class EmbeddedModelManager:
         with self._lock:
             if self._server_proc is not None:
                 return self._server_proc.poll() is None and bool(self._server_base_url)
-            if self._config is not None and self._config.backend == "openai_compatible":
+            if self._config is not None and _is_openai_backend(self._config.backend):
                 return bool(self._config.api_base_url)
             return self._model is not None
 
@@ -852,13 +1013,12 @@ class EmbeddedModelManager:
         new_backend = getattr(config, "backend", "in_process_gguf")
         if cur_backend != new_backend:
             return False
-        if new_backend == "openai_compatible":
+        if _is_openai_backend(new_backend):
             return (
                 cur.api_base_url.rstrip("/") == config.api_base_url.rstrip("/")
                 and cur.api_key == config.api_key
                 and cur.api_model == config.api_model
                 and cur.context_size == config.context_size
-                and float(cur.request_timeout) == float(config.request_timeout)
             )
         if self._server_proc is not None:
             if self._server_proc.poll() is not None:
@@ -1058,12 +1218,8 @@ class EmbeddedModelManager:
             t_load_start = time.perf_counter()
 
             backend = getattr(config, "backend", "in_process_gguf") or "in_process_gguf"
-            if backend == "openai_compatible":
-                base_url = (config.api_base_url or "").strip()
-                if not base_url.startswith(("http://", "https://")):
-                    raise EmbeddedLlamaError(
-                        f"Invalid OpenAI-compatible api_base_url: '{base_url}'. Must start with http:// or https://."
-                    )
+            if _is_openai_backend(backend):
+                base_url = _validate_openai_base_url(config.api_base_url or "", error_cls=EmbeddedLlamaError)
                 self._config = config
                 self._arch = "openai_compatible"
                 self._handler_name = "http"
@@ -1074,6 +1230,9 @@ class EmbeddedModelManager:
                     f"timeout={float(getattr(config, 'request_timeout', 120.0)):.0f}s)."
                 )
                 return
+
+            if getattr(config, "uses_local_vram", True):
+                release_ziggart_vram(exclude="vlm")
 
             meta = read_gguf_metadata(config.model_path)
             arch = str(meta.get("general.architecture") or "").lower()
@@ -1339,23 +1498,31 @@ class EmbeddedModelManager:
         repeat_penalty: float | None = None,
         presence_penalty: float | None = None,
     ) -> str:
-        cfg = self._config
-        if cfg is None:
-            raise EmbeddedLlamaError("OpenAI-compatible backend configuration is missing.")
-        base_url = self._active_openai_url()
-        if not base_url:
-            raise EmbeddedLlamaError("OpenAI-compatible base URL is missing.")
-        endpoint = base_url.rstrip("/") + "/chat/completions"
+        with self._lock:
+            cfg = self._config
+            if cfg is None:
+                raise EmbeddedLlamaError("OpenAI-compatible backend configuration is missing.")
+            base_url = self._active_openai_url()
+            if not base_url:
+                raise EmbeddedLlamaError("OpenAI-compatible base URL is missing.")
+            endpoint = base_url.rstrip("/") + "/chat/completions"
 
-        headers: dict[str, str] = {"Content-Type": "application/json"}
-        if cfg.api_key and self._server_proc is None:
-            headers["Authorization"] = f"Bearer {cfg.api_key}"
+            is_managed_server = self._server_proc is not None
+            headers: dict[str, str] = {"Content-Type": "application/json"}
+            if cfg.api_key and not is_managed_server:
+                headers["Authorization"] = f"Bearer {cfg.api_key}"
 
-        model_id = (
-            os.path.basename(cfg.model_path)
-            if self._server_proc is not None and cfg.model_path
-            else (cfg.api_model or "local-model")
-        )
+            model_id = (
+                os.path.basename(cfg.model_path)
+                if is_managed_server and cfg.model_path
+                else (cfg.api_model or "local-model")
+            )
+            timeout_s = float(getattr(cfg, "request_timeout", 300.0))
+            stderr_suffix = ""
+            if is_managed_server and self._server_stderr_tail:
+                stderr_suffix = "\nllama-server stderr:\n" + "\n".join(list(self._server_stderr_tail)[-10:])
+            self.last_schema_fallback = False
+
         base_payload: dict[str, Any] = {
             "model": model_id,
             "messages": messages,
@@ -1370,7 +1537,7 @@ class EmbeddedModelManager:
             base_payload["presence_penalty"] = float(presence_penalty)
 
         extended_payload = dict(base_payload)
-        if int(top_k) >= 0 and (self._server_proc is not None or int(top_k) > 0):
+        if int(top_k) >= 0 and (is_managed_server or int(top_k) > 0):
             extended_payload["top_k"] = int(top_k)
         if min_p is not None and float(min_p) >= 0.0:
             extended_payload["min_p"] = float(min_p)
@@ -1378,7 +1545,7 @@ class EmbeddedModelManager:
             extended_payload["repeat_penalty"] = float(repeat_penalty)
 
         payload_variants: list[dict[str, Any]] = []
-        if self._server_proc is not None:
+        if is_managed_server:
             with_think = dict(extended_payload)
             with_think["chat_template_kwargs"] = {"enable_thinking": bool(enable_thinking)}
             payload_variants = [with_think]
@@ -1391,165 +1558,205 @@ class EmbeddedModelManager:
             else:
                 payload_variants = [base_payload]
 
-        attempts: list[dict[str, Any]] = []
+        rf_primary = _to_openai_response_format(response_format, fallback_only=False) if response_format is not None else None
+        rf_fallback = _to_openai_response_format(response_format, fallback_only=True) if response_format is not None else None
+        has_schema = response_format is not None and rf_primary != rf_fallback
+
+        attempts: list[tuple[dict[str, Any], str]] = []
         for variant in payload_variants:
             if response_format is not None:
                 p1 = dict(variant)
-                p1["response_format"] = _to_openai_response_format(response_format, fallback_only=False)
-                p2 = dict(variant)
-                p2["response_format"] = _to_openai_response_format(response_format, fallback_only=True)
-                attempts.extend([p1, p2, dict(variant)])
+                p1["response_format"] = rf_primary
+                if has_schema:
+                    p2 = dict(variant)
+                    p2["response_format"] = rf_fallback
+                    attempts.extend([(p1, "json_schema"), (p2, "json_object"), (dict(variant), "unconstrained")])
+                else:
+                    attempts.extend([(p1, "json_object"), (dict(variant), "unconstrained")])
             else:
-                attempts.append(variant)
+                attempts.append((variant, "none"))
 
-        timeout_s = float(getattr(cfg, "request_timeout", 300.0))
-        stderr_suffix = ""
-        if self._server_proc is not None and self._server_stderr_tail:
-            stderr_suffix = "\nllama-server stderr:\n" + "\n".join(list(self._server_stderr_tail)[-10:])
+        backend_kind = "llama_server" if is_managed_server else "openai_compatible"
 
-        last_exc: Exception | None = None
-        for payload in attempts:
-            req = urllib.request.Request(
-                endpoint,
-                data=json.dumps(payload).encode("utf-8"),
-                headers=headers,
-                method="POST",
+        def _record_success(stats_dict: dict[str, Any], rf_mode: str) -> None:
+            fell_back = (
+                response_format is not None
+                and ((has_schema and rf_mode in ("json_object", "unconstrained")) or rf_mode == "unconstrained")
             )
-            try:
-                t_req_start = time.perf_counter()
-                with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-                    backend_kind = "llama_server" if self._server_proc is not None else "openai_compatible"
+            if fell_back:
+                logging.warning(
+                    f"[Ziggart VLM] OpenAI-compatible endpoint rejected structured response_format; fell back to {rf_mode}."
+                )
+                self._vlm_log(
+                    f"Warning: endpoint rejected structured response_format; fell back to {rf_mode}.",
+                    force=True,
+                )
+            with self._lock:
+                self.last_schema_fallback = fell_back
+                self.last_stats = stats_dict
 
-                    def _parse_non_stream_json(raw_body: str) -> str:
-                        parsed = json.loads(raw_body)
-                        choice0 = (parsed.get("choices") or [{}])[0]
-                        msg_obj = choice0.get("message") or {}
-                        reasoning_str = msg_obj.get("reasoning_content") or ""
-                        content = msg_obj.get("content")
-                        if not content and reasoning_str and self._server_proc is not None:
-                            content = reasoning_str
-                        text = content if isinstance(content, str) else str(content or "")
-                        self.last_stats = {
-                            "backend": backend_kind,
-                            "usage": parsed.get("usage") if isinstance(parsed.get("usage"), dict) else {},
-                            "timings": parsed.get("timings") if isinstance(parsed.get("timings"), dict) else {},
-                            "finish_reason": choice0.get("finish_reason"),
-                            "reasoning_chars": len(reasoning_str) if isinstance(reasoning_str, str) else 0,
-                            "content_chars": len(text),
-                        }
-                        if on_token and text:
-                            on_token(text)
-                        return text
+        def _execute_http_attempts() -> str:
+            last_exc: Exception | None = None
+            for payload, rf_mode in attempts:
+                req = urllib.request.Request(
+                    endpoint,
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers=headers,
+                    method="POST",
+                )
+                try:
+                    t_req_start = time.perf_counter()
+                    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
 
-                    if not stream or not hasattr(resp, "__iter__"):
-                        return _parse_non_stream_json(resp.read().decode("utf-8", errors="replace"))
+                        def _parse_non_stream_json(raw_body: str) -> str:
+                            parsed = json.loads(raw_body)
+                            choice0 = (parsed.get("choices") or [{}])[0]
+                            msg_obj = choice0.get("message") or {}
+                            reasoning_str = msg_obj.get("reasoning_content") or ""
+                            content = msg_obj.get("content")
+                            if not content and reasoning_str and is_managed_server:
+                                content = reasoning_str
+                            text = content if isinstance(content, str) else str(content or "")
+                            _record_success(
+                                {
+                                    "backend": backend_kind,
+                                    "usage": parsed.get("usage") if isinstance(parsed.get("usage"), dict) else {},
+                                    "timings": parsed.get("timings") if isinstance(parsed.get("timings"), dict) else {},
+                                    "finish_reason": choice0.get("finish_reason"),
+                                    "reasoning_chars": len(reasoning_str) if isinstance(reasoning_str, str) else 0,
+                                    "content_chars": len(text),
+                                },
+                                rf_mode,
+                            )
+                            if on_token and text:
+                                on_token(text)
+                            return text
 
-                    chunks: list[str] = []
-                    reasoning_chunks: list[str] = []
-                    chunk_count = 0
-                    t_first_token: float | None = None
-                    usage_obj: dict[str, Any] = {}
-                    timings_obj: dict[str, Any] = {}
-                    finish_reason: Any = None
-                    saw_non_empty = False
-                    for raw_line in resp:
-                        if stop_event is not None and stop_event.is_set():
-                            break
-                        line = raw_line.decode("utf-8", errors="replace").strip()
-                        if not line:
-                            continue
-                        if not saw_non_empty:
-                            saw_non_empty = True
-                            if line.startswith("{"):
-                                rest = b"".join(resp)
-                                full_body = (raw_line + rest).decode("utf-8", errors="replace")
-                                return _parse_non_stream_json(full_body)
-                        if not line.startswith("data:"):
-                            continue
-                        data_str = line[5:].strip()
-                        if data_str == "[DONE]":
-                            break
-                        try:
-                            evt = json.loads(data_str)
-                        except json.JSONDecodeError:
-                            continue
-                        if isinstance(evt.get("usage"), dict):
-                            usage_obj = evt["usage"]
-                        if isinstance(evt.get("timings"), dict):
-                            timings_obj = evt["timings"]
-                        choices = evt.get("choices") or []
-                        if not choices:
-                            continue
-                        if choices[0].get("finish_reason"):
-                            finish_reason = choices[0].get("finish_reason")
-                        delta_obj = choices[0].get("delta") or choices[0].get("message") or {}
-                        delta_text = delta_obj.get("content") or ""
-                        if delta_text:
-                            if t_first_token is None:
-                                t_first_token = time.perf_counter()
-                            chunk_count += 1
-                            chunks.append(delta_text)
-                            if on_token is not None:
-                                on_token(delta_text)
-                        else:
-                            delta_reasoning = delta_obj.get("reasoning_content") or ""
-                            if delta_reasoning:
+                        if not stream or not hasattr(resp, "__iter__"):
+                            return _parse_non_stream_json(resp.read().decode("utf-8", errors="replace"))
+
+                        chunks: list[str] = []
+                        reasoning_chunks: list[str] = []
+                        chunk_count = 0
+                        t_first_token: float | None = None
+                        usage_obj: dict[str, Any] = {}
+                        timings_obj: dict[str, Any] = {}
+                        finish_reason: Any = None
+                        saw_non_empty = False
+                        for raw_line in resp:
+                            if stop_event is not None and stop_event.is_set():
+                                break
+                            line = raw_line.decode("utf-8", errors="replace").strip()
+                            if not line:
+                                continue
+                            if not saw_non_empty:
+                                saw_non_empty = True
+                                if line.startswith("{"):
+                                    rest = b"".join(resp)
+                                    full_body = (raw_line + rest).decode("utf-8", errors="replace")
+                                    return _parse_non_stream_json(full_body)
+                            if not line.startswith("data:"):
+                                continue
+                            data_str = line[5:].strip()
+                            if data_str == "[DONE]":
+                                break
+                            try:
+                                evt = json.loads(data_str)
+                            except json.JSONDecodeError:
+                                continue
+                            if isinstance(evt.get("usage"), dict):
+                                usage_obj = evt["usage"]
+                            if isinstance(evt.get("timings"), dict):
+                                timings_obj = evt["timings"]
+                            choices = evt.get("choices") or []
+                            if not choices:
+                                continue
+                            if choices[0].get("finish_reason"):
+                                finish_reason = choices[0].get("finish_reason")
+                            delta_obj = choices[0].get("delta") or choices[0].get("message") or {}
+                            delta_text = delta_obj.get("content") or ""
+                            if delta_text:
                                 if t_first_token is None:
                                     t_first_token = time.perf_counter()
                                 chunk_count += 1
-                                reasoning_chunks.append(delta_reasoning)
-                    out_text = (
-                        "".join(reasoning_chunks)
-                        if not chunks and reasoning_chunks and self._server_proc is not None
-                        else "".join(chunks)
+                                chunks.append(delta_text)
+                                if on_token is not None:
+                                    on_token(delta_text)
+                            else:
+                                delta_reasoning = delta_obj.get("reasoning_content") or ""
+                                if delta_reasoning:
+                                    if t_first_token is None:
+                                        t_first_token = time.perf_counter()
+                                    chunk_count += 1
+                                    reasoning_chunks.append(delta_reasoning)
+                        out_text = (
+                            "".join(reasoning_chunks)
+                            if not chunks and reasoning_chunks and is_managed_server
+                            else "".join(chunks)
+                        )
+                        _record_success(
+                            {
+                                "backend": backend_kind,
+                                "usage": usage_obj,
+                                "timings": timings_obj,
+                                "finish_reason": finish_reason,
+                                "reasoning_chars": sum(len(x) for x in reasoning_chunks),
+                                "content_chars": len(out_text),
+                                "chunk_count": chunk_count,
+                                "ttft_s": (t_first_token - t_req_start) if t_first_token is not None else None,
+                            },
+                            rf_mode,
+                        )
+                        return out_text
+                except urllib.error.HTTPError as http_exc:
+                    err_body = ""
+                    try:
+                        err_body = http_exc.read().decode("utf-8", errors="replace")
+                    except Exception:
+                        pass
+                    if is_managed_server:
+                        with self._lock:
+                            cur_stderr = (
+                                "\nllama-server stderr:\n" + "\n".join(list(self._server_stderr_tail)[-10:])
+                                if self._server_stderr_tail
+                                else stderr_suffix
+                            )
+                    else:
+                        cur_stderr = stderr_suffix
+                    last_exc = EmbeddedLlamaError(
+                        f"OpenAI-compatible endpoint returned HTTP {http_exc.code}: {err_body or http_exc.reason}{cur_stderr}"
                     )
-                    self.last_stats = {
-                        "backend": backend_kind,
-                        "usage": usage_obj,
-                        "timings": timings_obj,
-                        "finish_reason": finish_reason,
-                        "reasoning_chars": sum(len(x) for x in reasoning_chunks),
-                        "content_chars": len(out_text),
-                        "chunk_count": chunk_count,
-                        "ttft_s": (t_first_token - t_req_start) if t_first_token is not None else None,
-                    }
-                    return out_text
-            except urllib.error.HTTPError as http_exc:
-                err_body = ""
-                try:
-                    err_body = http_exc.read().decode("utf-8", errors="replace")
-                except Exception:
-                    pass
-                cur_stderr = (
-                    "\nllama-server stderr:\n" + "\n".join(list(self._server_stderr_tail)[-10:])
-                    if self._server_proc is not None and self._server_stderr_tail
-                    else stderr_suffix
-                )
-                last_exc = EmbeddedLlamaError(
-                    f"OpenAI-compatible endpoint returned HTTP {http_exc.code}: {err_body or http_exc.reason}{cur_stderr}"
-                )
-                if http_exc.code in (400, 422) and payload is not attempts[-1]:
-                    continue
-                raise last_exc from http_exc
-            except Exception as exc:
-                cur_stderr = (
-                    "\nllama-server stderr:\n" + "\n".join(list(self._server_stderr_tail)[-10:])
-                    if self._server_proc is not None and self._server_stderr_tail
-                    else stderr_suffix
-                )
-                is_timeout = isinstance(exc, (TimeoutError, socket.timeout)) or ("timed out" in str(exc).lower())
-                timeout_hint = (
-                    f" (idle timeout={timeout_s:.0f}s; raise request_timeout on GGUF VLM Loader or reduce max_image_dimension/max_tokens)"
-                    if is_timeout
-                    else ""
-                )
-                raise EmbeddedLlamaError(
-                    f"OpenAI-compatible request failed: {exc}{timeout_hint}{cur_stderr}"
-                ) from exc
+                    if http_exc.code in (400, 422) and payload is not attempts[-1][0]:
+                        continue
+                    raise last_exc from http_exc
+                except Exception as exc:
+                    if is_managed_server:
+                        with self._lock:
+                            cur_stderr = (
+                                "\nllama-server stderr:\n" + "\n".join(list(self._server_stderr_tail)[-10:])
+                                if self._server_stderr_tail
+                                else stderr_suffix
+                            )
+                    else:
+                        cur_stderr = stderr_suffix
+                    is_timeout = isinstance(exc, (TimeoutError, socket.timeout)) or ("timed out" in str(exc).lower())
+                    timeout_hint = (
+                        f" (idle timeout={timeout_s:.0f}s; raise request_timeout on GGUF VLM Loader or reduce max_image_dimension/max_tokens)"
+                        if is_timeout
+                        else ""
+                    )
+                    raise EmbeddedLlamaError(
+                        f"OpenAI-compatible request failed: {exc}{timeout_hint}{cur_stderr}"
+                    ) from exc
 
-        if last_exc is not None:
-            raise last_exc
-        raise EmbeddedLlamaError("OpenAI-compatible request failed with no response.")
+            if last_exc is not None:
+                raise last_exc
+            raise EmbeddedLlamaError("OpenAI-compatible request failed with no response.")
+
+        if is_managed_server:
+            with self._lock:
+                return _execute_http_attempts()
+        return _execute_http_attempts()
 
     def _guard_local_kv_budget(self, messages: list[dict[str, Any]], max_tokens: int) -> int:
         if self._model is None or self._config is None or _count_message_images(messages) <= 0:
@@ -1619,18 +1826,61 @@ class EmbeddedModelManager:
         presence_penalty: float | None = None,
         log_label: str = "",
     ) -> str:
+        t0 = time.perf_counter()
+        n_imgs = _count_message_images(messages)
+        prompt_chars = _count_message_text_chars(messages)
+        mode_desc = f"vision ({n_imgs} img)" if n_imgs > 0 else "text-only"
+        label_part = f" [{log_label}]" if log_label else ""
+
         with self._lock:
-            t0 = time.perf_counter()
             self.last_stats = {}
-            n_imgs = _count_message_images(messages)
-            prompt_chars = _count_message_text_chars(messages)
-            mode_desc = f"vision ({n_imgs} img)" if n_imgs > 0 else "text-only"
-            label_part = f" [{log_label}]" if log_label else ""
+            self.last_schema_fallback = False
+            is_remote_openai = self._server_proc is None and bool(self._active_openai_url())
             self._vlm_log(
                 f"Generating{label_part} | {mode_desc} | thinking={'ON' if enable_thinking else 'OFF'} | "
                 f"max_tokens={max_tokens}, temp={temperature}, top_p={top_p}, top_k={top_k}, seed={seed} | "
                 f"prompt={prompt_chars} chars..."
             )
+
+        if is_remote_openai:
+            try:
+                raw_text = self._chat_openai_compatible(
+                    messages,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    top_k=top_k,
+                    seed=seed,
+                    enable_thinking=enable_thinking,
+                    response_format=response_format,
+                    stream=False,
+                    min_p=min_p,
+                    repeat_penalty=repeat_penalty,
+                    presence_penalty=presence_penalty,
+                )
+            except Exception as exc:
+                self._vlm_log(f"Failed{label_part} after {time.perf_counter() - t0:.2f}s: {exc}")
+                raise
+            text = raw_text.strip()
+            final_text = strip_thinking_tags(text) if strip_thinking else text
+            elapsed_s = time.perf_counter() - t0
+            with self._lock:
+                self.last_stats["elapsed_s"] = elapsed_s
+                self.last_stats["raw_chars"] = len(text)
+                self.last_stats["out_chars"] = len(final_text)
+                stats_snap = dict(self.last_stats)
+            self._vlm_log(
+                _format_vlm_stats_line(
+                    stats_snap,
+                    elapsed_s=elapsed_s,
+                    raw_chars=len(text),
+                    out_chars=len(final_text),
+                    stripped_thinking=(strip_thinking and len(final_text) < len(text)),
+                )
+            )
+            return final_text
+
+        with self._lock:
             try:
                 if self._active_openai_url():
                     raw_text = self._chat_openai_compatible(
@@ -1725,18 +1975,63 @@ class EmbeddedModelManager:
         Streams completion tokens through `on_token(delta)` and honors `stop_event`
         between chunks. Falls back cleanly to non-streaming completion if unsupported.
         """
+        t0 = time.perf_counter()
+        n_imgs = _count_message_images(messages)
+        prompt_chars = _count_message_text_chars(messages)
+        mode_desc = f"vision ({n_imgs} img)" if n_imgs > 0 else "text-only"
+        label_part = f" [{log_label}]" if log_label else ""
+
         with self._lock:
-            t0 = time.perf_counter()
             self.last_stats = {}
-            n_imgs = _count_message_images(messages)
-            prompt_chars = _count_message_text_chars(messages)
-            mode_desc = f"vision ({n_imgs} img)" if n_imgs > 0 else "text-only"
-            label_part = f" [{log_label}]" if log_label else ""
+            self.last_schema_fallback = False
+            is_remote_openai = self._server_proc is None and bool(self._active_openai_url())
             self._vlm_log(
                 f"Streaming{label_part} | {mode_desc} | thinking={'ON' if enable_thinking else 'OFF'} | "
                 f"max_tokens={max_tokens}, temp={temperature}, top_p={top_p}, top_k={top_k}, seed={seed} | "
                 f"prompt={prompt_chars} chars..."
             )
+
+        if is_remote_openai:
+            try:
+                raw_text = self._chat_openai_compatible(
+                    messages,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    top_k=top_k,
+                    seed=seed,
+                    enable_thinking=enable_thinking,
+                    response_format=response_format,
+                    stream=True,
+                    on_token=on_token,
+                    stop_event=stop_event,
+                    min_p=min_p,
+                    repeat_penalty=repeat_penalty,
+                    presence_penalty=presence_penalty,
+                )
+            except Exception as exc:
+                self._vlm_log(f"Stream failed{label_part} after {time.perf_counter() - t0:.2f}s: {exc}")
+                raise
+            text = raw_text.strip()
+            final_text = strip_thinking_tags(text) if strip_thinking else text
+            elapsed_s = time.perf_counter() - t0
+            with self._lock:
+                self.last_stats["elapsed_s"] = elapsed_s
+                self.last_stats["raw_chars"] = len(text)
+                self.last_stats["out_chars"] = len(final_text)
+                stats_snap = dict(self.last_stats)
+            self._vlm_log(
+                _format_vlm_stats_line(
+                    stats_snap,
+                    elapsed_s=elapsed_s,
+                    raw_chars=len(text),
+                    out_chars=len(final_text),
+                    stripped_thinking=(strip_thinking and len(final_text) < len(text)),
+                )
+            )
+            return final_text
+
+        with self._lock:
             logged_via_fallback = False
             try:
                 if self._active_openai_url():
@@ -1900,10 +2195,15 @@ class EmbeddedModelManager:
         """
         if not messages_batch:
             return []
+
         with self._lock:
-            if not self._active_openai_url() and self._model is None:
+            has_openai = bool(self._active_openai_url())
+            if not has_openai and self._model is None:
                 raise EmbeddedLlamaError("The embedded model is not loaded.")
+            is_remote_openai = self._server_proc is None and has_openai
             self.batch_calls_count += 1
+
+        def _run_batch() -> list[str]:
             outputs: list[str] = []
             for idx, messages in enumerate(messages_batch):
                 if isinstance(seeds, list):
@@ -1929,6 +2229,11 @@ class EmbeddedModelManager:
                 )
                 outputs.append(resp)
             return outputs
+
+        if is_remote_openai:
+            return _run_batch()
+        with self._lock:
+            return _run_batch()
 
     def unload(self) -> None:
         with self._lock:
@@ -1958,4 +2263,5 @@ class EmbeddedModelManager:
 
 
 MODEL_MANAGER = EmbeddedModelManager()
+register_vram_evictor("vlm", lambda: MODEL_MANAGER.unload())
 atexit.register(MODEL_MANAGER.unload)

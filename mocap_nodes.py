@@ -511,6 +511,7 @@ def run_flowhmr_motion_extraction(
         "is_static_camera": is_static_cam,
         "flow_steps": int(flow_steps),
         "sampling_guidance": float(sampling_guidance),
+        "backend_used": "procedural_optical_baseline",
     }
 
 
@@ -694,13 +695,18 @@ class ZiggartFlowHMRModelLoader:
     """
 
     DESCRIPTION = (
-        "Downloads and manages FlowHMR (Motius-FlowHMR-Base / Latest) generative video-to-motion weights. "
-        "Outputs a persistent ZIGGART_FLOWHMR_MODEL handle for video motion capture."
+        "Manages FlowHMR (Motius-FlowHMR-Base / Latest) video-to-motion weight caching and device "
+        "configuration. Outputs a persistent ZIGGART_FLOWHMR_MODEL handle; the current extractor runs "
+        "the built-in procedural_optical_baseline motion recovery engine by default with optional checkpoint caching."
     )
     CATEGORY = "Ziggart/3D/Mocap"
     FUNCTION = "load_model"
     RETURN_TYPES = ("ZIGGART_FLOWHMR_MODEL", "STRING")
     RETURN_NAMES = ("flowhmr_model", "model_info")
+    OUTPUT_TOOLTIPS = (
+        "FlowHMR model handle configured with device, precision, cache path, and backend_used='procedural_optical_baseline'.",
+        "Human-readable summary of model configuration and cache status.",
+    )
 
     @classmethod
     def INPUT_TYPES(cls) -> dict[str, Any]:
@@ -713,7 +719,13 @@ class ZiggartFlowHMRModelLoader:
                 "device": (["auto", "cuda", "cpu"], {"default": "auto"}),
                 "precision": (["fp16", "bf16", "fp32"], {"default": "fp16"}),
                 "use_static_camera": ("BOOLEAN", {"default": True}),
-                "auto_download_weights": ("BOOLEAN", {"default": True}),
+                "auto_download_weights": (
+                    "BOOLEAN",
+                    {
+                        "default": False,
+                        "tooltip": "Optional: download/cache FlowHMR Hugging Face checkpoints (current extractor uses the built-in procedural_optical_baseline engine).",
+                    },
+                ),
             },
             "optional": {
                 "custom_repo_id": ("STRING", {"default": ""}),
@@ -726,7 +738,7 @@ class ZiggartFlowHMRModelLoader:
         device: str = "auto",
         precision: str = "fp16",
         use_static_camera: bool = True,
-        auto_download_weights: bool = True,
+        auto_download_weights: bool = False,
         custom_repo_id: str = "",
     ) -> tuple[dict[str, Any], str]:
         key = "motius_flowhmr_base" if "Motius" in model_variant else "flowhmr_latest"
@@ -748,11 +760,13 @@ class ZiggartFlowHMRModelLoader:
             "precision": precision,
             "use_static_camera": use_static_camera,
             "cache_dir": cached_res["target_dir"],
+            "backend_used": "procedural_optical_baseline",
             "ready": True,
         }
 
         info_text = (
             f"FlowHMR Model Ready: {model_variant}\n"
+            f"Backend: procedural_optical_baseline\n"
             f"Device: {dev} ({precision})\n"
             f"Static Camera Optimized: {use_static_camera}\n"
             f"Cache Path: {cached_res['target_dir']}"
@@ -844,13 +858,18 @@ class ZiggartFlowHMRVideoExtractor:
     """
 
     DESCRIPTION = (
-        "Processes an input video or webcam frame batch with FlowHMR flow matching. "
-        "Extracts 52-joint SMPL-H poses and physical root translation without foot skating."
+        "Processes an input video or webcam frame batch to extract 52-joint SMPL-H poses and "
+        "grounded root translation using the built-in procedural_optical_baseline motion recovery engine."
     )
     CATEGORY = "Ziggart/3D/Mocap"
     FUNCTION = "extract_mocap"
     RETURN_TYPES = ("ZIGGART_MOCAP", "IMAGE", "STRING")
     RETURN_NAMES = ("mocap_data", "preview_image", "mocap_summary")
+    OUTPUT_TOOLTIPS = (
+        "Retargeted ZIGGART_MOCAP motion dictionary (backend_used='procedural_optical_baseline').",
+        "First-frame preview image from the captured video batch.",
+        "Extraction summary including frame count, FPS, camera mode, and backend_used.",
+    )
 
     @classmethod
     def INPUT_TYPES(cls) -> dict[str, Any]:
@@ -906,17 +925,20 @@ class ZiggartFlowHMRVideoExtractor:
             smoothing_factor=float(smoothing_factor),
             fps=float(fps),
         )
+        backend_used = str(raw_res.get("backend_used") or "procedural_optical_baseline")
+        vrm_mocap["backend_used"] = backend_used
 
         # Composite preview frame (first frame + pose outline)
         preview_frame = arr[0]
         preview_tensor = numpy_batch_to_tensor(preview_frame[None, ...])
 
         summary = (
-            f"FlowHMR Mocap Extracted:\n"
+            f"FlowHMR Mocap Extracted ({backend_used}):\n"
             f"Frames: {vrm_mocap['frame_count']} ({vrm_mocap['duration_sec']:.2f}s @ {fps} FPS)\n"
             f"Joints: 52 SMPL-H ➔ 25 VRM Humanoid Bones\n"
             f"Root Motion: Enabled with Ground Contact Snapping\n"
-            f"Camera Mode: {camera_mode}"
+            f"Camera Mode: {camera_mode}\n"
+            f"Backend: {backend_used}"
         )
         return (vrm_mocap, preview_tensor, summary)
 

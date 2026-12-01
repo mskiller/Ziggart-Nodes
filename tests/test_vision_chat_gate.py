@@ -172,6 +172,7 @@ class VisionPromptChatGateTests(unittest.TestCase):
 
         # Wait for initial pause
         st = wait_for_status("node_chat_1", "waiting")
+        token = st["session_token"]
         self.assertTrue(st["can_reply"])
         self.assertEqual(st["active_version"], 1)
         self.assertEqual(st["thumbnail_uri"], "data:image/jpeg;base64,BBBB")
@@ -180,7 +181,7 @@ class VisionPromptChatGateTests(unittest.TestCase):
         res = nodes.submit_vision_chat_action(
             "node_chat_1",
             "discuss",
-            {"message": "Do you see a red neon sign on the left?"},
+            {"message": "Do you see a red neon sign on the left?", "session_token": token},
         )
         self.assertTrue(res["ok"])
         st = wait_for_status("node_chat_1", "waiting", min_turns=1)
@@ -192,7 +193,7 @@ class VisionPromptChatGateTests(unittest.TestCase):
         res = nodes.submit_vision_chat_action(
             "node_chat_1",
             "refine",
-            {"message": "Include that red neon sign and mention her silver rings."},
+            {"message": "Include that red neon sign and mention her silver rings.", "session_token": token},
         )
         self.assertTrue(res["ok"])
         st = wait_for_status("node_chat_1", "waiting", min_turns=2)
@@ -207,23 +208,27 @@ class VisionPromptChatGateTests(unittest.TestCase):
         res = nodes.submit_vision_chat_action(
             "node_chat_1",
             "update_prompt",
-            {"prompt": "Manual experimental rewrite"},
+            {"prompt": "Manual experimental rewrite", "session_token": token},
         )
         self.assertTrue(res["ok"])
         self.assertEqual(res["state"]["active_version"], 3)
         self.assertEqual(res["state"]["current_prompt"], "Manual experimental rewrite")
 
         # 4. Undo -> back to v2
-        res = nodes.submit_vision_chat_action("node_chat_1", "undo")
+        res = nodes.submit_vision_chat_action("node_chat_1", "undo", {"session_token": token})
         self.assertTrue(res["ok"])
         self.assertEqual(res["state"]["active_version"], 2)
         self.assertIn("silver rings", res["state"]["current_prompt"])
 
         # 5. Restore v1, then back to v2
-        res = nodes.submit_vision_chat_action("node_chat_1", "restore_version", {"version_index": 0})
+        res = nodes.submit_vision_chat_action(
+            "node_chat_1", "restore_version", {"version_index": 0, "session_token": token}
+        )
         self.assertTrue(res["ok"])
         self.assertEqual(res["state"]["current_prompt"], "A woman standing in a rainy alley.")
-        res = nodes.submit_vision_chat_action("node_chat_1", "restore_version", {"version_index": 1})
+        res = nodes.submit_vision_chat_action(
+            "node_chat_1", "restore_version", {"version_index": 1, "session_token": token}
+        )
         self.assertTrue(res["ok"])
 
         # 6. Continue with a tiny final manual tweak
@@ -231,7 +236,7 @@ class VisionPromptChatGateTests(unittest.TestCase):
         res = nodes.submit_vision_chat_action(
             "node_chat_1",
             "continue",
-            {"prompt": final_tweaked},
+            {"prompt": final_tweaked, "session_token": token},
         )
         self.assertTrue(res["ok"])
 
@@ -270,9 +275,9 @@ class VisionPromptChatGateTests(unittest.TestCase):
 
         t = threading.Thread(target=worker, daemon=True)
         t.start()
-        wait_for_status("node_cancel", "waiting")
+        st = wait_for_status("node_cancel", "waiting")
 
-        res = nodes.submit_vision_chat_action("node_cancel", "cancel")
+        res = nodes.submit_vision_chat_action("node_cancel", "cancel", {"session_token": st["session_token"]})
         self.assertTrue(res["ok"])
         t.join(timeout=3.0)
         self.assertFalse(t.is_alive())
@@ -310,11 +315,14 @@ class VisionPromptChatGateTests(unittest.TestCase):
 
         t = threading.Thread(target=worker, daemon=True)
         t.start()
-        wait_for_status("node_fallback", "waiting")
+        st = wait_for_status("node_fallback", "waiting")
+        token = st["session_token"]
 
-        nodes.submit_vision_chat_action("node_fallback", "refine", {"message": "Make it brighter"})
+        nodes.submit_vision_chat_action(
+            "node_fallback", "refine", {"message": "Make it brighter", "session_token": token}
+        )
         wait_for_status("node_fallback", "waiting", min_turns=1)
-        nodes.submit_vision_chat_action("node_fallback", "continue")
+        nodes.submit_vision_chat_action("node_fallback", "continue", {"session_token": token})
         t.join(timeout=3.0)
 
         # In stateless mode, the single user message should include the fresh image_url part
@@ -342,9 +350,10 @@ class VisionPromptChatGateTests(unittest.TestCase):
 
         t = threading.Thread(target=worker, daemon=True)
         t.start()
-        wait_for_status("node_err", "waiting")
+        st = wait_for_status("node_err", "waiting")
+        token = st["session_token"]
 
-        nodes.submit_vision_chat_action("node_err", "refine", {"message": "Add rain"})
+        nodes.submit_vision_chat_action("node_err", "refine", {"message": "Add rain", "session_token": token})
         # Wait until error is logged and status returns to waiting
         deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline:
@@ -356,7 +365,7 @@ class VisionPromptChatGateTests(unittest.TestCase):
         self.assertIn("simulated inference error", st["error"])
         self.assertEqual(st["current_prompt"], "Safe prompt")
 
-        nodes.submit_vision_chat_action("node_err", "continue")
+        nodes.submit_vision_chat_action("node_err", "continue", {"session_token": token})
         t.join(timeout=3.0)
         self.assertEqual(result_holder["out"][0], "Safe prompt")
 
@@ -373,10 +382,15 @@ class VisionPromptChatGateTests(unittest.TestCase):
         t2 = threading.Thread(target=manual_worker, daemon=True)
         t2.start()
         st2 = wait_for_status("node_manual", "waiting")
+        token2 = st2["session_token"]
         self.assertFalse(st2["can_reply"])
-        res_bad = nodes.submit_vision_chat_action("node_manual", "refine", {"message": "Try reply"})
+        res_bad = nodes.submit_vision_chat_action(
+            "node_manual", "refine", {"message": "Try reply", "session_token": token2}
+        )
         self.assertFalse(res_bad["ok"])
-        nodes.submit_vision_chat_action("node_manual", "continue", {"prompt": "Edited manually"})
+        nodes.submit_vision_chat_action(
+            "node_manual", "continue", {"prompt": "Edited manually", "session_token": token2}
+        )
         t2.join(timeout=3.0)
         self.assertEqual(manual_holder["out"][0], "Edited manually")
 
@@ -406,10 +420,13 @@ class VisionPromptChatGateTests(unittest.TestCase):
 
         t = threading.Thread(target=worker, daemon=True)
         t.start()
-        wait_for_status("node_penalties", "waiting")
-        nodes.submit_vision_chat_action("node_penalties", "refine", {"message": "Keep materials"})
+        st = wait_for_status("node_penalties", "waiting")
+        token = st["session_token"]
+        nodes.submit_vision_chat_action(
+            "node_penalties", "refine", {"message": "Keep materials", "session_token": token}
+        )
         wait_for_status("node_penalties", "waiting", min_turns=1)
-        nodes.submit_vision_chat_action("node_penalties", "continue")
+        nodes.submit_vision_chat_action("node_penalties", "continue", {"session_token": token})
         t.join(timeout=3.0)
 
         self.assertEqual(len(fake.calls), 1)

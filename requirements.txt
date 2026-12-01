@@ -3,3 +3,7 @@ llama-cpp-python>=0.3.35
 numpy>=1.24.0
 Pillow>=10.0.0
 huggingface_hub>=0.20.0
+
+# Optional 3D / Avatar / Direct3D-V3 mesh dependencies (trimesh, pygltflib, omegaconf, safetensors, scipy):
+#   pip install -e ".[3d]"
+# For runtime auto-cloning/installing optional 3D SDKs (disabled by default), set ZIGGART_ALLOW_RUNTIME_PIP=1.

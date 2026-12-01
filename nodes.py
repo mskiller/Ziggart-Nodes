@@ -4,8 +4,11 @@ import asyncio
 import base64
 import copy
 import fnmatch
+import hmac
 import io
+import ipaddress
 import json
+import logging
 import math
 import os
 import queue
@@ -17,6 +20,7 @@ import uuid
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageOps
@@ -42,6 +46,7 @@ from .embedded_model import (
     MODEL_MANAGER,
     EmbeddedLlamaError,
     ModelConfig,
+    _validate_openai_base_url,
     build_json_schema_response_format,
     find_llama_server_binary,
     strip_thinking_tags,
@@ -660,6 +665,38 @@ class GGUFVisionPrompt:
         eff_repeat_penalty = None if float(repeat_penalty) < 0.0 else float(repeat_penalty)
         eff_presence_penalty = None if float(presence_penalty) < 0.0 else float(presence_penalty)
 
+        response_format: dict[str, Any] | None = None
+        eff_enable_thinking = bool(enable_thinking)
+        raw_schema = prompt_bundle.get("json_schema") if isinstance(prompt_bundle, dict) else None
+        schema_obj: dict[str, Any] | None = None
+        if isinstance(raw_schema, dict):
+            if raw_schema:
+                schema_obj = raw_schema
+        elif isinstance(raw_schema, str):
+            schema_raw = raw_schema.strip()
+            if schema_raw:
+                try:
+                    parsed_schema = json.loads(schema_raw)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"Invalid json_schema JSON: {exc}") from exc
+                if not isinstance(parsed_schema, dict):
+                    raise ValueError("json_schema must decode to a JSON object (dict).")
+                schema_obj = parsed_schema
+        elif raw_schema is not None:
+            raise ValueError("json_schema must be a JSON object (dict) or JSON schema string.")
+
+        if schema_obj is not None:
+            response_format = build_json_schema_response_format("ziggart_output", schema_obj)
+            if eff_enable_thinking:
+                logging.warning(
+                    "[Ziggart VLM] json_schema grammar constraint is active; forcing enable_thinking=False."
+                )
+                print(
+                    "[Ziggart VLM] Warning: json_schema grammar constraint is active; forcing enable_thinking=False.",
+                    flush=True,
+                )
+                eff_enable_thinking = False
+
         config = _resolve_vlm_node_config(
             model=model,
             mmproj=mmproj,
@@ -676,7 +713,7 @@ class GGUFVisionPrompt:
         )
         is_text_only = (image is None) or (
             not config.mmproj_path
-            and getattr(config, "backend", "in_process_gguf") != "openai_compatible"
+            and bool(getattr(config, "uses_local_vram", True))
         )
         if isinstance(prompt_bundle, dict):
             eff_system_prompt, eff_prompt = system_prompt, prompt
@@ -789,7 +826,8 @@ class GGUFVisionPrompt:
                     top_p=eff_top_p,
                     top_k=eff_top_k,
                     seed=item_seed,
-                    enable_thinking=bool(enable_thinking),
+                    enable_thinking=eff_enable_thinking,
+                    response_format=response_format,
                     min_p=eff_min_p,
                     repeat_penalty=eff_repeat_penalty,
                     presence_penalty=eff_presence_penalty,
@@ -881,7 +919,7 @@ class GGUFVisionPrompt:
                 top_p=eff_top_p,
                 top_k=eff_top_k,
                 seed=int(seed),
-                enable_thinking=bool(enable_thinking),
+                enable_thinking=eff_enable_thinking,
                 source_image_rgb=source_rgb_0,
                 min_p=eff_min_p,
                 repeat_penalty=eff_repeat_penalty,
@@ -1102,11 +1140,7 @@ class ZiggartOpenAIVLMLoader:
         request_timeout: float = 120.0,
         verbose_cli: bool = False,
     ) -> tuple[ModelConfig]:
-        cleaned_url = (api_base_url or "").strip().rstrip("/")
-        if not cleaned_url.startswith(("http://", "https://")):
-            raise ValueError(
-                f"api_base_url must start with http:// or https:// (got '{api_base_url}')."
-            )
+        cleaned_url = _validate_openai_base_url(api_base_url, error_cls=ValueError)
         return (
             ModelConfig(
                 backend="openai_compatible",
@@ -1452,6 +1486,7 @@ class ZiggartGGUFVisionPromptReviser:
                 item_seed = int(seed) if int(seed) < 0 else int((int(seed) + index * 13) & 0x7FFFFFFF)
                 eff_top_p = 0.9 if float(top_p) < 0.0 else float(top_p)
                 eff_top_k = 40 if int(top_k) < 0 else int(top_k)
+                eff_thinking = False if response_schema is not None else bool(enable_thinking)
                 raw = MODEL_MANAGER.chat(
                     messages,
                     max_tokens=int(max_tokens),
@@ -1459,7 +1494,7 @@ class ZiggartGGUFVisionPromptReviser:
                     top_p=eff_top_p,
                     top_k=eff_top_k,
                     seed=item_seed,
-                    enable_thinking=bool(enable_thinking),
+                    enable_thinking=eff_thinking,
                     response_format=response_schema,
                 )
                 revised, diff_report, score = _parse_revision_response(raw, current_prompt)
@@ -1554,6 +1589,17 @@ class ZiggartPromptRevisionGate:
 _VISION_CHAT_LOCK = threading.RLock()
 _VISION_CHAT_SESSIONS: dict[str, "_ActiveVisionChatSession"] = {}
 _LAST_VISION_CHAT_STATES: dict[str, dict[str, Any]] = {}
+_MAX_LAST_VISION_CHAT_STATES = 32
+
+
+def _store_last_vision_chat_state(nid: str, state: dict[str, Any]) -> None:
+    """Stores a bounded cache of completed vision chat states (caller holds _VISION_CHAT_LOCK)."""
+    if nid in _LAST_VISION_CHAT_STATES:
+        _LAST_VISION_CHAT_STATES.pop(nid, None)
+    _LAST_VISION_CHAT_STATES[nid] = copy.deepcopy(state)
+    while len(_LAST_VISION_CHAT_STATES) > _MAX_LAST_VISION_CHAT_STATES:
+        oldest_key = next(iter(_LAST_VISION_CHAT_STATES))
+        _LAST_VISION_CHAT_STATES.pop(oldest_key, None)
 
 
 def _check_comfy_interrupt() -> None:
@@ -1964,10 +2010,10 @@ def submit_vision_chat_action(
         }
 
     req_token = str(data.get("session_token", "") or "").strip()
-    if req_token and req_token != session.session_token:
+    if not req_token or not hmac.compare_digest(req_token, session.session_token):
         return {
             "ok": False,
-            "error": "Stale session token; syncing latest state.",
+            "error": "Invalid or missing session token; syncing latest state.",
             "state": session.to_client_state(),
         }
 
@@ -2579,11 +2625,13 @@ class ZiggartGGUFVisionPromptChatGate:
             )
 
         nid = str(unique_id) if unique_id is not None else f"ephemeral_{uuid.uuid4().hex[:8]}"
+        is_headless = os.environ.get("ZIGGART_HEADLESS", "").strip().lower() in ("1", "true", "yes")
 
-        if pause_mode == "bypass_passthrough":
+        if pause_mode == "bypass_passthrough" or is_headless:
             if free_vram_on_continue and ctx["config"] is not None:
                 MODEL_MANAGER.unload()
             out_sess = _make_output_session(initial_prompt, ctx["llm_messages"])
+            pass_note = "Headless auto-passthrough" if is_headless and pause_mode != "bypass_passthrough" else "Bypass passthrough"
             bypass_state = {
                 "node_id": nid,
                 "session_token": "",
@@ -2594,7 +2642,7 @@ class ZiggartGGUFVisionPromptChatGate:
                 "active_version": 1,
                 "version_count": 1,
                 "can_undo": False,
-                "versions": [{"index": 0, "version": 1, "source": "initial", "note": "Bypass passthrough"}],
+                "versions": [{"index": 0, "version": 1, "source": "initial", "note": pass_note}],
                 "chat_log": [
                     {
                         "role": "assistant",
@@ -2609,7 +2657,7 @@ class ZiggartGGUFVisionPromptChatGate:
                 "turn_count": 0,
             }
             with _VISION_CHAT_LOCK:
-                _LAST_VISION_CHAT_STATES[nid] = copy.deepcopy(bypass_state)
+                _store_last_vision_chat_state(nid, bypass_state)
             _send_vision_chat_state(bypass_state)
             transcript = f"[ASSISTANT · initial · v1]\n{initial_prompt}"
             return (initial_prompt, transcript, 0, out_sess)
@@ -2871,7 +2919,7 @@ class ZiggartGGUFVisionPromptChatGate:
                     _VISION_CHAT_SESSIONS.pop(nid, None)
                 if cancelled:
                     session.status = "cancelled"
-                _LAST_VISION_CHAT_STATES[nid] = session.to_client_state()
+                _store_last_vision_chat_state(nid, session.to_client_state())
             if free_vram_on_continue and ctx["config"] is not None:
                 MODEL_MANAGER.unload()
 
@@ -2948,21 +2996,160 @@ def _natural_sort_key(path: Path) -> list[Any]:
     ]
 
 
-def _resolve_image_folder(folder_path: str) -> Path:
+def _is_loopback_host(host: str) -> bool:
+    cleaned = (host or "").strip().strip("[]")
+    if not cleaned:
+        return False
+    if cleaned.lower() == "localhost":
+        return True
+    try:
+        ip_obj = ipaddress.ip_address(cleaned)
+        if ip_obj.is_loopback:
+            return True
+        mapped = getattr(ip_obj, "ipv4_mapped", None)
+        return bool(mapped is not None and mapped.is_loopback)
+    except ValueError:
+        return False
+
+
+def _is_remote_http_request(request: Any) -> bool:
+    """
+    Returns True if an HTTP request originates from a non-loopback client.
+    Never trusts spoofed X-Forwarded-For headers from non-loopback peers, and treats
+    forwarded non-loopback client IPs behind a local proxy as remote.
+    """
+    if request is None:
+        return True
+    remote = str(getattr(request, "remote", "") or "").strip()
+    if not remote:
+        transport = getattr(request, "transport", None)
+        if transport is not None and hasattr(transport, "get_extra_info"):
+            try:
+                peer = transport.get_extra_info("peername")
+                if isinstance(peer, (tuple, list)) and peer:
+                    remote = str(peer[0] or "").strip()
+            except Exception:
+                remote = ""
+    if not _is_loopback_host(remote):
+        return True
+
+    headers = getattr(request, "headers", None)
+    if headers is not None and hasattr(headers, "get"):
+        xff = str(headers.get("X-Forwarded-For") or headers.get("x-forwarded-for") or "").strip()
+        if xff:
+            for hop in xff.split(","):
+                hop_ip = hop.strip()
+                if hop_ip and not _is_loopback_host(hop_ip):
+                    return True
+    return False
+
+
+def _allowed_host_path_roots() -> list[Path]:
+    roots: list[Path] = []
+    seen: set[str] = set()
+
+    def _add_root(candidate: str | Path | None) -> None:
+        if not candidate:
+            return
+        try:
+            resolved = Path(os.path.expandvars(os.path.expanduser(str(candidate)))).resolve()
+            key = os.path.normcase(str(resolved))
+            if key not in seen:
+                seen.add(key)
+                roots.append(resolved)
+        except Exception:
+            pass
+
+    ziggart_dir = Path(__file__).resolve().parent
+    _add_root(ziggart_dir)
+    _add_root(ziggart_dir / "wildcards")
+
+    if ziggart_dir.parent.name.lower() == "custom_nodes":
+        comfy_root = ziggart_dir.parent.parent
+        _add_root(comfy_root / "input")
+        _add_root(comfy_root / "output")
+        _add_root(comfy_root / "wildcards")
+
+    if folder_paths is not None:
+        for fn_name in ("get_input_directory", "get_output_directory"):
+            fn = getattr(folder_paths, fn_name, None)
+            if callable(fn):
+                try:
+                    _add_root(fn())
+                except Exception:
+                    pass
+        base_path = getattr(folder_paths, "base_path", None)
+        if base_path:
+            bp = Path(base_path)
+            _add_root(bp / "input")
+            _add_root(bp / "output")
+            _add_root(bp / "wildcards")
+
+    extra_roots = os.environ.get("ZIGGART_ALLOWED_PATH_ROOTS", "")
+    for entry in extra_roots.split(os.pathsep):
+        cleaned = entry.strip()
+        if cleaned:
+            _add_root(cleaned)
+
+    return roots
+
+
+def _assert_allowed_host_path(path_str: str | Path, *, is_remote: bool = False) -> Path:
+    """
+    Option A host path guard:
+    - Local requests (`is_remote=False`) are allowed unless `ZIGGART_STRICT_LOCAL_PATHS=1`.
+    - Remote HTTP requests (`is_remote=True`) are confined to ComfyUI input/, output/,
+      wildcards/, Ziggart-Nodes/, or `ZIGGART_ALLOWED_PATH_ROOTS` unless
+      `ZIGGART_ALLOW_EXTERNAL_PATHS=1`.
+    """
+    raw = str(path_str or "").strip().strip('"').strip("'")
+    if not raw:
+        raise ValueError("No path provided.")
+    resolved = Path(os.path.expandvars(os.path.expanduser(raw))).resolve()
+
+    strict_local = os.environ.get("ZIGGART_STRICT_LOCAL_PATHS", "").strip().lower() in ("1", "true", "yes")
+    allow_external = os.environ.get("ZIGGART_ALLOW_EXTERNAL_PATHS", "").strip().lower() in ("1", "true", "yes")
+
+    if not is_remote and not strict_local:
+        return resolved
+    if is_remote and allow_external:
+        return resolved
+
+    cand_norm = os.path.normcase(str(resolved))
+    for root in _allowed_host_path_roots():
+        root_norm = os.path.normcase(str(root))
+        try:
+            if os.path.commonpath([root_norm, cand_norm]) == root_norm:
+                return resolved
+        except ValueError:
+            continue
+
+    raise PermissionError(
+        f"Access denied: path '{resolved}' is outside allowed ComfyUI directories."
+    )
+
+
+def _resolve_image_folder(folder_path: str, *, is_remote: bool = False) -> Path:
     cleaned = (folder_path or "").strip().strip('"').strip("'")
     if not cleaned:
         raise ValueError(
             "No folder_path provided. Please enter a folder path containing images."
         )
     expanded = Path(os.path.expandvars(os.path.expanduser(cleaned)))
-    if expanded.is_dir():
-        return expanded.resolve()
-    if not expanded.is_absolute() and folder_paths is not None:
+    if expanded.is_absolute():
+        resolved = _assert_allowed_host_path(expanded, is_remote=is_remote)
+        if resolved.is_dir():
+            return resolved
+        raise ValueError(f"Image folder does not exist or is not a directory: {expanded}")
+    if folder_paths is not None:
         get_input_dir = getattr(folder_paths, "get_input_directory", None)
         if callable(get_input_dir):
             candidate = Path(get_input_dir()) / expanded
             if candidate.is_dir():
-                return candidate.resolve()
+                return _assert_allowed_host_path(candidate, is_remote=is_remote)
+    if expanded.is_dir():
+        return _assert_allowed_host_path(expanded, is_remote=is_remote)
+    _assert_allowed_host_path(expanded, is_remote=is_remote)
     raise ValueError(f"Image folder does not exist or is not a directory: {expanded}")
 
 
@@ -2992,12 +3179,13 @@ def scan_image_folder(
     sort_method: str = "natural_alphabetical",
     filename_filter: str = "",
     seed: int = 42,
+    is_remote: bool = False,
 ) -> dict[str, Any]:
     """
     Scans a directory for supported image files, applies optional subfolder recursion,
     filename filtering, existing .txt skipping, and deterministic sorting.
     """
-    folder = _resolve_image_folder(folder_path)
+    folder = _resolve_image_folder(folder_path, is_remote=is_remote)
     iterator = folder.rglob("*") if include_subfolders else folder.iterdir()
 
     all_matched: list[Path] = []
@@ -3437,8 +3625,9 @@ def _resolve_output_folder(output_folder: str, source_image_path: str = "") -> P
             get_out_dir = getattr(folder_paths, "get_output_directory", None)
             if callable(get_out_dir):
                 path = Path(get_out_dir()) / path
-        path.mkdir(parents=True, exist_ok=True)
-        return path.resolve()
+        resolved_out = _assert_allowed_host_path(path, is_remote=False)
+        resolved_out.mkdir(parents=True, exist_ok=True)
+        return resolved_out
 
     src_clean = (source_image_path or "").strip().strip('"').strip("'")
     if src_clean:
@@ -4686,6 +4875,7 @@ if (
             image_index = int(data.get("image_index", 0) or 0)
             loop_index = bool(data.get("loop_index", False))
 
+            is_remote = _is_remote_http_request(request)
             scan = await asyncio.to_thread(
                 scan_image_folder,
                 folder_path=folder_path,
@@ -4694,6 +4884,7 @@ if (
                 sort_method=sort_method,
                 filename_filter=filename_filter,
                 seed=seed,
+                is_remote=is_remote,
             )
             info = _build_folder_scan_status(
                 scan,
@@ -4715,6 +4906,18 @@ if (
                     "status_text": info["status_text"],
                     "queue_summary": info["queue_summary"],
                 }
+            )
+        except PermissionError as exc:
+            msg = f"⚠️ {exc}"
+            return web.json_response(
+                {
+                    "ok": False,
+                    "error": str(exc),
+                    "queues_needed": 0,
+                    "remaining_to_queue": 0,
+                    "status_text": msg,
+                },
+                status=403,
             )
         except Exception as exc:
             msg = f"⚠️ {exc}"
