@@ -1174,12 +1174,13 @@ def _extract_surface_from_gaussian_grid(
         from skimage.measure import marching_cubes
 
         verts_grid, faces, _, _ = marching_cubes(norm_density, level=thresh)
-        v_idx = np.clip(np.round(verts_grid).astype(np.int32), 0, res - 1)
-        raw_w = density[v_idx[:, 0], v_idx[:, 1], v_idx[:, 2], None]
-        raw_c = color_grid[v_idx[:, 0], v_idx[:, 1], v_idx[:, 2]]
-        v_colors = np.where(raw_w > 1e-6, raw_c / np.maximum(raw_w, 1e-6), 0.75)
-        verts_world = bmin + (verts_grid / float(res - 1)) * span
-        return verts_world.astype(np.float32), faces.astype(np.int32), np.clip(v_colors, 0.0, 1.0).astype(np.float32)
+        if len(verts_grid) > 0 and len(faces) > 0:
+            v_idx = np.clip(np.round(verts_grid).astype(np.int32), 0, res - 1)
+            raw_w = density[v_idx[:, 0], v_idx[:, 1], v_idx[:, 2], None]
+            raw_c = color_grid[v_idx[:, 0], v_idx[:, 1], v_idx[:, 2]]
+            v_colors = np.where(raw_w > 1e-6, raw_c / np.maximum(raw_w, 1e-6), 0.75)
+            verts_world = bmin + (verts_grid / float(res - 1)) * span
+            return verts_world.astype(np.float32), faces.astype(np.int32), np.clip(v_colors, 0.0, 1.0).astype(np.float32)
     except Exception:
         pass
 
@@ -1414,18 +1415,62 @@ def convert_gaussian_to_mesh(
                 # Fall through gracefully to built-in density grid extractor so workflows never crash
                 pass
 
-    verts, faces, v_cols = _extract_surface_from_gaussian_grid(
-        pos,
-        col,
-        op,
-        sc,
-        grid_resolution=grid_resolution,
-        iso_level=max(0.08, float(opacity_threshold) * 0.8),
-    )
+    initial_iso = max(0.08, float(opacity_threshold) * 0.8)
+    verts = np.zeros((0, 3), dtype=np.float32)
+    faces = np.zeros((0, 3), dtype=np.int32)
+    v_cols = np.zeros((0, 3), dtype=np.float32)
+    extract_err: Exception | None = None
+    try:
+        verts, faces, v_cols = _extract_surface_from_gaussian_grid(
+            pos,
+            col,
+            op,
+            sc,
+            grid_resolution=grid_resolution,
+            iso_level=initial_iso,
+        )
+    except ValueError as exc:
+        extract_err = exc
+
+    if len(verts) == 0 or len(faces) == 0:
+        retry_opacity = max(0.01, float(opacity_threshold) * 0.5)
+        retry_valid = np.isfinite(positions).all(axis=-1) & (opacities >= retry_opacity)
+        if np.count_nonzero(retry_valid) < 32:
+            retry_valid = np.isfinite(positions).all(axis=-1)
+        retry_pos = positions[retry_valid]
+        retry_col = colors[retry_valid]
+        retry_op = opacities[retry_valid]
+        retry_sc = scales[retry_valid]
+        retry_iso = max(0.02, min(initial_iso * 0.5, retry_opacity * 0.8))
+        try:
+            verts, faces, v_cols = _extract_surface_from_gaussian_grid(
+                retry_pos,
+                retry_col,
+                retry_op,
+                retry_sc,
+                grid_resolution=grid_resolution,
+                iso_level=retry_iso,
+            )
+            extract_err = None
+        except ValueError as exc:
+            extract_err = exc
+
+    if len(verts) == 0 or len(faces) == 0:
+        detail = f" ({extract_err})" if extract_err is not None else ""
+        raise Ziggart3DError(
+            f"Gaussian-to-mesh surface extraction produced empty geometry "
+            f"(vertices={len(verts)}, faces={len(faces)}) at opacity_threshold={float(opacity_threshold):.3f}{detail}."
+        )
+
     if smoothing_iterations > 0:
         verts = laplacian_smooth_mesh(verts, faces, iterations=int(smoothing_iterations))
     if target_faces > 0 and len(faces) > target_faces:
         verts, faces, v_cols = decimate_mesh_vertex_clustering(verts, faces, v_cols, int(target_faces))
+    if len(verts) == 0 or len(faces) == 0:
+        raise Ziggart3DError(
+            f"Gaussian-to-mesh post-processing produced empty geometry "
+            f"(vertices={len(verts)}, faces={len(faces)})."
+        )
     normals = compute_vertex_normals(verts, faces)
 
     return {
@@ -2438,6 +2483,53 @@ def _patch_hy3dgen_dinov2_v5_compat() -> None:
 def _runtime_pip_allowed() -> bool:
     """Returns True only when runtime git clone / pip install is explicitly opted in."""
     return os.environ.get("ZIGGART_ALLOW_RUNTIME_PIP", "").strip() == "1"
+
+
+@contextlib.contextmanager
+def _allow_diffusers_custom_pipeline_remote_code():
+    """Temporarily default trust_remote_code=True for local vendored custom_pipeline calls."""
+    try:
+        from diffusers import DiffusionPipeline  # type: ignore[import-not-found]
+    except Exception:
+        yield
+        return
+
+    had_own = "from_pretrained" in DiffusionPipeline.__dict__
+    orig_attr = DiffusionPipeline.__dict__.get("from_pretrained")
+    orig_callable = getattr(DiffusionPipeline, "from_pretrained", None)
+    if orig_callable is None:
+        yield
+        return
+
+    orig_func = getattr(orig_callable, "__func__", None)
+    if orig_func is not None:
+
+        @classmethod
+        def _patched_from_pretrained(cls, pretrained_model_name_or_path, *args, **kwargs):
+            if kwargs.get("custom_pipeline"):
+                kwargs.setdefault("trust_remote_code", True)
+            return orig_func(cls, pretrained_model_name_or_path, *args, **kwargs)
+
+        DiffusionPipeline.from_pretrained = _patched_from_pretrained  # type: ignore[method-assign]
+    else:
+
+        def _patched_callable(pretrained_model_name_or_path, *args, **kwargs):
+            if kwargs.get("custom_pipeline"):
+                kwargs.setdefault("trust_remote_code", True)
+            return orig_callable(pretrained_model_name_or_path, *args, **kwargs)
+
+        DiffusionPipeline.from_pretrained = _patched_callable  # type: ignore[method-assign]
+
+    try:
+        yield
+    finally:
+        if had_own:
+            DiffusionPipeline.from_pretrained = orig_attr  # type: ignore[method-assign]
+        else:
+            try:
+                delattr(DiffusionPipeline, "from_pretrained")
+            except AttributeError:
+                DiffusionPipeline.from_pretrained = orig_callable  # type: ignore[method-assign]
 
 
 @contextlib.contextmanager
@@ -3818,13 +3910,14 @@ class Ziggart3DModelManager:
                     try:
                         from hy3dgen.texgen import Hunyuan3DPaintPipeline  # type: ignore[import-not-found]
 
-                        try:
-                            paint_pipe = Hunyuan3DPaintPipeline.from_pretrained(
-                                "tencent/Hunyuan3D-2",
-                                trust_remote_code=True,
-                            )
-                        except TypeError:
-                            paint_pipe = Hunyuan3DPaintPipeline.from_pretrained("tencent/Hunyuan3D-2")
+                        with _allow_diffusers_custom_pipeline_remote_code():
+                            try:
+                                paint_pipe = Hunyuan3DPaintPipeline.from_pretrained(
+                                    "tencent/Hunyuan3D-2",
+                                    trust_remote_code=True,
+                                )
+                            except TypeError:
+                                paint_pipe = Hunyuan3DPaintPipeline.from_pretrained("tencent/Hunyuan3D-2")
                         if hasattr(paint_pipe, "enable_model_cpu_offload"):
                             paint_pipe.enable_model_cpu_offload()
                         mesh_obj = paint_pipe(mesh=mesh_obj, image=rgba_image)
@@ -4237,6 +4330,28 @@ class ZiggartGaussianToMesh:
             target_faces=int(target_faces),
             smoothing_iterations=int(smoothing_iterations),
         )
+
+        verts = mesh_data.get("vertices")
+        faces = mesh_data.get("faces")
+        if verts is None or faces is None or len(verts) == 0 or len(faces) == 0:
+            retry_threshold = max(0.01, float(opacity_threshold) * 0.5)
+            mesh_data = convert_gaussian_to_mesh(
+                gsplat_data,
+                method=method,
+                opacity_threshold=retry_threshold,
+                grid_resolution=int(grid_resolution),
+                target_faces=int(target_faces),
+                smoothing_iterations=int(smoothing_iterations),
+            )
+            verts = mesh_data.get("vertices")
+            faces = mesh_data.get("faces")
+            if verts is None or faces is None or len(verts) == 0 or len(faces) == 0:
+                raise Ziggart3DError(
+                    f"ZiggartGaussianToMesh extracted empty geometry "
+                    f"(vertices={0 if verts is None else len(verts)}, faces={0 if faces is None else len(faces)}) "
+                    f"even after retrying with opacity_threshold={retry_threshold:.3f}. "
+                    "Refusing to write an empty mesh file."
+                )
 
         out_path = _next_output_path(filename_prefix, export_format)
         export_mesh_file(

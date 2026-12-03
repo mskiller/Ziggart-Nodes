@@ -1005,6 +1005,220 @@ class BugFixRegressionTests(unittest.TestCase):
         self.assertEqual(len(seen_gens), 1)
         self.assertIsInstance(seen_gens[0], torch.Generator)
 
+    def test_hunyuan3d_paint_injects_trust_remote_code_for_custom_pipeline(self):
+        class FakeMesh:
+            vertices = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
+            faces = np.array([[0, 1, 2]], dtype=np.int32)
+            visual = None
+
+            def export(self, path):
+                three_d_nodes.export_mesh_file(path, self.vertices, self.faces)
+
+        class FakeShapePipe:
+            @classmethod
+            def from_pretrained(cls, repo_id, **kwargs):
+                return cls()
+
+            def __call__(self, **kwargs):
+                return [FakeMesh()]
+
+        diffusers_calls = []
+
+        class FakeDiffusionPipeline:
+            @classmethod
+            def from_pretrained(cls, pretrained_model_name_or_path, *args, **kwargs):
+                diffusers_calls.append((pretrained_model_name_or_path, dict(kwargs)))
+                if kwargs.get("custom_pipeline") and kwargs.get("trust_remote_code") is not True:
+                    raise ValueError(
+                        "The directory contains custom code in pipeline.py. "
+                        "Pass `trust_remote_code=True` to allow loading remote code modules."
+                    )
+                return object()
+
+        class FakePaintPipe:
+            @classmethod
+            def from_pretrained(cls, model_path):
+                # Vendored Hunyuan3DPaintPipeline does not accept trust_remote_code
+                FakeDiffusionPipeline.from_pretrained(
+                    "tencent/Hunyuan3D-2",
+                    custom_pipeline="local/hunyuanpaint",
+                    torch_dtype=torch.float16,
+                )
+                FakeDiffusionPipeline.from_pretrained("tencent/Hunyuan3D-2-plain")
+                return cls()
+
+            def __call__(self, mesh, image):
+                return mesh
+
+        hy3d_pkg = types.ModuleType("hy3dgen")
+        shapegen_mod = types.ModuleType("hy3dgen.shapegen")
+        shapegen_mod.Hunyuan3DDiTFlowMatchingPipeline = FakeShapePipe
+        texgen_mod = types.ModuleType("hy3dgen.texgen")
+        texgen_mod.Hunyuan3DPaintPipeline = FakePaintPipe
+        diffusers_mod = types.ModuleType("diffusers")
+        diffusers_mod.DiffusionPipeline = FakeDiffusionPipeline
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = three_d_nodes.Ziggart3DModelManager()
+            out_glb = Path(tmp) / "hy_painted.glb"
+            with mock.patch.dict(
+                sys.modules,
+                {
+                    "hy3dgen": hy3d_pkg,
+                    "hy3dgen.shapegen": shapegen_mod,
+                    "hy3dgen.texgen": texgen_mod,
+                    "diffusers": diffusers_mod,
+                },
+            ):
+                glb_path, _, mesh_arrays = mgr.run_hunyuan3d(
+                    pil_image=Image.new("RGBA", (16, 16), (128, 128, 128, 255)),
+                    model_variant="Hunyuan3D-2mini-Turbo (Fast 6GB VRAM)",
+                    custom_model_path="",
+                    steps=5,
+                    guidance_scale=5.0,
+                    octree_resolution=128,
+                    num_chunks=1000,
+                    generate_texture=True,
+                    max_faces=0,
+                    seed=7,
+                    unload_comfy_models=False,
+                    free_vram_after=True,
+                    output_glb_path=out_glb,
+                )
+                self.assertTrue(glb_path.is_file())
+                self.assertGreater(len(mesh_arrays["vertices"]), 0)
+
+        self.assertEqual(len(diffusers_calls), 2)
+        self.assertTrue(diffusers_calls[0][1].get("trust_remote_code"))
+        self.assertNotIn("trust_remote_code", diffusers_calls[1][1])
+        # Verify DiffusionPipeline.from_pretrained was cleanly restored after context exit
+        with self.assertRaises(ValueError):
+            FakeDiffusionPipeline.from_pretrained("tencent/Hunyuan3D-2", custom_pipeline="local/hunyuanpaint")
+
+        # Verify restoration even when an exception occurs inside the context manager
+        with mock.patch.dict(sys.modules, {"diffusers": diffusers_mod}):
+            with self.assertRaises(RuntimeError):
+                with three_d_nodes._allow_diffusers_custom_pipeline_remote_code():
+                    raise RuntimeError("boom")
+        with self.assertRaises(ValueError):
+            FakeDiffusionPipeline.from_pretrained("tencent/Hunyuan3D-2", custom_pipeline="local/hunyuanpaint")
+
+    def test_gaussian_to_mesh_retries_on_empty_and_refuses_empty_glb(self):
+        positions, colors, opacities, scales = _make_sphere_gaussians(200)
+        gsplat_data = {
+            "positions": positions,
+            "colors": colors,
+            "opacities": opacities,
+            "scales": scales,
+            "num_gaussians": len(positions),
+        }
+
+        # 1. marching_cubes returning empty arrays must fall through instead of returning empty mesh
+        fake_skimage = types.ModuleType("skimage")
+        fake_measure = types.ModuleType("skimage.measure")
+        fake_measure.marching_cubes = lambda *a, **kw: (
+            np.zeros((0, 3), dtype=np.float32),
+            np.zeros((0, 3), dtype=np.int32),
+            np.zeros((0, 3), dtype=np.float32),
+            np.zeros((0,), dtype=np.float32),
+        )
+        fake_skimage.measure = fake_measure
+        with mock.patch.dict(sys.modules, {"skimage": fake_skimage, "skimage.measure": fake_measure}):
+            mesh = three_d_nodes.convert_gaussian_to_mesh(
+                gsplat_data,
+                method="gaussian_density_surface",
+                opacity_threshold=0.15,
+                grid_resolution=48,
+                target_faces=5000,
+                smoothing_iterations=1,
+            )
+            self.assertGreater(len(mesh["vertices"]), 0)
+            self.assertGreater(len(mesh["faces"]), 0)
+
+        # 2. convert_gaussian_to_mesh retries with lowered threshold when first extraction is empty
+        real_extract = three_d_nodes._extract_surface_from_gaussian_grid
+        call_iso_levels = []
+
+        def empty_once_then_real(*args, **kwargs):
+            call_iso_levels.append(kwargs.get("iso_level"))
+            if len(call_iso_levels) == 1:
+                return (
+                    np.zeros((0, 3), dtype=np.float32),
+                    np.zeros((0, 3), dtype=np.int32),
+                    np.zeros((0, 3), dtype=np.float32),
+                )
+            return real_extract(*args, **kwargs)
+
+        with mock.patch.object(three_d_nodes, "_extract_surface_from_gaussian_grid", side_effect=empty_once_then_real):
+            mesh_retried = three_d_nodes.convert_gaussian_to_mesh(
+                gsplat_data,
+                method="gaussian_density_surface",
+                opacity_threshold=0.30,
+                grid_resolution=48,
+                target_faces=5000,
+                smoothing_iterations=1,
+            )
+            self.assertEqual(len(call_iso_levels), 2)
+            self.assertLess(call_iso_levels[1], call_iso_levels[0])
+            self.assertGreater(len(mesh_retried["vertices"]), 0)
+            self.assertGreater(len(mesh_retried["faces"]), 0)
+
+        # 3. ZiggartGaussianToMesh refuses to write an empty GLB and raises Ziggart3DError
+        empty_mesh = {
+            "vertices": np.zeros((0, 3), dtype=np.float32),
+            "faces": np.zeros((0, 3), dtype=np.int32),
+            "vertex_colors": np.zeros((0, 3), dtype=np.float32),
+            "normals": np.zeros((0, 3), dtype=np.float32),
+            "method_used": "gaussian_density_surface",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            node = three_d_nodes.ZiggartGaussianToMesh()
+            with (
+                mock.patch.object(three_d_nodes, "_get_output_3d_dir", return_value=Path(tmp)),
+                mock.patch.object(three_d_nodes, "convert_gaussian_to_mesh", return_value=empty_mesh),
+            ):
+                with self.assertRaises(three_d_nodes.Ziggart3DError):
+                    node.convert_to_mesh(
+                        method="gaussian_density_surface",
+                        export_format="glb",
+                        opacity_threshold=0.15,
+                        grid_resolution=48,
+                        target_faces=5000,
+                        smoothing_iterations=1,
+                        filename_prefix="should_not_exist",
+                        gsplat_data=gsplat_data,
+                    )
+                self.assertEqual(list(Path(tmp).glob("*.glb")), [])
+
+        # 4. End-to-end ZiggartGaussianToMesh -> Ziggart3DTurntableRenderer produces valid rendered frames
+        with tempfile.TemporaryDirectory() as tmp:
+            mesh_node = three_d_nodes.ZiggartGaussianToMesh()
+            turntable_node = three_d_nodes.Ziggart3DTurntableRenderer()
+            with mock.patch.object(three_d_nodes, "_get_output_3d_dir", return_value=Path(tmp)):
+                glb_path_str, mesh_data, _ = mesh_node.convert_to_mesh(
+                    method="gaussian_density_surface",
+                    export_format="glb",
+                    opacity_threshold=0.15,
+                    grid_resolution=48,
+                    target_faces=5000,
+                    smoothing_iterations=1,
+                    filename_prefix="e2e_mesh",
+                    gsplat_data=gsplat_data,
+                )
+                self.assertTrue(Path(glb_path_str).is_file())
+                self.assertGreater(len(mesh_data["vertices"]), 0)
+                self.assertGreater(len(mesh_data["faces"]), 0)
+                loaded = three_d_nodes.load_mesh_file(glb_path_str)
+                self.assertGreater(len(loaded["vertices"]), 0)
+                self.assertGreater(len(loaded["faces"]), 0)
+                frames, _ = turntable_node.render_turntable(
+                    num_frames=4,
+                    resolution=64,
+                    elevation=15.0,
+                    mesh_path=glb_path_str,
+                )
+                self.assertEqual(tuple(frames.shape), (4, 64, 64, 3))
+
 
 if __name__ == "__main__":
     unittest.main()

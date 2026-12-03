@@ -853,12 +853,24 @@ class BugFixRegressionTests(unittest.TestCase):
                 super().__init__()
                 self.w = nn.Parameter(torch.ones(4, 4))
 
+        class FakeDiffusionPipeline:
+            @classmethod
+            def from_pretrained(cls, repo_id, *args, **kwargs):
+                if kwargs.get("custom_pipeline") and kwargs.get("trust_remote_code") is not True:
+                    raise ValueError("Pass `trust_remote_code=True` to allow loading remote code modules.")
+                state["paint_diffusers_trust_remote_code"] = kwargs.get("trust_remote_code")
+                return object()
+
         class FakePaintPipe:
             @classmethod
-            def from_pretrained(cls, repo_id, **kwargs):
+            def from_pretrained(cls, repo_id):
                 gc.collect()
                 state["cond_freed_before_paint"] = (refs["cond"]() is None)
                 state["pix_freed_before_paint"] = (refs["pix"]() is None)
+                FakeDiffusionPipeline.from_pretrained(
+                    repo_id,
+                    custom_pipeline="local/hunyuanpaint",
+                )
                 return cls()
 
             def __call__(self, mesh, image):
@@ -891,8 +903,11 @@ class BugFixRegressionTests(unittest.TestCase):
         hy3d_pkg = types.ModuleType("hy3dgen")
         texgen_mod = types.ModuleType("hy3dgen.texgen")
         texgen_mod.Hunyuan3DPaintPipeline = FakePaintPipe
+        diffusers_mod = types.ModuleType("diffusers")
+        diffusers_mod.DiffusionPipeline = FakeDiffusionPipeline
         fake_d3d_pkg["hy3dgen"] = hy3d_pkg
         fake_d3d_pkg["hy3dgen.texgen"] = texgen_mod
+        fake_d3d_pkg["diffusers"] = diffusers_mod
 
         with tempfile.TemporaryDirectory() as tmp:
             model_dir = Path(tmp) / "d3dv3"
@@ -969,6 +984,9 @@ class BugFixRegressionTests(unittest.TestCase):
             self.assertFalse(state["cond_requires_grad"])
             self.assertTrue(state["cond_freed_before_paint"])
             self.assertTrue(state["pix_freed_before_paint"])
+            self.assertTrue(state.get("paint_diffusers_trust_remote_code"))
+            with self.assertRaises(ValueError):
+                FakeDiffusionPipeline.from_pretrained("tencent/Hunyuan3D-2", custom_pipeline="local/hunyuanpaint")
 
     def test_c3_module_imports_cleanly_without_torch_and_sample_uses_inference_mode(self):
         # 1. Verify module imports even if torch is unavailable

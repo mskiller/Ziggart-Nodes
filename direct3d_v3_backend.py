@@ -2270,7 +2270,10 @@ def _run_direct3d_v3_pipeline_stages(
     # Optional sequential Hunyuan3DPaint texture pass (Direct3D-V3 is already completely unloaded)
     if ct_mode == "hunyuan3d_paint" and primary_rgba is not None:
         import trimesh as _tm  # type: ignore[import-not-found]
-        from .three_d_nodes import _install_zero_build_3d_shims
+        from .three_d_nodes import (
+            _allow_diffusers_custom_pipeline_remote_code,
+            _install_zero_build_3d_shims,
+        )
 
         vendor_root = Path(__file__).resolve().parent / ".cache" / "vendor_3d"
         allow_runtime_pip = _runtime_pip_allowed()
@@ -2289,17 +2292,18 @@ def _run_direct3d_v3_pipeline_stages(
 
             tm_obj = _tm.Trimesh(vertices=ref_verts, faces=ref_faces, process=False)
             paint_tok_kw = _token_kwargs(Hunyuan3DPaintPipeline.from_pretrained, hf_token)
-            try:
-                paint_pipe = Hunyuan3DPaintPipeline.from_pretrained(
-                    "tencent/Hunyuan3D-2",
-                    trust_remote_code=True,
-                    **paint_tok_kw,
-                )
-            except TypeError:
+            with _allow_diffusers_custom_pipeline_remote_code():
                 try:
-                    paint_pipe = Hunyuan3DPaintPipeline.from_pretrained("tencent/Hunyuan3D-2", **paint_tok_kw)
+                    paint_pipe = Hunyuan3DPaintPipeline.from_pretrained(
+                        "tencent/Hunyuan3D-2",
+                        trust_remote_code=True,
+                        **paint_tok_kw,
+                    )
                 except TypeError:
-                    paint_pipe = Hunyuan3DPaintPipeline.from_pretrained("tencent/Hunyuan3D-2")
+                    try:
+                        paint_pipe = Hunyuan3DPaintPipeline.from_pretrained("tencent/Hunyuan3D-2", **paint_tok_kw)
+                    except TypeError:
+                        paint_pipe = Hunyuan3DPaintPipeline.from_pretrained("tencent/Hunyuan3D-2")
             if hasattr(paint_pipe, "enable_model_cpu_offload"):
                 paint_pipe.enable_model_cpu_offload()
             painted = paint_pipe(mesh=tm_obj, image=primary_rgba)
