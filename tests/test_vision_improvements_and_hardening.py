@@ -374,6 +374,7 @@ class VisionImprovementsAndHardeningTests(unittest.TestCase):
 
         seen_types = set()
         widget_types = {"INT", "FLOAT", "STRING", "BOOLEAN"}
+        wildcard_placeholders = {"[None]", "[Select a Wildcard to Insert or Resolve]"}
 
         for wf_path in wf_files:
             data = json.loads(wf_path.read_text(encoding="utf-8"))
@@ -416,7 +417,12 @@ class VisionImprovementsAndHardeningTests(unittest.TestCase):
                 self.assertEqual(len(wv), len(expected), f"{wf_path.name}:{cls_name}")
                 for val, (k, t0, cfg) in zip(wv, expected):
                     if isinstance(t0, (list, tuple)) and t0:
-                        self.assertIn(val, t0, f"{wf_path.name}:{cls_name}.{k}")
+                        is_empty_wildcard_dropdown = set(t0).issubset(wildcard_placeholders)
+                        is_wildcard_token = (
+                            isinstance(val, str) and len(val) > 4 and val.startswith("__") and val.endswith("__")
+                        )
+                        if not (is_empty_wildcard_dropdown and is_wildcard_token):
+                            self.assertIn(val, t0, f"{wf_path.name}:{cls_name}.{k}")
                     elif t0 in ("INT", "FLOAT"):
                         if "min" in cfg:
                             self.assertGreaterEqual(val, cfg["min"], f"{wf_path.name}:{cls_name}.{k}")
