@@ -439,6 +439,69 @@ class VisionPromptChatGateTests(unittest.TestCase):
         self.assertEqual(out_sess.repeat_penalty, 1.1)
         self.assertEqual(out_sess.presence_penalty, 1.5)
 
+    def test_state_rev_monotonic_and_idle_fallback_fields(self):
+        # Idle fallback must include has_source_image: False and state_rev: 0
+        idle_state = nodes.get_vision_chat_state("nonexistent_idle_node")
+        self.assertIn("has_source_image", idle_state)
+        self.assertFalse(idle_state["has_source_image"])
+        self.assertEqual(idle_state.get("state_rev"), 0)
+
+        # VisionChatSession dataclass includes state_rev: int = 0
+        sess = make_test_session("Initial")
+        self.assertEqual(sess.state_rev, 0)
+
+        # Active session monotonically increments state_rev on every mutation
+        fake = FakeModelManager(responses=["Answer 1", "Refined 1"])
+        nodes.MODEL_MANAGER = fake
+        gate = nodes.ZiggartGGUFVisionPromptChatGate()
+        holder = {}
+
+        def worker():
+            holder["out"] = gate.review(
+                prompt_text="Initial",
+                pause_mode="always_pause",
+                free_vram_on_continue=False,
+                vision_session=sess,
+                unique_id="node_rev_test",
+            )
+
+        t = threading.Thread(target=worker, daemon=True)
+        t.start()
+        st0 = wait_for_status("node_rev_test", "waiting")
+        token = st0["session_token"]
+        revs = [st0["state_rev"]]
+
+        nodes.submit_vision_chat_action(
+            "node_rev_test", "discuss", {"message": "Q1", "session_token": token}
+        )
+        st1 = wait_for_status("node_rev_test", "waiting", min_turns=1)
+        revs.append(st1["state_rev"])
+
+        res_edit = nodes.submit_vision_chat_action(
+            "node_rev_test", "update_prompt", {"prompt": "Edited v2", "session_token": token}
+        )
+        revs.append(res_edit["state"]["state_rev"])
+
+        res_undo = nodes.submit_vision_chat_action(
+            "node_rev_test", "undo", {"session_token": token}
+        )
+        revs.append(res_undo["state"]["state_rev"])
+
+        res_reset = nodes.submit_vision_chat_action(
+            "node_rev_test", "reset_context", {"session_token": token}
+        )
+        revs.append(res_reset["state"]["state_rev"])
+
+        nodes.submit_vision_chat_action(
+            "node_rev_test", "continue", {"session_token": token}
+        )
+        t.join(timeout=3.0)
+        st_final = nodes.get_vision_chat_state("node_rev_test")
+        revs.append(st_final["state_rev"])
+
+        for a, b in zip(revs, revs[1:]):
+            self.assertGreater(b, a, f"Expected strictly increasing state_rev sequence, got {revs}")
+
 
 if __name__ == "__main__":
     unittest.main()

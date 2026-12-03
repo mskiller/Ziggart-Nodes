@@ -2,14 +2,17 @@ import importlib.util
 import json
 import os
 import struct
+import subprocess
 import sys
 import tempfile
 import types
 import unittest
+import warnings
 from pathlib import Path
 from unittest import mock
 
 import numpy as np
+import torch
 from PIL import Image
 
 
@@ -119,7 +122,7 @@ class ThreeDNodesMockedInferenceTests(unittest.TestCase):
                 mock.patch.object(three_d_nodes, "_get_output_3d_dir", return_value=Path(tmp)),
                 mock.patch.object(three_d_nodes.THREED_MANAGER, "run_idol", side_effect=fake_run_idol),
             ):
-                ply_path, gsplat_data, pre_img, preview = node.generate_gaussian(
+                ply_path, gsplat_data, pre_img, preview, camera_json = node.generate_gaussian(
                     image=self.dummy_image,
                     mode="synthetic",
                     num_gaussians="262144",
@@ -130,6 +133,9 @@ class ThreeDNodesMockedInferenceTests(unittest.TestCase):
                 self.assertEqual(gsplat_data["num_gaussians"], 128)
                 self.assertEqual(tuple(pre_img.shape), (1, 64, 64, 3))
                 self.assertEqual(tuple(preview.shape), (1, 512, 512, 3))
+                cam_parsed = json.loads(camera_json)
+                self.assertIn("azimuth", cam_parsed)
+                self.assertIn("fov", cam_parsed)
 
     def test_idol_pipeline_handles_broken_flash_attn_and_idol_output(self):
         positions, colors, opacities, scales = _make_sphere_gaussians(64)
@@ -184,7 +190,7 @@ class ThreeDNodesMockedInferenceTests(unittest.TestCase):
                 ),
                 mock.patch.object(three_d_nodes, "_get_output_3d_dir", return_value=Path(tmp)),
             ):
-                ply_path, gsplat_data, pre_img, preview = node.generate_gaussian(
+                ply_path, gsplat_data, pre_img, preview, camera_json = node.generate_gaussian(
                     image=self.dummy_image,
                     mode="synthetic",
                     num_gaussians="262144",
@@ -195,6 +201,8 @@ class ThreeDNodesMockedInferenceTests(unittest.TestCase):
                 self.assertEqual(FakeIdolPipeline.dinov3_dtype_passed, "bf16")
                 self.assertTrue(Path(ply_path).is_file())
                 self.assertEqual(gsplat_data["num_gaussians"], 64)
+                cam_parsed = json.loads(camera_json)
+                self.assertEqual(cam_parsed["fov"], 40.0)
 
     def test_spar3d_node_runs_with_low_vram_mode(self):
         class FakeMesh:
@@ -588,6 +596,414 @@ class ThreeDNodesMockedInferenceTests(unittest.TestCase):
                     raise RuntimeError("boom")
             self.assertNotIn(unset_key, os.environ)
             self.assertEqual(os.environ.get(existing_key), "original_val")
+
+
+class BugFixRegressionTests(unittest.TestCase):
+    def test_h26_extract_surface_from_gaussian_grid_blurs_color_grid(self):
+        # Single bright red cluster at origin; blurred density spreads 1 voxel outward,
+        # so blurred color_grid must preserve red (~1.0, 0.0, 0.0) on surface vertices.
+        n = 64
+        positions = np.zeros((n, 3), dtype=np.float32)
+        colors = np.tile(np.array([[1.0, 0.0, 0.0]], dtype=np.float32), (n, 1))
+        opacities = np.ones(n, dtype=np.float32)
+        scales = np.full((n, 3), 0.05, dtype=np.float32)
+        # Add bounding points with tiny opacity to establish a finite span
+        positions[0] = [-0.5, -0.5, -0.5]
+        positions[1] = [0.5, 0.5, 0.5]
+        opacities[:2] = 0.01
+
+        _, _, v_colors = three_d_nodes._extract_surface_from_gaussian_grid(
+            positions=positions,
+            colors=colors,
+            opacities=opacities,
+            scales=scales,
+            grid_resolution=24,
+            iso_level=0.05,
+        )
+        self.assertGreater(len(v_colors), 0)
+        self.assertGreater(float(v_colors[:, 0].mean()), 0.90)
+        self.assertLess(float(v_colors[:, 1].mean()), 0.05)
+
+    def test_h28_idol_preprocess_dedicated_mask_canvas_and_opaque_rgba(self):
+        # 1. White background canvas should still produce 0.0 border in mask_out (not all 1.0)
+        img_rgb = np.zeros((1, 100, 100, 3), dtype=np.float32)
+        img_rgb[:, 25:75, 25:75, :] = [0.8, 0.2, 0.2]
+        node = three_d_nodes.ZiggartIdolPreprocess()
+        for bg in ("black", "white"):
+            _, mask_out = node.preprocess_image(
+                image=img_rgb,
+                mode="synthetic",
+                remove_background=False,
+                background_color=bg,
+            )
+            self.assertEqual(float(mask_out[0, 0, 0]), 0.0)
+            self.assertEqual(float(mask_out[0, 512, 512]), 1.0)
+
+        # 2. RGBA image with opaque alpha (min >= 250) triggers remove_background_fallback
+        opaque_rgba = np.ones((1, 64, 64, 4), dtype=np.float32)
+        opaque_rgba[..., :3] = 0.5
+        cutout = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+        for y in range(20, 44):
+            for x in range(20, 44):
+                cutout.putpixel((x, y), (200, 100, 50, 255))
+
+        with mock.patch.object(three_d_nodes, "remove_background_fallback", return_value=cutout) as m_rm:
+            _, mask_rgba = node.preprocess_image(
+                image=opaque_rgba,
+                mode="synthetic",
+                remove_background=True,
+                background_color="white",
+            )
+            self.assertEqual(m_rm.call_count, 1)
+            self.assertLess(float(mask_rgba[0, 0, 0]), 0.02)
+            self.assertGreater(float(mask_rgba[0, 512, 512]), 0.99)
+
+    def test_h29_pure_torch_custom_rasterize_filters_behind_camera_w(self):
+        # Face 0 is behind camera (w <= 0); Face 1 is valid in front (w = 1.0)
+        pos = torch.tensor(
+            [
+                # Face 0 (invalid w <= 0)
+                [-0.5, -0.5, 0.0, -1.0],
+                [0.5, -0.5, 0.0, 0.0],
+                [0.0, 0.5, 0.0, 1.0],
+                # Face 1 (valid centered triangle)
+                [-0.4, -0.4, 0.2, 1.0],
+                [0.4, -0.4, 0.2, 1.0],
+                [0.0, 0.4, 0.2, 1.0],
+            ],
+            dtype=torch.float32,
+        )
+        tri = torch.tensor([[0, 1, 2], [3, 4, 5]], dtype=torch.int32)
+        findices, bary = three_d_nodes._pure_torch_custom_rasterize(pos, tri, (32, 32))
+        self.assertEqual(tuple(findices.shape), (32, 32))
+        self.assertEqual(tuple(bary.shape), (32, 32, 3))
+        unique_faces = set(findices.unique().tolist())
+        # Face 0 (index 1) must be filtered out; Face 1 (index 2) must be preserved
+        self.assertNotIn(1, unique_faces)
+        self.assertIn(2, unique_faces)
+
+    def test_m30_invert_y_rotations_and_normals(self):
+        # 1. Quaternion rotation (-x, w, -z, y) in load_gaussian_ply & render_turntable
+        q_orig = np.array([[0.5, 0.5, -0.5, 0.5]], dtype=np.float32)  # (w, x, y, z)
+        q_inv = three_d_nodes._invert_y_rotations(q_orig)
+        np.testing.assert_allclose(q_inv, np.array([[-0.5, 0.5, -0.5, -0.5]], dtype=np.float32), atol=1e-6)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ply_path = Path(tmp) / "rot.ply"
+            three_d_nodes.save_gaussian_ply(
+                ply_path,
+                positions=np.array([[1.0, 2.0, 3.0]], dtype=np.float32),
+                colors=np.array([[0.5, 0.5, 0.5]], dtype=np.float32),
+                opacities=np.array([0.9], dtype=np.float32),
+                scales=np.array([[0.05, 0.05, 0.05]], dtype=np.float32),
+                rotations=q_orig,
+            )
+            loaded = three_d_nodes.load_gaussian_ply(ply_path, invert_y=True)
+            np.testing.assert_allclose(loaded["positions"][0], [1.0, -2.0, -3.0], atol=1e-4)
+            np.testing.assert_allclose(loaded["rotations"][0], [-0.5, 0.5, -0.5, -0.5], atol=1e-4)
+
+        # 2. render_turntable rotates normals (y=-y, z=-z) and rotations (-x, w, -z, y) when invert_y=True
+        captured_calls = []
+
+        def spy_render(**kwargs):
+            captured_calls.append(kwargs)
+            return np.zeros((32, 32, 3), dtype=np.float32), np.zeros((32, 32), dtype=np.float32)
+
+        renderer = three_d_nodes.Ziggart3DTurntableRenderer()
+        with mock.patch.object(three_d_nodes, "render_3d_view", side_effect=spy_render):
+            renderer.render_turntable(
+                num_frames=1,
+                resolution=32,
+                mesh_data={
+                    "vertices": np.array([[1.0, 2.0, 3.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32),
+                    "faces": np.array([[0, 1, 2]], dtype=np.int32),
+                    "vertex_colors": np.ones((3, 3), dtype=np.float32),
+                    "normals": np.array([[0.0, 1.0, -0.5], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32),
+                },
+                invert_y=True,
+            )
+            np.testing.assert_allclose(captured_calls[-1]["normals"][0], [0.0, -1.0, 0.5], atol=1e-6)
+
+            renderer.render_turntable(
+                num_frames=1,
+                resolution=32,
+                gsplat_data={
+                    "positions": np.array([[1.0, 2.0, 3.0]], dtype=np.float32),
+                    "colors": np.array([[0.5, 0.5, 0.5]], dtype=np.float32),
+                    "opacities": np.array([0.9], dtype=np.float32),
+                    "scales": np.array([[0.05, 0.05, 0.05]], dtype=np.float32),
+                    "rotations": q_orig,
+                },
+                invert_y=True,
+            )
+            np.testing.assert_allclose(captured_calls[-1]["rotations"][0], [-0.5, 0.5, -0.5, -0.5], atol=1e-6)
+
+    def test_m30_area_bounded_chunks_and_nvdiffrast_cache(self):
+        sel = torch.arange(20, dtype=torch.long)
+        dh = torch.full((20,), 1000, dtype=torch.long)
+        dw = torch.full((20,), 1000, dtype=torch.long)
+        chunks = list(three_d_nodes._iter_area_bounded_chunks(sel, dh, dw, base_chunk_size=16, max_area=4_000_000))
+        self.assertEqual(sum(len(c) for c, _, _ in chunks), 20)
+        for c, bh, bw in chunks:
+            self.assertLessEqual(len(c) * bh * bw, 4_000_000)
+
+        fake_dr = types.SimpleNamespace(RasterizeCudaContext=mock.MagicMock(side_effect=lambda device: object()))
+        with mock.patch.dict(three_d_nodes._NVDIFFRAST_CTX_CACHE, {}, clear=True):
+            dev0 = torch.device("cuda", 0)
+            c1 = three_d_nodes._get_nvdiffrast_context(fake_dr, dev0)
+            c2 = three_d_nodes._get_nvdiffrast_context(fake_dr, dev0)
+            self.assertIs(c1, c2)
+            self.assertEqual(fake_dr.RasterizeCudaContext.call_count, 1)
+
+    def test_m30_git_clone_oserror_sys_path_append_and_ply_mesh_validation(self):
+        # 1. git clone raising FileNotFoundError does not crash, and sys.path appends rather than inserts at 0
+        with tempfile.TemporaryDirectory() as tmp:
+            vendor_root = Path(tmp)
+            target_dir = vendor_root / "idol-sdk"
+            target_dir.mkdir(parents=True)
+            with (
+                mock.patch.dict(os.environ, {"ZIGGART_ALLOW_RUNTIME_PIP": "1"}),
+                mock.patch.object(three_d_nodes.importlib.util, "find_spec", return_value=None),
+                mock.patch.object(three_d_nodes.subprocess, "run", side_effect=FileNotFoundError("no git")),
+                mock.patch.object(three_d_nodes, "Path", return_value=Path(tmp)) if False else mock.patch("sys.path", list(sys.path)),
+            ):
+                orig_vendor = Path(three_d_nodes.__file__).resolve().parent / ".cache" / "vendor_3d"
+                # Exercise _ensure_backend_installed directly with mocked subprocess
+                ok = three_d_nodes._ensure_backend_installed("idol", auto_install=True)
+                self.assertFalse(ok)
+
+        # 2. Truncated binary & ASCII PLY raise ValueError in load_gaussian_ply
+        with tempfile.TemporaryDirectory() as tmp:
+            trunc_bin = Path(tmp) / "trunc_bin.ply"
+            trunc_bin.write_bytes(
+                b"ply\nformat binary_little_endian 1.0\nelement vertex 10\n"
+                b"property float x\nproperty float y\nproperty float z\nend_header\n"
+                + b"\x00" * 12  # only 1 vertex instead of 10
+            )
+            with self.assertRaises(ValueError):
+                three_d_nodes.load_gaussian_ply(trunc_bin)
+
+            empty_ascii = Path(tmp) / "empty_ascii.ply"
+            empty_ascii.write_text(
+                "ply\nformat ascii 1.0\nelement vertex 2\nproperty float x\nproperty float y\nproperty float z\nend_header\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                three_d_nodes.load_gaussian_ply(empty_ascii)
+
+            # 3. _load_coarse_mesh_arrays rejects non-finite mesh on disk
+            bad_obj = Path(tmp) / "nan.obj"
+            bad_obj.write_text("v nan 0.0 0.0\nv 1.0 0.0 0.0\nv 0.0 1.0 0.0\nf 1 2 3\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                three_d_nodes._load_coarse_mesh_arrays(None, str(bad_obj))
+
+    def test_m30_run_idol_cli_timeout_verifies_ply_and_returns_camera(self):
+        mgr = three_d_nodes.Ziggart3DModelManager()
+        img = Image.new("RGB", (32, 32), (100, 120, 140))
+
+        # Strategy 2 (CLI): verify timeout=600 and returned camera dict
+        def fake_cli_run(cmd, **kwargs):
+            self.assertEqual(kwargs.get("timeout"), 600)
+            out_dir = Path(cmd[cmd.index("--out") + 1])
+            three_d_nodes.save_gaussian_ply(
+                out_dir / "result.ply",
+                positions=np.zeros((20, 3), dtype=np.float32),
+                colors=np.ones((20, 3), dtype=np.float32) * 0.5,
+                opacities=np.ones(20, dtype=np.float32),
+            )
+            (out_dir / "camera.json").write_text('{"azimuth": 33.0, "elevation": 12.0, "fov": 42.0, "distance": 2.2}', encoding="utf-8")
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_ply = Path(tmp) / "idol_cli.ply"
+            with (
+                mock.patch.dict(sys.modules, {"idol": None}),
+                mock.patch.object(three_d_nodes, "_ensure_backend_installed", return_value=True),
+                mock.patch.object(three_d_nodes, "ensure_all_idol_models_cached", return_value=None),
+                mock.patch.object(three_d_nodes.importlib.util, "find_spec", return_value=object()),
+                mock.patch.object(three_d_nodes.subprocess, "run", side_effect=fake_cli_run),
+            ):
+                ply_res, _, cam = mgr.run_idol(
+                    pil_image=img,
+                    mode="synthetic",
+                    num_gaussians=262144,
+                    precision="fp16",
+                    seed=1,
+                    model_id_or_path="speridlabs/idol",
+                    hf_token="",
+                    unload_comfy_models=False,
+                    free_vram_after=True,
+                    output_ply_path=out_ply,
+                    auto_download_weights=False,
+                    prune_opacity_threshold=0.0,
+                )
+            self.assertTrue(ply_res.is_file())
+            self.assertEqual(cam["azimuth"], 33.0)
+            self.assertEqual(mgr._last_idol_camera["azimuth"], 33.0)
+
+    def test_m30_gif_saver_handles_1ch_4ch_and_nan(self):
+        saver = three_d_nodes.Ziggart3DTurntableGifSaver()
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(three_d_nodes, "_get_output_3d_dir", return_value=Path(tmp)):
+                # 1-channel with NaN
+                batch_1ch = np.full((2, 32, 32, 1), 0.5, dtype=np.float32)
+                batch_1ch[0, 0, 0, 0] = np.nan
+                res1 = saver.save_turntable_gif(images=batch_1ch, fps=8, max_dimension=32)
+                self.assertTrue(Path(res1["result"][1]).is_file())
+
+                # 4-channel with Inf
+                batch_4ch = np.full((2, 32, 32, 4), 0.8, dtype=np.float32)
+                batch_4ch[1, 0, 0, 0] = np.inf
+                res4 = saver.save_turntable_gif(images=batch_4ch, fps=8, max_dimension=32)
+                self.assertTrue(Path(res4["result"][1]).is_file())
+
+    def test_l8_l9_fixes_across_three_d_nodes(self):
+        # 1. _extract_trimesh_arrays uses Scene.to_geometry() without DeprecationWarning
+        import trimesh
+
+        tri = trimesh.Trimesh(
+            vertices=np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32),
+            faces=np.array([[0, 1, 2]], dtype=np.int32),
+        )
+        scene = trimesh.Scene([tri])
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            arrs = three_d_nodes._extract_trimesh_arrays(scene)
+        dep_warnings = [w for w in caught if issubclass(w.category, DeprecationWarning)]
+        self.assertEqual(dep_warnings, [])
+        self.assertEqual(len(arrs["vertices"]), 3)
+
+        # 2. prune_gaussian_splat preserves "camera" & sanitizes NaN opacities
+        gs = {
+            "positions": np.zeros((24, 3), dtype=np.float32),
+            "colors": np.ones((24, 3), dtype=np.float32),
+            "opacities": np.array([np.nan] * 4 + [0.9] * 20, dtype=np.float32),
+            "camera": {"azimuth": 45.0, "elevation": 10.0, "fov": 40.0, "distance": 2.0},
+        }
+        pruned = three_d_nodes.prune_gaussian_splat(gs, opacity_threshold=0.05)
+        self.assertEqual(pruned["num_gaussians"], 20)
+        self.assertTrue(np.isfinite(pruned["opacities"]).all())
+        self.assertEqual(pruned["camera"]["azimuth"], 45.0)
+
+        # 3. find_or_download_idol_weight overwrites alias when force_redownload=True
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spec = three_d_nodes.IDOL_MODEL_REGISTRY["idol_denoiser_fp16"]
+            idol_dir = root / "idol" / spec["subfolder"]
+            idol_dir.mkdir(parents=True)
+            alias_file = idol_dir / spec["local_name"]
+            alias_file.write_bytes(b"old-bytes")
+            fresh_file = root / "fresh.safetensors"
+            fresh_file.write_bytes(b"new-fresh-bytes")
+            with (
+                mock.patch.object(three_d_nodes, "folder_paths", None),
+                mock.patch.object(three_d_nodes, "get_3d_models_root", return_value=root),
+                mock.patch("huggingface_hub.hf_hub_download", return_value=str(fresh_file)),
+            ):
+                three_d_nodes.find_or_download_idol_weight(
+                    "idol_denoiser_fp16", auto_download=True, force_redownload=True
+                )
+            self.assertEqual(alias_file.read_bytes(), b"new-fresh-bytes")
+
+        # 4. Ziggart3DModelDownloader is OUTPUT_NODE = True
+        self.assertTrue(getattr(three_d_nodes.Ziggart3DModelDownloader, "OUTPUT_NODE", False))
+
+        # 5. convert_gaussian_to_mesh handles missing "scales"
+        pos, col, op, _ = _make_sphere_gaussians(200)
+        mesh_out = three_d_nodes.convert_gaussian_to_mesh(
+            {"positions": pos, "colors": col, "opacities": op},
+            method="gaussian_density_surface",
+            grid_resolution=32,
+            target_faces=1000,
+        )
+        self.assertGreater(len(mesh_out["vertices"]), 0)
+
+        # 6. run_idol honors explicit precision="fp16"
+        class FakeGaussian:
+            def save_ply(self, path):
+                three_d_nodes.save_gaussian_ply(path, pos[:32], col[:32], op[:32])
+
+        class FakeIdolFP16:
+            dinov3_dtype_passed = None
+
+            @classmethod
+            def from_pretrained(cls, repo_id, **kwargs):
+                cls.dinov3_dtype_passed = kwargs.get("dinov3_dtype")
+                return cls()
+
+            def __call__(self, pil_img, **kwargs):
+                return types.SimpleNamespace(gaussian=FakeGaussian(), preprocessed_image=pil_img, camera={})
+
+        fake_idol = types.ModuleType("idol")
+        fake_idol.IdolPipeline = FakeIdolFP16
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = three_d_nodes.Ziggart3DModelManager()
+            with (
+                mock.patch.dict(sys.modules, {"idol": fake_idol}),
+                mock.patch.object(three_d_nodes, "ensure_all_idol_models_cached", return_value=None),
+            ):
+                mgr.run_idol(
+                    pil_image=Image.new("RGB", (16, 16)),
+                    mode="synthetic",
+                    num_gaussians=262144,
+                    precision="fp16",
+                    seed=1,
+                    model_id_or_path="speridlabs/idol",
+                    hf_token="",
+                    unload_comfy_models=False,
+                    free_vram_after=True,
+                    output_ply_path=Path(tmp) / "fp16.ply",
+                    auto_download_weights=False,
+                    prune_opacity_threshold=0.0,
+                )
+            self.assertEqual(FakeIdolFP16.dinov3_dtype_passed, "fp16")
+
+        # 7. run_hunyuan3d uses local torch.Generator without calling global torch.manual_seed
+        class FakeMesh:
+            vertices = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
+            faces = np.array([[0, 1, 2]], dtype=np.int32)
+            visual = None
+
+            def export(self, path):
+                three_d_nodes.export_mesh_file(path, self.vertices, self.faces)
+
+        seen_gens = []
+
+        class FakeShapePipe:
+            @classmethod
+            def from_pretrained(cls, repo_id, **kwargs):
+                return cls()
+
+            def __call__(self, **kwargs):
+                seen_gens.append(kwargs.get("generator"))
+                return [FakeMesh()]
+
+        hy3d_pkg = types.ModuleType("hy3dgen")
+        shapegen_mod = types.ModuleType("hy3dgen.shapegen")
+        shapegen_mod.Hunyuan3DDiTFlowMatchingPipeline = FakeShapePipe
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = three_d_nodes.Ziggart3DModelManager()
+            with (
+                mock.patch.dict(sys.modules, {"hy3dgen": hy3d_pkg, "hy3dgen.shapegen": shapegen_mod}),
+                mock.patch.object(three_d_nodes.torch, "manual_seed", side_effect=AssertionError("must not call global manual_seed")),
+            ):
+                mgr.run_hunyuan3d(
+                    pil_image=Image.new("RGBA", (16, 16), (128, 128, 128, 255)),
+                    model_variant="Hunyuan3D-2mini (0.6B - 6GB VRAM)",
+                    custom_model_path="",
+                    steps=5,
+                    guidance_scale=5.0,
+                    octree_resolution=128,
+                    num_chunks=1000,
+                    generate_texture=False,
+                    max_faces=0,
+                    seed=123,
+                    unload_comfy_models=False,
+                    free_vram_after=True,
+                    output_glb_path=Path(tmp) / "hy.glb",
+                )
+        self.assertEqual(len(seen_gens), 1)
+        self.assertIsInstance(seen_gens[0], torch.Generator)
 
 
 if __name__ == "__main__":

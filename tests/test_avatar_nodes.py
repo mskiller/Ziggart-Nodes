@@ -232,7 +232,10 @@ class AvatarPipelineEndToEndTests(unittest.TestCase):
                 self.assertIn("VRMC_vrm", json_payload["extensions"])
                 self.assertIn("VRMC_springBone", json_payload["extensions"])
                 self.assertGreater(len(json_payload["extensions"]["VRMC_springBone"]["springs"]), 16)
-                self.assertEqual(len(json_payload["skins"][0]["joints"]), 25)
+                self.assertGreater(len(json_payload["extensions"]["VRMC_springBone"].get("colliders", [])), 0)
+                self.assertGreaterEqual(len(json_payload["skins"][0]["joints"]), 25)
+                # Hair vertices (after body vertices) must have positive skin weights on spring-bone joints (>= 25)
+                self.assertTrue(np.any(avatar_data["joints_0"] >= 25))
 
                 # 4. Fun FX Node
                 fx_node = avatar_nodes.ZiggartAvatarFunFX()
@@ -316,6 +319,468 @@ class AvatarPipelineEndToEndTests(unittest.TestCase):
             np.broadcast_to(expected_delta, state_zero["world_bone_positions"].shape),
             atol=1e-4,
         )
+
+
+def _read_glb_json(glb_path: Path) -> dict:
+    raw = glb_path.read_bytes()
+    json_len, _ = struct.unpack_from("<I4s", raw, 12)
+    return json.loads(raw[20 : 20 + json_len].decode("utf-8"))
+
+
+class AvatarRegressionFixesTests(unittest.TestCase):
+    def test_h30_bind_rotation_scale_roundtrip_and_ibm_identity(self):
+        # Build a 2-bone skinned GLB with non-identity bind rotation (45 deg Z) and scale (1.2, 0.8, 1.0)
+        q_rot = np.array([0.0, 0.0, np.sin(np.pi / 8.0), np.cos(np.pi / 8.0)], dtype=np.float32)
+        s_vec = np.array([1.2, 0.8, 1.0], dtype=np.float32)
+        m_root = avatar_nodes._trs_to_mat4([0.0, 0.5, 0.0], q_rot, s_vec)
+        m_child_local = avatar_nodes._trs_to_mat4([0.2, 0.3, 0.0], [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0])
+        m_child_world = m_root @ m_child_local
+
+        ibm_root = np.linalg.inv(m_root).astype(np.float32)
+        ibm_child = np.linalg.inv(m_child_world).astype(np.float32)
+
+        verts = np.array(
+            [[-0.1, 0.4, 0.0], [0.1, 0.4, 0.0], [0.0, 0.9, 0.0]],
+            dtype=np.float32,
+        )
+        faces = np.array([[0, 1, 2]], dtype=np.int32)
+        joints_0 = np.array([[0, 0, 0, 0], [0, 0, 0, 0], [1, 0, 0, 0]], dtype=np.uint16)
+        weights_0 = np.array([[1.0, 0.0, 0.0, 0.0]] * 3, dtype=np.float32)
+
+        avatar_in = {
+            "vertices": verts,
+            "faces": faces,
+            "vertex_colors": np.full((3, 3), 0.8, dtype=np.float32),
+            "bone_names": ["hips", "head"],
+            "bone_parents": [-1, 0],
+            "bone_positions": np.stack([m_root[:3, 3], m_child_world[:3, 3]], axis=0),
+            "local_translations": np.array([[0.0, 0.5, 0.0], [0.2, 0.3, 0.0]], dtype=np.float32),
+            "local_rotations": np.stack([q_rot, np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32)], axis=0),
+            "local_scales": np.stack([s_vec, np.ones(3, dtype=np.float32)], axis=0),
+            "local_bind_matrices": np.stack([m_root, m_child_local], axis=0),
+            "joints_0": joints_0,
+            "weights_0": weights_0,
+            "inverse_bind_matrices": np.stack([ibm_root, ibm_child], axis=0),
+            "morph_targets": {},
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p1 = Path(tmp) / "bind_rot.vrm"
+            avatar_nodes.export_vrm_avatar_file(p1, avatar_in)
+            gltf1 = _read_glb_json(p1)
+            np.testing.assert_allclose(gltf1["nodes"][1]["rotation"], q_rot, atol=1e-5)
+            np.testing.assert_allclose(gltf1["nodes"][1]["scale"], s_vec, atol=1e-5)
+
+            loaded = avatar_nodes.load_vrm_or_glb_avatar(p1)
+            self.assertIsNotNone(loaded)
+            np.testing.assert_allclose(loaded["local_rotations"][0], q_rot, atol=1e-5)
+            np.testing.assert_allclose(loaded["local_scales"][0], s_vec, atol=1e-5)
+
+            # Verify M_world @ IBM == I at bind pose
+            _, _, _, bind_mats = avatar_nodes._resolve_bind_trs_and_matrices(
+                loaded, 2, loaded["local_translations"]
+            )
+            w_mats, _ = avatar_nodes._compute_fk_world_matrices(loaded["bone_parents"], bind_mats)
+            for b_i in range(2):
+                np.testing.assert_allclose(
+                    w_mats[b_i] @ loaded["inverse_bind_matrices"][b_i],
+                    np.eye(4, dtype=np.float32),
+                    atol=1e-4,
+                )
+
+            # Evaluate in bind pose -> vertices must match rest pose exactly
+            posed_rest = avatar_nodes.evaluate_avatar_pose_and_physics(loaded)
+            np.testing.assert_allclose(posed_rest["vertices"], verts, atol=1e-4)
+
+            # Save again and ensure rotation/scale survive second round-trip
+            p2 = Path(tmp) / "bind_rot_rt.vrm"
+            avatar_nodes.export_vrm_avatar_file(p2, loaded)
+            gltf2 = _read_glb_json(p2)
+            np.testing.assert_allclose(gltf2["nodes"][1]["rotation"], q_rot, atol=1e-5)
+            np.testing.assert_allclose(gltf2["nodes"][1]["scale"], s_vec, atol=1e-5)
+
+    def test_h31_topological_fk_child_before_parent_and_cycle_guard(self):
+        # Child (index 0: 'head') appears BEFORE its parent (index 1: 'hips')
+        verts = np.array([[0.0, 1.0, 0.0], [1.0, 1.0, 0.0], [0.0, 2.0, 0.0]], dtype=np.float32)
+        faces = np.array([[0, 1, 2]], dtype=np.int32)
+        avatar_unordered = {
+            "vertices": verts,
+            "faces": faces,
+            "vertex_colors": np.full((3, 3), 0.7, dtype=np.float32),
+            "bone_names": ["head", "hips"],
+            "bone_parents": [1, -1],
+            "bone_positions": np.array([[0.0, 1.0, 0.0], [0.0, 0.0, 0.0]], dtype=np.float32),
+            "local_translations": np.array([[0.0, 1.0, 0.0], [0.0, 0.0, 0.0]], dtype=np.float32),
+            "joints_0": np.zeros((3, 4), dtype=np.uint16),
+            "weights_0": np.tile(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), (3, 1)),
+            "inverse_bind_matrices": np.array(
+                [
+                    [[1, 0, 0, 0], [0, 1, 0, -1], [0, 0, 1, 0], [0, 0, 0, 1]],
+                    np.eye(4, dtype=np.float32),
+                ],
+                dtype=np.float32,
+            ),
+        }
+        posed = avatar_nodes.evaluate_avatar_pose_and_physics(
+            avatar_unordered,
+            bone_rotations_deg={"hips": [0.0, 0.0, 90.0]},
+            root_translation=[1.0, 0.0, 0.0],
+        )
+        # Rotating hips +90 deg around Z sends head local [0, 1, 0] -> [-1, 0, 0], plus root [1, 0, 0] -> [0, 0, 0]
+        np.testing.assert_allclose(posed["world_bone_positions"][1], [1.0, 0.0, 0.0], atol=1e-4)
+        np.testing.assert_allclose(posed["world_bone_positions"][0], [0.0, 0.0, 0.0], atol=1e-4)
+
+        # Cycle guard: cyclic bone_parents=[1, 0] must terminate cleanly without hanging
+        avatar_cycle = {**avatar_unordered, "bone_parents": [1, 0]}
+        posed_cycle = avatar_nodes.evaluate_avatar_pose_and_physics(avatar_cycle)
+        self.assertEqual(posed_cycle["world_bone_positions"].shape, (2, 3))
+
+    def test_h32_hair_extras_persisted_and_no_spring_joint_duplication_on_roundtrip(self):
+        mesh = _make_humanoid_dummy_mesh()
+        rigged = avatar_nodes.auto_rig_humanoid_mesh(mesh)
+        char_img = Image.new("RGB", (64, 64), (160, 90, 210))
+        hair = avatar_nodes.generate_stylized_hair_cards_and_chains(char_img, num_strands=4, segments_per_strand=3)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                mock.patch.object(avatar_nodes, "_get_output_3d_dir", return_value=Path(tmp)),
+                mock.patch.object(three_d_nodes, "_get_output_3d_dir", return_value=Path(tmp)),
+            ):
+                assembler = avatar_nodes.ZiggartVRMAssembler()
+                av_data, vrm_p1, _ = assembler.assemble_vrm(
+                    rigged_mesh=rigged,
+                    hair_data=hair,
+                    export_extension="vrm",
+                    filename_prefix="rt_test",
+                )
+                g1 = _read_glb_json(Path(vrm_p1))
+                self.assertEqual(g1["extras"]["hair_vertex_start"], av_data["hair_vertex_start"])
+                self.assertEqual(g1["extras"]["hair_vertex_count"], av_data["hair_vertex_count"])
+
+                loaded = avatar_nodes.load_vrm_or_glb_avatar(vrm_p1)
+                self.assertEqual(loaded["hair_vertex_start"], av_data["hair_vertex_start"])
+                self.assertEqual(loaded["hair_vertex_count"], av_data["hair_vertex_count"])
+
+                vrm_p2 = Path(tmp) / "rt_test_2.vrm"
+                avatar_nodes.export_vrm_avatar_file(vrm_p2, loaded)
+                g2 = _read_glb_json(vrm_p2)
+                self.assertEqual(len(g2["skins"][0]["joints"]), len(g1["skins"][0]["joints"]))
+                self.assertEqual(len(g2["nodes"]), len(g1["nodes"]))
+                ibm_acc1 = g1["accessors"][g1["skins"][0]["inverseBindMatrices"]]["count"]
+                ibm_acc2 = g2["accessors"][g2["skins"][0]["inverseBindMatrices"]]["count"]
+                self.assertEqual(ibm_acc2, ibm_acc1)
+
+    def test_m3_auth_fail_closed_and_streaming_413(self):
+        import asyncio
+
+        # 1. Fallback auth rejects empty remote ""
+        fake_req_empty = types.SimpleNamespace(remote="", headers={})
+        with mock.patch.dict(sys.modules, {f"{PACKAGE}.ziggart.core.http_auth": None, "ziggart.core.http_auth": None}):
+            if avatar_nodes.web is not None:
+                resp = avatar_nodes._require_avatar_route_auth(fake_req_empty)
+                self.assertIsNotNone(resp)
+                self.assertEqual(resp.status, 403)
+            else:
+                fake_web = types.SimpleNamespace(
+                    json_response=lambda payload, status=200: types.SimpleNamespace(payload=payload, status=status)
+                )
+                with mock.patch.object(avatar_nodes, "web", fake_web):
+                    resp = avatar_nodes._require_avatar_route_auth(fake_req_empty)
+                    self.assertEqual(resp.status, 403)
+
+        # 2. Streaming payload cap blocks chunked >4MB transfer via request.content.read(_STUDIO_MAX_PAYLOAD_BYTES + 1)
+        routes_reg = {}
+
+        class FakeRoutes:
+            def post(self, path):
+                def dec(fn):
+                    routes_reg[("POST", path)] = fn
+                    return fn
+                return dec
+
+            def get(self, path):
+                def dec(fn):
+                    routes_reg[("GET", path)] = fn
+                    return fn
+                return dec
+
+        fake_ps = types.SimpleNamespace(instance=types.SimpleNamespace(routes=FakeRoutes()))
+        fake_web = types.SimpleNamespace(
+            json_response=lambda payload, status=200: types.SimpleNamespace(payload=payload, status=status),
+            Response=lambda status=200, text="": types.SimpleNamespace(status=status, text=text),
+            FileResponse=lambda path="": types.SimpleNamespace(path=path),
+        )
+        with mock.patch.dict(
+            sys.modules,
+            {"server": types.SimpleNamespace(PromptServer=fake_ps), "aiohttp": types.SimpleNamespace(web=fake_web)},
+        ):
+            mod_http = load_module("avatar_nodes_http_test", "avatar_nodes.py")
+
+        handler = routes_reg[("POST", "/ziggart/avatar/sync_capture")]
+        read_calls = []
+
+        class FakeContent:
+            async def read(self, n):
+                read_calls.append(n)
+                return b"x" * (mod_http._STUDIO_MAX_PAYLOAD_BYTES + 1)
+
+        class FakeRequest:
+            remote = "127.0.0.1"
+            headers = {}
+            content_length = None  # Simulate chunked transfer
+            content = FakeContent()
+
+            async def read(self):
+                raise AssertionError("request.read() must not be called for unbounded streaming")
+
+        resp = asyncio.run(handler(FakeRequest()))
+        self.assertEqual(resp.status, 413)
+        self.assertEqual(read_calls, [mod_http._STUDIO_MAX_PAYLOAD_BYTES + 1])
+
+    def test_m31_m33_studio_overrides_normal_xform_plain_hair_and_assembler_remapping(self):
+        # 1. ZiggartVRMPoseAndMocapStudio: explicit webcam_pose_json honored in Pose Preset mode,
+        #    Live Webcam multi-frame batching, and t_sec = f_idx / fps.
+        mesh = _make_humanoid_dummy_mesh()
+        rigged = avatar_nodes.auto_rig_humanoid_mesh(mesh)
+        studio = avatar_nodes.ZiggartVRMPoseAndMocapStudio()
+        captured_calls = []
+        orig_eval = avatar_nodes.evaluate_avatar_pose_and_physics
+
+        def spy_eval(*args, **kwargs):
+            captured_calls.append((kwargs.get("bone_rotations_deg"), kwargs.get("expression_weights"), kwargs.get("time_sec")))
+            return orig_eval(*args, **kwargs)
+
+        with mock.patch.object(avatar_nodes, "evaluate_avatar_pose_and_physics", side_effect=spy_eval):
+            rgb, _, _, _, _, _ = studio.execute_studio(
+                studio_mode="Pose Preset / Manual Sliders",
+                pose_preset="T-Pose (Canonical)",
+                resolution=128,
+                avatar_data=rigged,
+                webcam_pose_json=json.dumps({"rotations": {"head": [15.0, -10.0, 5.0]}, "expressions": {"aa": 0.75}}),
+            )
+            self.assertEqual(tuple(rgb.shape), (1, 128, 128, 3))
+            self.assertEqual(captured_calls[-1][0]["head"], [15.0, -10.0, 5.0])
+            self.assertEqual(captured_calls[-1][1]["aa"], 0.75)
+
+            captured_calls.clear()
+            mocap_seq = {
+                "fps": 20.0,
+                "bone_rotations_deg": [{"head": [1.0, 0.0, 0.0]}, {"head": [2.0, 0.0, 0.0]}, {"head": [3.0, 0.0, 0.0]}],
+                "root_translations": [[0.0, 0.0, 0.0]] * 3,
+            }
+            rgb_live, _, _, _, _, _ = studio.execute_studio(
+                studio_mode="Live Webcam Mocap Capture (Browser Studio)",
+                resolution=128,
+                avatar_data=rigged,
+                mocap_data=mocap_seq,
+            )
+            self.assertEqual(tuple(rgb_live.shape), (3, 128, 128, 3))
+            self.assertAlmostEqual(captured_calls[1][2], 1.0 / 20.0, places=5)
+            self.assertAlmostEqual(captured_calls[2][2], 2.0 / 20.0, places=5)
+
+        # 2. load_vrm_or_glb_avatar: inverse-transpose normals on non-uniform scale & no synthetic rig overwrite
+        with tempfile.TemporaryDirectory() as tmp:
+            # Build a minimal unskinned GLB with non-uniform scale node [2, 1, 1] and JOINTS_0/WEIGHTS_0 (no skins)
+            v = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
+            n = np.full((3, 3), [1.0 / np.sqrt(2.0), 1.0 / np.sqrt(2.0), 0.0], dtype=np.float32)
+            idx = np.array([0, 1, 2], dtype=np.uint32)
+            j_raw = np.full((3, 4), 19, dtype=np.uint16)
+            w_raw = np.tile(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), (3, 1))
+            blob = v.tobytes() + n.tobytes() + idx.tobytes() + j_raw.tobytes() + w_raw.tobytes()
+            off_n = v.nbytes
+            off_i = off_n + n.nbytes
+            off_j = off_i + idx.nbytes
+            off_w = off_j + j_raw.nbytes
+            gltf_unskinned = {
+                "asset": {"version": "2.0"},
+                "scene": 0,
+                "scenes": [{"nodes": [0]}],
+                "nodes": [{"name": "ScaledMesh", "mesh": 0, "scale": [2.0, 1.0, 1.0]}],
+                "meshes": [{
+                    "primitives": [{
+                        "attributes": {"POSITION": 0, "NORMAL": 1, "JOINTS_0": 3, "WEIGHTS_0": 4},
+                        "indices": 2,
+                    }]
+                }],
+                "buffers": [{"byteLength": len(blob)}],
+                "bufferViews": [
+                    {"buffer": 0, "byteOffset": 0, "byteLength": v.nbytes},
+                    {"buffer": 0, "byteOffset": off_n, "byteLength": n.nbytes},
+                    {"buffer": 0, "byteOffset": off_i, "byteLength": idx.nbytes},
+                    {"buffer": 0, "byteOffset": off_j, "byteLength": j_raw.nbytes},
+                    {"buffer": 0, "byteOffset": off_w, "byteLength": w_raw.nbytes},
+                ],
+                "accessors": [
+                    {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"},
+                    {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3"},
+                    {"bufferView": 2, "componentType": 5125, "count": 3, "type": "SCALAR"},
+                    {"bufferView": 3, "componentType": 5123, "count": 3, "type": "VEC4"},
+                    {"bufferView": 4, "componentType": 5126, "count": 3, "type": "VEC4"},
+                ],
+            }
+            jb = json.dumps(gltf_unskinned).encode("utf-8")
+            jb += b" " * ((4 - len(jb) % 4) % 4)
+            glb_p = Path(tmp) / "scaled_unskinned.glb"
+            glb_p.write_bytes(
+                struct.pack("<4sII", b"glTF", 2, 12 + 8 + len(jb) + 8 + len(blob))
+                + struct.pack("<I4s", len(jb), b"JSON") + jb
+                + struct.pack("<I4s", len(blob), b"BIN\x00") + blob
+            )
+            loaded_plain = avatar_nodes.load_vrm_or_glb_avatar(glb_p, auto_rig_if_unskinned=False)
+            expected_n = np.array([0.5, 1.0, 0.0], dtype=np.float32)
+            expected_n /= np.linalg.norm(expected_n)
+            np.testing.assert_allclose(loaded_plain["normals"][0], expected_n, atol=1e-4)
+
+            loaded_u = avatar_nodes.load_vrm_or_glb_avatar(glb_p)
+            # Synthetic rig joints_0 must NOT be overwritten by all-19 primitive JOINTS_0
+            self.assertFalse(np.all(loaded_u["joints_0"][:, 0] == 19))
+
+            # 3. Plain hair .glb loaded in ZiggartVRMAssembler must NOT trigger auto_rig_humanoid_mesh
+            plain_hair_glb = Path(tmp) / "plain_hair.glb"
+            three_d_nodes.export_mesh_file(
+                plain_hair_glb,
+                np.array([[0.0, 0.6, 0.0], [0.1, 0.6, 0.0], [0.05, 0.5, 0.0]], dtype=np.float32),
+                np.array([[0, 1, 2]], dtype=np.int32),
+                np.full((3, 4), [0.4, 0.2, 0.8, 1.0], dtype=np.float32),  # RGBA vertex_colors
+            )
+            with (
+                mock.patch.object(avatar_nodes, "_get_output_3d_dir", return_value=Path(tmp)),
+                mock.patch.object(three_d_nodes, "_get_output_3d_dir", return_value=Path(tmp)),
+                mock.patch.object(avatar_nodes, "auto_rig_humanoid_mesh", side_effect=AssertionError("Should not auto-rig plain hair")),
+            ):
+                asm = avatar_nodes.ZiggartVRMAssembler()
+                av_rgba, out_vrm, _ = asm.assemble_vrm(
+                    rigged_mesh=rigged,
+                    hair_glb_path=str(plain_hair_glb),
+                    filename_prefix="plain_hair_test",
+                )
+                self.assertEqual(av_rgba["vertex_colors"].shape[1], 3)
+                self.assertTrue(Path(out_vrm).is_file())
+
+            # 4. Attachment joints_0 remapped against base_spring_skin_idx
+            att_pre = {
+                "vertices": np.array([[0.0, 0.6, 0.0], [0.05, 0.5, 0.0], [0.1, 0.4, 0.0]], dtype=np.float32),
+                "faces": np.array([[0, 1, 2]], dtype=np.int32),
+                "vertex_colors": np.full((3, 4), 0.5, dtype=np.float32),
+                "joints_0": np.array([[0, 1, 0, 0]] * 3, dtype=np.uint16),
+                "weights_0": np.array([[0.6, 0.4, 0.0, 0.0]] * 3, dtype=np.float32),
+                "spring_chains": [
+                    {"name": "strand_a", "parent_bone": "head", "joints": [[0.0, 0.6, 0.0], [0.0, 0.4, 0.0]]}
+                ],
+            }
+            with (
+                mock.patch.object(avatar_nodes, "_get_output_3d_dir", return_value=Path(tmp)),
+                mock.patch.object(three_d_nodes, "_get_output_3d_dir", return_value=Path(tmp)),
+            ):
+                av_remap, _, _ = avatar_nodes.ZiggartVRMAssembler().assemble_vrm(
+                    rigged_mesh=rigged,
+                    hair_data=att_pre,
+                    filename_prefix="remap_test",
+                )
+                self.assertTrue(np.all(av_remap["joints_0"][-3:, 0] == 25))
+                self.assertTrue(np.all(av_remap["joints_0"][-3:, 1] == 26))
+
+            # 5. export_vrm_avatar_file skeleton root_bone_nodes[0] and out-of-bounds p_idx guard
+            av_oob = {
+                "vertices": np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32),
+                "faces": np.array([[0, 1, 2]], dtype=np.int32),
+                "vertex_colors": None,
+                "bone_names": ["child_b", "hips"],
+                "bone_parents": [99, -1],
+                "bone_positions": np.zeros((2, 3), dtype=np.float32),
+                "local_translations": np.zeros((2, 3), dtype=np.float32),
+                "joints_0": np.zeros((3, 4), dtype=np.uint16),
+                "weights_0": np.tile(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), (3, 1)),
+                "inverse_bind_matrices": np.broadcast_to(np.eye(4, dtype=np.float32), (2, 4, 4)).copy(),
+            }
+            p_oob = Path(tmp) / "oob.vrm"
+            avatar_nodes.export_vrm_avatar_file(p_oob, av_oob)
+            g_oob = _read_glb_json(p_oob)
+            self.assertEqual(g_oob["skins"][0]["skeleton"], 1)  # root_bone_nodes[0]
+
+            av_zero_bones = {
+                **av_oob,
+                "bone_names": [],
+                "bone_parents": [],
+                "bone_positions": np.zeros((0, 3), dtype=np.float32),
+                "local_translations": np.zeros((0, 3), dtype=np.float32),
+                "inverse_bind_matrices": np.zeros((0, 4, 4), dtype=np.float32),
+            }
+            p_zb = Path(tmp) / "zero_bones.vrm"
+            avatar_nodes.export_vrm_avatar_file(p_zb, av_zero_bones)
+            g_zb = _read_glb_json(p_zb)
+            self.assertNotIn("skins", g_zb)
+
+    def test_l11_cache_empty_status_zero_verts_winding_and_bobblehead(self):
+        # 1. Empty directory status == "empty_or_incomplete"
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_root = Path(tmp) / "empty_cache"
+            fake_hf = types.ModuleType("huggingface_hub")
+            fake_hf.snapshot_download = lambda **kwargs: Path(kwargs["local_dir"]).mkdir(parents=True, exist_ok=True)
+            with (
+                mock.patch.object(avatar_nodes, "get_avatar_models_root", return_value=cache_root),
+                mock.patch.dict(sys.modules, {"huggingface_hub": fake_hf}),
+                mock.patch("subprocess.run"),
+            ):
+                res = avatar_nodes.ensure_avatar_model_cached("hairdeck", auto_download=True)
+                self.assertEqual(res["status"], "empty_or_incomplete")
+
+        # 2. None vertex_colors and 0-vertex mesh guards
+        mesh = _make_humanoid_dummy_mesh()
+        mesh_none_cols = {**mesh, "vertex_colors": None}
+        rigged_none = avatar_nodes.auto_rig_humanoid_mesh(mesh_none_cols)
+        self.assertEqual(rigged_none["vertex_colors"].shape, (len(mesh["vertices"]), 3))
+
+        with self.assertRaises(ValueError):
+            avatar_nodes.auto_rig_humanoid_mesh(
+                {"vertices": np.zeros((0, 3), dtype=np.float32), "faces": np.zeros((0, 3), dtype=np.int32)}
+            )
+
+        empty_avatar = {
+            **rigged_none,
+            "vertices": np.zeros((0, 3), dtype=np.float32),
+            "faces": np.zeros((0, 3), dtype=np.int32),
+            "vertex_colors": None,
+            "joints_0": np.zeros((0, 4), dtype=np.uint16),
+            "weights_0": np.zeros((0, 4), dtype=np.float32),
+        }
+        posed_empty = avatar_nodes.evaluate_avatar_pose_and_physics(empty_avatar)
+        self.assertEqual(len(posed_empty["vertices"]), 0)
+        passes_empty = avatar_nodes.render_avatar_multipass(posed_empty, resolution=128)
+        self.assertEqual(passes_empty["rgb"].shape, (128, 128, 3))
+
+        # 3. Mirrored sx < 0 winding reversal on cat_ears and demon_horns
+        for kind in ("cat_ears", "demon_horns"):
+            acc = avatar_nodes.generate_avatar_accessory_mesh(kind)
+            v = acc["vertices"]
+            f = acc["faces"]
+            # Check outward orientation of first 3 side triangles of left vs right half
+            for start_tri in (0, len(f) // 2):
+                half_faces = f[start_tri : start_tri + 3]
+                center = v[half_faces].mean(axis=(0, 1))
+                for tri in half_faces:
+                    e1 = v[tri[1]] - v[tri[0]]
+                    e2 = v[tri[2]] - v[tri[0]]
+                    tri_n = np.cross(e1, e2)
+                    tri_c = v[tri].mean(axis=0)
+                    self.assertGreater(float(np.dot(tri_n, tri_c - center)), 0.0)
+
+        # 4. Bobblehead Chibi physics preset produces distinct hair sway
+        char_img = Image.new("RGB", (64, 64), (160, 90, 210))
+        hair = avatar_nodes.generate_stylized_hair_cards_and_chains(char_img, num_strands=4, segments_per_strand=3)
+        av_hair = {
+            **rigged_none,
+            "vertices": np.vstack([rigged_none["vertices"], hair["vertices"]]),
+            "faces": np.vstack([rigged_none["faces"], hair["faces"] + len(rigged_none["vertices"])]),
+            "vertex_colors": np.vstack([rigged_none["vertex_colors"], hair["vertex_colors"]]),
+            "joints_0": np.vstack([rigged_none["joints_0"], np.full((len(hair["vertices"]), 4), 5, dtype=np.uint16)]),
+            "weights_0": np.vstack([rigged_none["weights_0"], np.tile(np.array([1, 0, 0, 0], dtype=np.float32), (len(hair["vertices"]), 1))]),
+            "hair_vertex_start": len(rigged_none["vertices"]),
+            "hair_vertex_count": len(hair["vertices"]),
+        }
+        st_norm = avatar_nodes.evaluate_avatar_pose_and_physics(av_hair, physics_preset="Normal", time_sec=0.2)
+        st_bobb = avatar_nodes.evaluate_avatar_pose_and_physics(av_hair, physics_preset="Bobblehead Chibi", time_sec=0.2)
+        self.assertGreater(float(np.max(np.abs(st_bobb["vertices"] - st_norm["vertices"]))), 1e-4)
 
 
 if __name__ == "__main__":

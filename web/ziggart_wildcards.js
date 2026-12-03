@@ -14,19 +14,71 @@ const WILDCARD_PREVIEW_NODES = new Set([
 
 function findNodeByAnyId(graph, rawId) {
     if (!graph || rawId === undefined || rawId === null) return null;
-    const key = String(rawId);
-    const direct = graph._nodes_by_id?.[key] || graph.getNodeById?.(+key);
-    if (direct) return direct;
-    const nodes = graph._nodes || [];
-    for (const n of nodes) {
-        if (n && String(n.id) === key) return n;
-        const sg = n?.subgraph;
-        if (sg) {
-            const subHit = findNodeByAnyId(sg, rawId);
-            if (subHit) return subHit;
+    const strId = String(rawId);
+    if (!strId.includes(":")) {
+        const direct =
+            graph._nodes_by_id?.[strId] ||
+            graph.getNodeById?.(Number.isFinite(+strId) ? +strId : strId);
+        if (direct) return direct;
+        const nodes = graph._nodes || [];
+        for (const n of nodes) {
+            if (n && String(n.id) === strId) return n;
         }
+        return null;
+    }
+    const [head, ...rest] = strId.split(":");
+    const subId = rest.join(":");
+    const nodes = graph._nodes || [];
+    const parent =
+        graph._nodes_by_id?.[head] ||
+        graph.getNodeById?.(Number.isFinite(+head) ? +head : head) ||
+        nodes.find((n) => n && String(n.id) === head);
+    if (parent?.subgraph) {
+        return findNodeByAnyId(parent.subgraph, subId);
     }
     return null;
+}
+
+function setWidgetValueWithEvents(widget, value, inputElValue = value) {
+    if (!widget) return;
+    widget.value = value;
+    if (widget.inputEl) {
+        widget.inputEl.value = inputElValue;
+        try {
+            widget.inputEl.dispatchEvent(new Event("input", { bubbles: true }));
+            widget.inputEl.dispatchEvent(new Event("change", { bubbles: true }));
+        } catch (_e) {
+            // Ignore in non-DOM test environments
+        }
+    }
+    app.graph?.setDirtyCanvas?.(true, true);
+}
+
+function getThemeColors() {
+    const fallback = {
+        bg: "#161820",
+        border: "#34394c",
+        grid: "#252938",
+        fg: "#f0f4ff",
+    };
+    try {
+        if (typeof document === "undefined" || !document.documentElement || typeof getComputedStyle !== "function") {
+            return fallback;
+        }
+        const cs = getComputedStyle(document.documentElement);
+        const readVar = (name, fb) => {
+            const v = cs.getPropertyValue(name)?.trim();
+            return v || fb;
+        };
+        return {
+            bg: readVar("--comfy-input-bg", fallback.bg),
+            border: readVar("--border-color", fallback.border),
+            grid: readVar("--comfy-menu-bg", fallback.grid),
+            fg: readVar("--fg-color", fallback.fg),
+        };
+    } catch (_e) {
+        return fallback;
+    }
 }
 
 // Listen for backend WebSocket feedback when Queue is clicked or a node finishes executing
@@ -34,14 +86,12 @@ api.addEventListener("ziggart-node-feedback", (event) => {
     const detail = event.detail;
     if (!detail || detail.node_id === undefined) return;
     const node = findNodeByAnyId(app.graph, detail.node_id);
-    if (!node || !Array.isArray(node.widgets)) return;
+    if (!node || !WILDCARD_PREVIEW_NODES.has(node.comfyClass || node.type)) return;
+    if (!Array.isArray(node.widgets)) return;
 
     const w = node.widgets.find((widget) => widget.name === detail.widget_name);
     if (w) {
-        w.value = detail.value;
-        if (w.inputEl) {
-            w.inputEl.value = detail.value;
-        }
+        setWidgetValueWithEvents(w, detail.value);
         app.graph?.setDirtyCanvas?.(true, true);
     }
 });
@@ -143,10 +193,116 @@ app.registerExtension({
                     const ny1 = clamp(Math.min(y1, y2 - 0.04), 0.0, 0.96);
                     const nx2 = clamp(Math.max(x2, nx1 + 0.04), 0.04, 1.0);
                     const ny2 = clamp(Math.max(y2, ny1 + 0.04), 0.04, 1.0);
-                    if (getW(p + "x1")) getW(p + "x1").value = nx1;
-                    if (getW(p + "y1")) getW(p + "y1").value = ny1;
-                    if (getW(p + "x2")) getW(p + "x2").value = nx2;
-                    if (getW(p + "y2")) getW(p + "y2").value = ny2;
+                    setWidgetValueWithEvents(getW(p + "x1"), nx1);
+                    setWidgetValueWithEvents(getW(p + "y1"), ny1);
+                    setWidgetValueWithEvents(getW(p + "x2"), nx2);
+                    setWidgetValueWithEvents(getW(p + "y2"), ny2);
+                };
+
+                let domCanvasEl = null;
+                const renderSpatialCanvas = (ctx, ox, oy, cw, ch) => {
+                    const theme = getThemeColors();
+                    ctx.save();
+                    ctx.fillStyle = theme.bg;
+                    ctx.strokeStyle = theme.border;
+                    ctx.lineWidth = 1;
+                    ctx.fillRect(ox, oy, cw, ch);
+                    ctx.strokeRect(ox, oy, cw, ch);
+
+                    // Subtle grid
+                    ctx.strokeStyle = theme.grid;
+                    for (let i = 1; i < 4; i++) {
+                        ctx.beginPath();
+                        ctx.moveTo(ox + (cw * i) / 4, oy);
+                        ctx.lineTo(ox + (cw * i) / 4, oy + ch);
+                        ctx.stroke();
+                        ctx.beginPath();
+                        ctx.moveTo(ox, oy + (ch * i) / 4);
+                        ctx.lineTo(ox + cw, oy + (ch * i) / 4);
+                        ctx.stroke();
+                    }
+
+                    const count = Math.max(1, Math.min(4, parseInt(getW("active_regions")?.value ?? 2, 10)));
+                    for (let i = 1; i <= count; i++) {
+                        const b = getRegionBox(i);
+                        const col = colors[(i - 1) % colors.length];
+                        const rx = ox + b.x1 * cw;
+                        const ry = oy + b.y1 * ch;
+                        const rw = Math.max(8, (b.x2 - b.x1) * cw);
+                        const rh = Math.max(8, (b.y2 - b.y1) * ch);
+
+                        ctx.fillStyle = col.fill;
+                        ctx.fillRect(rx, ry, rw, rh);
+                        ctx.strokeStyle = col.stroke;
+                        ctx.lineWidth = 2;
+                        ctx.strokeRect(rx, ry, rw, rh);
+
+                        // Bottom-right resize handle
+                        ctx.fillStyle = col.stroke;
+                        ctx.fillRect(rx + rw - 7, ry + rh - 7, 7, 7);
+
+                        ctx.fillStyle = theme.fg;
+                        ctx.font = "11px sans-serif";
+                        ctx.fillText(`#${i} ${b.label}`, rx + 5, ry + 14);
+                    }
+                    ctx.restore();
+                };
+
+                const redrawDomCanvas = () => {
+                    if (!domCanvasEl) return;
+                    const ctx = domCanvasEl.getContext("2d");
+                    if (!ctx) return;
+                    ctx.clearRect(0, 0, domCanvasEl.width, domCanvasEl.height);
+                    renderSpatialCanvas(ctx, 0, 0, domCanvasEl.width, domCanvasEl.height);
+                };
+
+                const handleSpatialPointer = (eventType, mx, my, cw, ch, buttons) => {
+                    const count = Math.max(1, Math.min(4, parseInt(getW("active_regions")?.value ?? 2, 10)));
+                    if (eventType === "pointerdown") {
+                        for (let i = count; i >= 1; i--) {
+                            const b = getRegionBox(i);
+                            if (mx >= b.x1 && mx <= b.x2 && my >= b.y1 && my <= b.y2) {
+                                const nearCorner =
+                                    Math.abs(mx - b.x2) * cw <= 12 && Math.abs(my - b.y2) * ch <= 12;
+                                activeDrag = {
+                                    idx: i,
+                                    mode: nearCorner ? "resize" : "move",
+                                    startX: mx,
+                                    startY: my,
+                                    orig: [b.x1, b.y1, b.x2, b.y2],
+                                };
+                                return true;
+                            }
+                        }
+                    } else if (eventType === "pointermove" && activeDrag) {
+                        if (buttons !== undefined && buttons === 0) {
+                            activeDrag = null;
+                            return false;
+                        }
+                        if (presetWidget && presetWidget.value !== "Custom (Use Sliders / Canvas)") {
+                            setWidgetValueWithEvents(presetWidget, "Custom (Use Sliders / Canvas)");
+                        }
+                        const dx = mx - activeDrag.startX;
+                        const dy = my - activeDrag.startY;
+                        const [ox1, oy1, ox2, oy2] = activeDrag.orig;
+                        if (activeDrag.mode === "resize") {
+                            setRegionBox(activeDrag.idx, ox1, oy1, ox2 + dx, oy2 + dy);
+                        } else {
+                            const w = ox2 - ox1;
+                            const h = oy2 - oy1;
+                            const nx1 = Math.max(0.0, Math.min(1.0 - w, ox1 + dx));
+                            const ny1 = Math.max(0.0, Math.min(1.0 - h, oy1 + dy));
+                            setRegionBox(activeDrag.idx, nx1, ny1, nx1 + w, ny1 + h);
+                        }
+                        redrawDomCanvas();
+                        app.graph?.setDirtyCanvas?.(true, true);
+                        return true;
+                    } else if (eventType === "pointerup" && activeDrag) {
+                        activeDrag = null;
+                        redrawDomCanvas();
+                        return true;
+                    }
+                    return false;
                 };
 
                 const presetWidget = getW("layout_preset");
@@ -159,16 +315,17 @@ app.registerExtension({
                         if (Array.isArray(specs) && specs.length > 0) {
                             isApplyingPreset = true;
                             try {
-                                if (getW("active_regions")) getW("active_regions").value = specs.length;
+                                setWidgetValueWithEvents(getW("active_regions"), specs.length);
                                 specs.forEach((reg, idx) => {
                                     const p = `r${idx + 1}_`;
-                                    if (getW(p + "label")) getW(p + "label").value = reg.label;
-                                    if (getW(p + "weight")) getW(p + "weight").value = reg.weight;
+                                    setWidgetValueWithEvents(getW(p + "label"), reg.label);
+                                    setWidgetValueWithEvents(getW(p + "weight"), reg.weight);
                                     setRegionBox(idx + 1, reg.x1, reg.y1, reg.x2, reg.y2);
                                 });
                             } finally {
                                 isApplyingPreset = false;
                             }
+                            redrawDomCanvas();
                             app.graph?.setDirtyCanvas?.(true, true);
                         }
                     };
@@ -183,18 +340,25 @@ app.registerExtension({
                         rw.callback = function () {
                             if (origRwCb) origRwCb.apply(this, arguments);
                             if (!isApplyingPreset && presetWidget && presetWidget.value !== "Custom (Use Sliders / Canvas)") {
-                                presetWidget.value = "Custom (Use Sliders / Canvas)";
-                                if (presetWidget.inputEl) {
-                                    presetWidget.inputEl.value = presetWidget.value;
-                                }
+                                setWidgetValueWithEvents(presetWidget, "Custom (Use Sliders / Canvas)");
                             }
+                            redrawDomCanvas();
                         };
                     }
+                }
+                const activeRegionsW = getW("active_regions");
+                if (activeRegionsW) {
+                    const origArCb = activeRegionsW.callback;
+                    activeRegionsW.callback = function () {
+                        if (origArCb) origArCb.apply(this, arguments);
+                        redrawDomCanvas();
+                    };
                 }
 
                 const onWindowPointerUp = () => {
                     if (activeDrag) {
                         activeDrag = null;
+                        redrawDomCanvas();
                         app.graph?.setDirtyCanvas?.(true, true);
                     }
                 };
@@ -219,107 +383,63 @@ app.registerExtension({
                         const ox = pad;
                         const oy = y + 6;
                         this._rect = { ox, oy, cw, ch };
-
-                        ctx.save();
-                        ctx.fillStyle = "#161820";
-                        ctx.strokeStyle = "#34394c";
-                        ctx.lineWidth = 1;
-                        ctx.fillRect(ox, oy, cw, ch);
-                        ctx.strokeRect(ox, oy, cw, ch);
-
-                        // Subtle grid
-                        ctx.strokeStyle = "#252938";
-                        for (let i = 1; i < 4; i++) {
-                            ctx.beginPath();
-                            ctx.moveTo(ox + (cw * i) / 4, oy);
-                            ctx.lineTo(ox + (cw * i) / 4, oy + ch);
-                            ctx.stroke();
-                            ctx.beginPath();
-                            ctx.moveTo(ox, oy + (ch * i) / 4);
-                            ctx.lineTo(ox + cw, oy + (ch * i) / 4);
-                            ctx.stroke();
-                        }
-
-                        const count = Math.max(1, Math.min(4, parseInt(getW("active_regions")?.value ?? 2, 10)));
-                        for (let i = 1; i <= count; i++) {
-                            const b = getRegionBox(i);
-                            const col = colors[(i - 1) % colors.length];
-                            const rx = ox + b.x1 * cw;
-                            const ry = oy + b.y1 * ch;
-                            const rw = Math.max(8, (b.x2 - b.x1) * cw);
-                            const rh = Math.max(8, (b.y2 - b.y1) * ch);
-
-                            ctx.fillStyle = col.fill;
-                            ctx.fillRect(rx, ry, rw, rh);
-                            ctx.strokeStyle = col.stroke;
-                            ctx.lineWidth = 2;
-                            ctx.strokeRect(rx, ry, rw, rh);
-
-                            // Bottom-right resize handle
-                            ctx.fillStyle = col.stroke;
-                            ctx.fillRect(rx + rw - 7, ry + rh - 7, 7, 7);
-
-                            ctx.fillStyle = "#f0f4ff";
-                            ctx.font = "11px sans-serif";
-                            ctx.fillText(`#${i} ${b.label}`, rx + 5, ry + 14);
-                        }
-                        ctx.restore();
+                        renderSpatialCanvas(ctx, ox, oy, cw, ch);
                     },
                     mouse: function (event, pos, _node) {
                         if (!this._rect) return false;
                         const { ox, oy, cw, ch } = this._rect;
                         const mx = (pos[0] - ox) / cw;
                         const my = (pos[1] - oy) / ch;
-                        const count = Math.max(1, Math.min(4, parseInt(getW("active_regions")?.value ?? 2, 10)));
-
-                        if (event.type === "pointerdown") {
-                            for (let i = count; i >= 1; i--) {
-                                const b = getRegionBox(i);
-                                if (mx >= b.x1 && mx <= b.x2 && my >= b.y1 && my <= b.y2) {
-                                    const nearCorner =
-                                        Math.abs(mx - b.x2) * cw <= 12 && Math.abs(my - b.y2) * ch <= 12;
-                                    activeDrag = {
-                                        idx: i,
-                                        mode: nearCorner ? "resize" : "move",
-                                        startX: mx,
-                                        startY: my,
-                                        orig: [b.x1, b.y1, b.x2, b.y2],
-                                    };
-                                    return true;
-                                }
-                            }
-                        } else if (event.type === "pointermove" && activeDrag) {
-                            if (event.buttons !== undefined && event.buttons === 0) {
-                                activeDrag = null;
-                                return false;
-                            }
-                            if (presetWidget && presetWidget.value !== "Custom (Use Sliders / Canvas)") {
-                                presetWidget.value = "Custom (Use Sliders / Canvas)";
-                            }
-                            const dx = mx - activeDrag.startX;
-                            const dy = my - activeDrag.startY;
-                            const [ox1, oy1, ox2, oy2] = activeDrag.orig;
-                            if (activeDrag.mode === "resize") {
-                                setRegionBox(activeDrag.idx, ox1, oy1, ox2 + dx, oy2 + dy);
-                            } else {
-                                const w = ox2 - ox1;
-                                const h = oy2 - oy1;
-                                const nx1 = Math.max(0.0, Math.min(1.0 - w, ox1 + dx));
-                                const ny1 = Math.max(0.0, Math.min(1.0 - h, oy1 + dy));
-                                setRegionBox(activeDrag.idx, nx1, ny1, nx1 + w, ny1 + h);
-                            }
-                            app.graph?.setDirtyCanvas?.(true, true);
-                            return true;
-                        } else if (event.type === "pointerup" && activeDrag) {
-                            activeDrag = null;
-                            return true;
-                        }
-                        return false;
+                        return handleSpatialPointer(event.type, mx, my, cw, ch, event.buttons);
                     },
                 };
 
                 if (typeof this.addCustomWidget === "function") {
                     this.addCustomWidget(layoutWidget);
+                } else if (typeof this.addDOMWidget === "function") {
+                    domCanvasEl = document.createElement("canvas");
+                    domCanvasEl.width = 320;
+                    domCanvasEl.height = 172;
+                    domCanvasEl.style.width = "100%";
+                    domCanvasEl.style.height = "172px";
+                    domCanvasEl.style.display = "block";
+                    domCanvasEl.style.borderRadius = "6px";
+                    domCanvasEl.style.cursor = "grab";
+                    const toNorm = (e) => {
+                        const rect = domCanvasEl.getBoundingClientRect();
+                        const rw = Math.max(1, rect.width);
+                        const rh = Math.max(1, rect.height);
+                        return [(e.clientX - rect.left) / rw, (e.clientY - rect.top) / rh, rw, rh];
+                    };
+                    domCanvasEl.addEventListener("pointerdown", (e) => {
+                        e.stopPropagation();
+                        try {
+                            domCanvasEl.setPointerCapture?.(e.pointerId);
+                        } catch (_err) {
+                            // Ignore synthetic pointerId errors
+                        }
+                        const [mx, my, rw, rh] = toNorm(e);
+                        handleSpatialPointer("pointerdown", mx, my, rw, rh, e.buttons);
+                    });
+                    domCanvasEl.addEventListener("pointermove", (e) => {
+                        if (!activeDrag) return;
+                        e.stopPropagation();
+                        const [mx, my, rw, rh] = toNorm(e);
+                        handleSpatialPointer("pointermove", mx, my, rw, rh, e.buttons);
+                    });
+                    domCanvasEl.addEventListener("pointerup", (e) => {
+                        e.stopPropagation();
+                        const [mx, my, rw, rh] = toNorm(e);
+                        handleSpatialPointer("pointerup", mx, my, rw, rh, e.buttons);
+                    });
+                    const domW = this.addDOMWidget("ziggart_spatial_canvas", "custom_canvas", domCanvasEl, {
+                        serialize: false,
+                        getMinHeight: () => 180,
+                    });
+                    if (domW) {
+                        domW.serialize = false;
+                    }
+                    requestAnimationFrame(redrawDomCanvas);
                 }
                 return r;
             };
@@ -385,10 +505,7 @@ app.registerExtension({
                         }
                         const maxSafe = BigInt(Number.MAX_SAFE_INTEGER);
                         const nextVal = currentSeedBig <= maxSafe ? Number(currentSeedBig) : currentSeedBig.toString();
-                        seedWidget.value = nextVal;
-                        if (seedWidget.inputEl) {
-                            seedWidget.inputEl.value = currentSeedBig.toString();
-                        }
+                        setWidgetValueWithEvents(seedWidget, nextVal, currentSeedBig.toString());
                     }
                     lastPreGeneratedSeed = currentSeedBig.toString();
                 }
@@ -413,10 +530,7 @@ app.registerExtension({
                         const data = await res.json();
                         if (mySeq !== previewReqSeq) return;
                         if (data.populated_text !== undefined) {
-                            populatedTextWidget.value = data.populated_text;
-                            if (populatedTextWidget.inputEl) {
-                                populatedTextWidget.inputEl.value = data.populated_text;
-                            }
+                            setWidgetValueWithEvents(populatedTextWidget, data.populated_text);
                             app.graph?.setDirtyCanvas?.(true, true);
                         }
                     }
@@ -427,7 +541,7 @@ app.registerExtension({
 
             // Add the "🎲 Pre-Generate Prompt (No Queue)" button widget
             if (typeof this.addWidget === "function" && populatedTextWidget) {
-                this.addWidget(
+                const preGenBtn = this.addWidget(
                     "button",
                     "🎲 Pre-Generate Prompt (Test Without Queue)",
                     null,
@@ -435,6 +549,9 @@ app.registerExtension({
                         refreshPopulatedPreview(true);
                     }
                 );
+                if (preGenBtn) {
+                    preGenBtn.serialize = false;
+                }
             }
 
             // Wire 'select_to_add_wildcard' to append into wildcard_text on selection
@@ -445,11 +562,11 @@ app.registerExtension({
                     if (origCallback) origCallback.apply(this, arguments);
                     if (value && value !== WILDCARD_PLACEHOLDER && value !== NONE_OPTION) {
                         const current = (wildcardTextWidget.value || "").trim();
-                        wildcardTextWidget.value = current ? `${current}, ${value}` : value;
-                        if (wildcardTextWidget.inputEl) {
-                            wildcardTextWidget.inputEl.value = wildcardTextWidget.value;
-                        }
-                        selectWcWidget.value = WILDCARD_PLACEHOLDER;
+                        setWidgetValueWithEvents(
+                            wildcardTextWidget,
+                            current ? `${current}, ${value}` : value
+                        );
+                        setWidgetValueWithEvents(selectWcWidget, WILDCARD_PLACEHOLDER);
                         refreshPopulatedPreview(false);
                     }
                 };
@@ -467,12 +584,14 @@ app.registerExtension({
                     "select_style_camera_light",
                     "select_mixed_other",
                 ];
+                let isResettingPillar = false;
                 for (const pName of pillarNames) {
                     const pw = this.widgets?.find((w) => w.name === pName);
                     if (!pw) continue;
                     const origPillarCb = pw.callback;
                     pw.callback = function (value) {
                         if (origPillarCb) origPillarCb.apply(this, arguments);
+                        if (isResettingPillar) return;
                         if (
                             combineWidget &&
                             combineWidget.value === false &&
@@ -481,11 +600,16 @@ app.registerExtension({
                             value !== WILDCARD_PLACEHOLDER
                         ) {
                             const current = (wildcardTextWidget.value || "").trim();
-                            wildcardTextWidget.value = current ? `${current}, ${value}` : value;
-                            if (wildcardTextWidget.inputEl) {
-                                wildcardTextWidget.inputEl.value = wildcardTextWidget.value;
+                            setWidgetValueWithEvents(
+                                wildcardTextWidget,
+                                current ? `${current}, ${value}` : value
+                            );
+                            isResettingPillar = true;
+                            try {
+                                setWidgetValueWithEvents(pw, NONE_OPTION);
+                            } finally {
+                                isResettingPillar = false;
                             }
-                            pw.value = NONE_OPTION;
                         }
                         refreshPopulatedPreview(false);
                     };
@@ -502,11 +626,11 @@ app.registerExtension({
                         const stem = value.replace(/\.(safetensors|pt|ckpt|bin)$/i, "");
                         const tag = `<lora:${stem}:1.0:1.0>`;
                         const current = (wildcardTextWidget.value || "").trim();
-                        wildcardTextWidget.value = current ? `${current} ${tag}` : tag;
-                        if (wildcardTextWidget.inputEl) {
-                            wildcardTextWidget.inputEl.value = wildcardTextWidget.value;
-                        }
-                        selectLoraWidget.value = LORA_PLACEHOLDER;
+                        setWidgetValueWithEvents(
+                            wildcardTextWidget,
+                            current ? `${current} ${tag}` : tag
+                        );
+                        setWidgetValueWithEvents(selectLoraWidget, LORA_PLACEHOLDER);
                     }
                 };
             }

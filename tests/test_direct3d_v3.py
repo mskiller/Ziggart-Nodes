@@ -2,6 +2,7 @@ import importlib.util
 import json
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from pathlib import Path
@@ -11,6 +12,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from PIL import Image
 from safetensors.torch import save_file as safetensors_save_file
 
 
@@ -769,6 +771,388 @@ class ComfyNodeAndDownloaderTests(unittest.TestCase):
         out_dec = d3d.forward_with_cached_windows(model, x, None, [], t, cond, (None, None))
         self.assertTrue(torch.all(out_dec <= 1.0))
         self.assertTrue(torch.all(out_dec >= -1.0))
+
+
+class BugFixRegressionTests(unittest.TestCase):
+    def test_c1_voxelize_mesh_triton_validates_contig_dtype_and_slices_faces(self):
+        verts, faces = _make_unit_cube_mesh(0.4)
+        # Pad faces with extra out-of-range indices beyond num_triangles=12 to verify slicing
+        extra_faces = torch.cat([faces, torch.tensor([[999, 999, 999]], dtype=torch.int32)], dim=0)
+
+        captured = {}
+
+        class FakeKernel:
+            def __getitem__(self, grid):
+                captured["grid"] = grid
+                return lambda *args, **kwargs: captured.update({"args": args, "kwargs": kwargs})
+
+        with (
+            mock.patch.object(d3d, "TRITON_AVAILABLE", True),
+            mock.patch.object(d3d, "_voxelize_sat_kernel", FakeKernel(), create=True),
+        ):
+            # Non-contiguous voxel rejected
+            non_contig = torch.zeros((16, 16, 16), dtype=torch.uint8).transpose(0, 2)
+            with self.assertRaises(AssertionError):
+                d3d.voxelize_mesh_triton(verts, faces, non_contig, len(faces), dim=16)
+
+            # Invalid dtype rejected
+            bad_dtype = torch.zeros(16**3, dtype=torch.float32)
+            with self.assertRaises(AssertionError):
+                d3d.voxelize_mesh_triton(verts, faces, bad_dtype, len(faces), dim=16)
+
+            # Valid bool voxel succeeds and slices extra_faces[:12] without hitting index 999
+            good_vox = torch.zeros(16**3, dtype=torch.bool)
+            d3d.voxelize_mesh_triton(verts, extra_faces, good_vox, len(faces), dim=16)
+            self.assertEqual(captured["kwargs"]["dim"], 16)
+            self.assertGreater(captured["grid"][0], 0)
+
+        # Verify kernel source uses 64-bit indexing and uint8 store
+        src = (ROOT / "direct3d_v3_backend.py").read_text(encoding="utf-8")
+        self.assertIn("i.to(tl.int64) * (dim * dim) + j.to(tl.int64) * dim + k.to(tl.int64)", src)
+        self.assertIn("tl.full([], 1, tl.uint8)", src)
+
+    def test_c2_run_direct3d_v3_pipeline_stages_eval_inference_mode_and_frees_conds(self):
+        import gc
+        import weakref
+
+        state = {
+            "encoder_training": None,
+            "encoder_infer_mode": None,
+            "cond_requires_grad": None,
+            "cond_freed_before_paint": None,
+            "pix_freed_before_paint": None,
+        }
+        refs = {}
+
+        class TrackedTensor:
+            def __init__(self, t):
+                self.t = t
+
+        class FakeEncoder(nn.Module):
+            def __init__(self, **kwargs):
+                super().__init__()
+                self.lin = nn.Linear(4, 4)
+
+            def forward(self, pix, img_sz):
+                state["encoder_training"] = self.training
+                state["encoder_infer_mode"] = torch.is_inference_mode_enabled()
+                out = self.lin(torch.ones((1, 4), dtype=pix.dtype))
+                state["cond_requires_grad"] = out.requires_grad
+                refs["cond"] = weakref.ref(out)
+                return out
+
+        class FakeBgRemover:
+            def __init__(self, **kwargs):
+                pass
+
+            def __call__(self, img, dev):
+                return img.convert("RGBA")
+
+        class FakeSparseDiT(nn.Module):
+            def __init__(self, **kwargs):
+                super().__init__()
+                self.w = nn.Parameter(torch.ones(4, 4))
+
+        class FakePaintPipe:
+            @classmethod
+            def from_pretrained(cls, repo_id, **kwargs):
+                gc.collect()
+                state["cond_freed_before_paint"] = (refs["cond"]() is None)
+                state["pix_freed_before_paint"] = (refs["pix"]() is None)
+                return cls()
+
+            def __call__(self, mesh, image):
+                return mesh
+
+        def fake_prepare_image(rgba):
+            t = torch.ones((1, 3, 16, 16), dtype=torch.float32)
+            refs["pix"] = weakref.ref(t)
+            return t
+
+        fake_d3d_pkg = _fake_direct3d_modules(
+            calc_window_fn=lambda idx, ws, sh: None,
+            voxelize_fn=lambda v, f, dim=512, patch_size=8: torch.zeros((2, 4), dtype=torch.int32),
+            sparse_dit_cls=FakeSparseDiT,
+        )
+        img_mod = types.ModuleType("direct3d.utils.image")
+        img_mod.BackgroundRemover = FakeBgRemover
+        img_mod.prepare_image = fake_prepare_image
+        enc_mod = types.ModuleType("direct3d.models.image_encoder")
+        enc_mod.DINOv3FeatureExtractor = FakeEncoder
+        mc_mod = types.ModuleType("direct3d.utils.sparse_mc")
+        mc_mod.sparse_mc_infer = lambda sdf, idx, r, ps, mc_threshold=0.0: (
+            torch.tensor([[0.0, 0.0, 0.0], [0.2, 0.0, 0.0], [0.0, 0.2, 0.0]], dtype=torch.float32),
+            torch.tensor([[0, 1, 2]], dtype=torch.int32),
+        )
+        fake_d3d_pkg["direct3d.utils.image"] = img_mod
+        fake_d3d_pkg["direct3d.models.image_encoder"] = enc_mod
+        fake_d3d_pkg["direct3d.utils.sparse_mc"] = mc_mod
+
+        hy3d_pkg = types.ModuleType("hy3dgen")
+        texgen_mod = types.ModuleType("hy3dgen.texgen")
+        texgen_mod.Hunyuan3DPaintPipeline = FakePaintPipe
+        fake_d3d_pkg["hy3dgen"] = hy3d_pkg
+        fake_d3d_pkg["hy3dgen.texgen"] = texgen_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            model_dir = Path(tmp) / "d3dv3"
+            st_dir = model_dir / "shape_transformers_512"
+            st_dir.mkdir(parents=True)
+            (model_dir / "model_index.json").write_text(
+                json.dumps({"shape_transformers_512": "shape_transformers_512"}), encoding="utf-8"
+            )
+            (st_dir / "config.json").write_text(
+                json.dumps({"image_size": 16, "denoiser": {"patch_size": 4}, "sampling": {"steps": 1}}),
+                encoding="utf-8",
+            )
+            safetensors_save_file({"w": torch.ones((4, 4), dtype=torch.float16)}, str(st_dir / "model.safetensors"))
+
+            out_glb = Path(tmp) / "out.glb"
+            coarse_v = np.array([[0.0, 0.0, 0.0], [0.4, 0.0, 0.0], [0.0, 0.4, 0.0]], dtype=np.float32)
+            coarse_f = np.array([[0, 1, 2]], dtype=np.int32)
+            img = Image.new("RGBA", (16, 16), (128, 64, 32, 255))
+
+            with (
+                mock.patch.dict(sys.modules, fake_d3d_pkg),
+                mock.patch.object(
+                    d3d,
+                    "sample_x0_advanced",
+                    side_effect=lambda *a, **kw: torch.zeros((2, 64), dtype=torch.float32),
+                ),
+                mock.patch.object(torch.cuda, "is_available", return_value=False),
+            ):
+                d3d._run_direct3d_v3_pipeline_stages(
+                    view_images={"front": img},
+                    coarse_vertices=coarse_v,
+                    coarse_faces=coarse_f,
+                    coarse_colors=None,
+                    device=torch.device("cpu"),
+                    res=512,
+                    active_stages=(512,),
+                    variant="fp16",
+                    use_triton_int8=False,
+                    dequant_to_fp16=False,
+                    steps=1,
+                    guidance_scale=1.0,
+                    guidance_method="cfg",
+                    skip_guidance_last_steps=0,
+                    speed_mode="lossless",
+                    multiview_speed="fast",
+                    max_tokens=1000,
+                    fit_large_meshes=True,
+                    sharp_edges=False,
+                    target_faces=0,
+                    color_transfer="hunyuan3d_paint",
+                    seed=1,
+                    custom_model_path=str(model_dir),
+                    image_encoder_override="fake/dino",
+                    hf_token="",
+                    auto_download_weights=False,
+                    output_mesh_path=out_glb,
+                    Ziggart3DError=RuntimeError,
+                    _ensure_backend_installed=lambda *a, **kw: True,
+                    _extract_trimesh_arrays=lambda m: {
+                        "vertices": np.asarray(m.vertices, dtype=np.float32),
+                        "faces": np.asarray(m.faces, dtype=np.int32),
+                        "vertex_colors": np.full((len(m.vertices), 3), 0.5, dtype=np.float32),
+                        "normals": np.zeros_like(m.vertices, dtype=np.float32),
+                    },
+                    _runtime_pip_allowed=lambda: False,
+                    compute_vertex_normals=lambda v, f: np.zeros_like(v, dtype=np.float32),
+                    export_mesh_file=lambda *a, **kw: None,
+                    remove_background_fallback=lambda im: im.convert("RGBA"),
+                    shim_status={"flash_attn": "sdpa_shim"},
+                )
+
+            self.assertFalse(state["encoder_training"])
+            self.assertTrue(state["encoder_infer_mode"])
+            self.assertFalse(state["cond_requires_grad"])
+            self.assertTrue(state["cond_freed_before_paint"])
+            self.assertTrue(state["pix_freed_before_paint"])
+
+    def test_c3_module_imports_cleanly_without_torch_and_sample_uses_inference_mode(self):
+        # 1. Verify module imports even if torch is unavailable
+        with mock.patch.dict(sys.modules, {"torch": None, "torch.nn": None, "torch.nn.functional": None}):
+            spec = importlib.util.spec_from_file_location("ziggart_d3dv3_notorch", ROOT / "direct3d_v3_backend.py")
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            self.assertIsNone(mod.torch)
+            self.assertTrue(callable(mod.sample_x0_advanced))
+
+        # 2. Verify sample_x0_advanced runs under torch.inference_mode()
+        infer_states = []
+
+        class TinyModel(nn.Module):
+            patch_size = 2
+            in_channels = 1
+            out_channels = 1
+            window_size = 2
+            shift_window = 1
+
+        def spy_forward(model, x, index, layout, t, cond, win_cache):
+            infer_states.append(torch.is_inference_mode_enabled())
+            return torch.zeros_like(x)
+
+        with (
+            mock.patch.dict(sys.modules, _fake_direct3d_modules(calc_window_fn=lambda *a: None)),
+            mock.patch.object(d3d, "forward_with_cached_windows", side_effect=spy_forward),
+        ):
+            d3d.sample_x0_advanced(
+                TinyModel(),
+                torch.zeros((4, 4), dtype=torch.int32),
+                {"front": torch.zeros((1, 2, 4), dtype=torch.float32)},
+                torch.Generator().manual_seed(0),
+                patch_size=2,
+                steps=2,
+                guidance_scale=1.0,
+            )
+        self.assertTrue(infer_states and all(infer_states))
+
+    def test_h27_sparse_dc_infer_sharp_crease_moves_away_from_p_mean(self):
+        patch_size = 8
+        voxel_size = 32
+        grid_patches = voxel_size // patch_size
+        pi = torch.arange(grid_patches, dtype=torch.int32)
+        gx, gy, gz = torch.meshgrid(pi, pi, pi, indexing="ij")
+        latent_index = torch.stack([gx.reshape(-1), gy.reshape(-1), gz.reshape(-1)], dim=-1)
+
+        local = torch.arange(patch_size, dtype=torch.int32)
+        lx, ly, lz = torch.meshgrid(local, local, local, indexing="ij")
+        local_offsets = torch.stack([lx.reshape(-1), ly.reshape(-1), lz.reshape(-1)], dim=-1)
+        vox_coords = (latent_index[:, None, :] * patch_size + local_offsets[None, :, :]).float()
+
+        # Box SDF centered at 15.0 with half-extent 6.5 -> sharp 90-degree crease at x=21.5, y=21.5
+        sdf = (vox_coords - 15.0).abs().amax(dim=-1) - 6.5
+        verts, _ = d3d.sparse_dc_infer(sdf, latent_index, voxel_size=voxel_size, patch_size=patch_size, mc_threshold=0.0)
+
+        # Convert back to voxel coordinates and locate crease cells at (21, 21, z in [11..19])
+        v_vox = (verts + 0.5) * float(voxel_size - 1)
+        crease_mask = (v_vox[:, 0] >= 21.0) & (v_vox[:, 0] <= 22.0) & (v_vox[:, 1] >= 21.0) & (v_vox[:, 1] <= 22.0)
+        self.assertTrue(crease_mask.any())
+        crease_v = v_vox[crease_mask]
+        # Pure p_mean would sit at 21.25; multi-plane QEF moves strictly > 21.25 toward 21.5
+        self.assertTrue((crease_v[:, 0] > 21.28).all().item(), f"Expected x > 21.28, got {crease_v[:, 0]}")
+        self.assertTrue((crease_v[:, 1] > 21.28).all().item(), f"Expected y > 21.28, got {crease_v[:, 1]}")
+
+    def test_m29_patch_normals_scale_variant_meta_and_pure_torch_subdiv(self):
+        # 1. compute_patch_normals handles 0 patches & respects scale
+        verts, faces = _make_unit_cube_mesh(0.5)
+        empty_coords = torch.zeros((0, 4), dtype=torch.int32)
+        empty_out = d3d.compute_patch_normals(verts, faces, empty_coords, resolution=64, patch_size=8, scale=0.5)
+        self.assertEqual(tuple(empty_out.shape), (0, 3))
+
+        # Place a flat triangle facing +Z on z=+0.5 with centroid (0, 0, 0.5) and bbox [-0.5, 0.5]^3
+        tri_v = torch.tensor(
+            [[-0.5, -0.25, 0.5], [0.5, -0.25, 0.5], [0.0, 0.5, 0.5], [0.0, -0.5, -0.5]],
+            dtype=torch.float32,
+        )
+        tri_f = torch.tensor([[0, 1, 2]], dtype=torch.int32)
+        # With scale=0.5, centroid z = 0.475 * 0.5 = 0.2375 -> normalized [0,1] = 0.7375 -> patch 5 in 8x8x8 grid
+        # Patch (4, 4, 5) has radial dir pointing (+, +, +) whereas face normal is purely (0, 0, 1)
+        coords = torch.tensor([[0, 4, 4, 5]], dtype=torch.int32)
+        n_scaled = d3d.compute_patch_normals(tri_v, tri_f, coords, resolution=64, patch_size=8, scale=0.5)
+        self.assertGreater(float(n_scaled[0, 2].item()), 0.99)
+
+        # 2. find_existing_direct3d_v3_dir matches variant metadata (int8 vs fp16)
+        with tempfile.TemporaryDirectory() as tmp:
+            fp16_root = Path(tmp) / "fp16_cache"
+            int8_root = Path(tmp) / "int8_cache"
+            for root_dir, is_int8 in ((fp16_root, False), (int8_root, True)):
+                st_dir = root_dir / "shape_transformers_1024"
+                st_dir.mkdir(parents=True)
+                (root_dir / "model_index.json").write_text("{}", encoding="utf-8")
+                (st_dir / "config.json").write_text("{}", encoding="utf-8")
+                if is_int8:
+                    safetensors_save_file(
+                        {"proj.weight.q8": torch.zeros((32, 64), dtype=torch.int8)},
+                        str(st_dir / "model.safetensors"),
+                        metadata={"format": "direct3d-v3-w8g32"},
+                    )
+                else:
+                    safetensors_save_file(
+                        {"proj.weight": torch.zeros((32, 64), dtype=torch.float16)},
+                        str(st_dir / "model.safetensors"),
+                    )
+
+            # Requesting int8 should reject fp16_root
+            with mock.patch.object(d3d, "get_direct3d_v3_root", return_value=fp16_root):
+                self.assertIsNone(d3d.find_existing_direct3d_v3_dir("int8", (1024,)))
+                self.assertEqual(d3d.find_existing_direct3d_v3_dir("fp16", (1024,)), fp16_root)
+
+            # Requesting fp16 should reject int8_root
+            with mock.patch.object(d3d, "get_direct3d_v3_root", return_value=int8_root):
+                self.assertIsNone(d3d.find_existing_direct3d_v3_dir("fp16", (1024,)))
+                self.assertEqual(d3d.find_existing_direct3d_v3_dir("int8", (1024,)), int8_root)
+
+        # 3. load_direct3d_v3_denoiser preserves integer buffers and asserts zero remaining meta tensors
+        class TinyBufModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.proj = nn.Linear(32, 16)
+                self.register_buffer("step_idx", torch.arange(4, dtype=torch.int64))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "fp16.safetensors"
+            safetensors_save_file(
+                {
+                    "proj.weight": torch.ones((16, 32), dtype=torch.float32),
+                    "proj.bias": torch.zeros(16, dtype=torch.float32),
+                    "step_idx": torch.arange(4, dtype=torch.int64),
+                },
+                str(ckpt),
+            )
+            with mock.patch.dict(sys.modules, _fake_direct3d_modules(sparse_dit_cls=TinyBufModel)):
+                loaded = d3d.load_direct3d_v3_denoiser(ckpt, {}, dtype=torch.float16)
+                self.assertEqual(loaded.proj.weight.dtype, torch.float16)
+                self.assertEqual(loaded.step_idx.dtype, torch.int64)
+
+            # Missing non-quantized param leaves meta tensor -> AssertionError
+            ckpt_incomplete = Path(tmp) / "incomplete_w8.safetensors"
+            safetensors_save_file(
+                {
+                    "proj.weight.q8": torch.zeros((16, 32), dtype=torch.int8),
+                    "proj.weight.s": torch.ones((16, 1), dtype=torch.float32),
+                },
+                str(ckpt_incomplete),
+                metadata={"format": "direct3d-v3-w8g32", "group": "32"},
+            )
+            with mock.patch.dict(sys.modules, _fake_direct3d_modules(sparse_dit_cls=TinyBufModel)):
+                with self.assertRaises(AssertionError):
+                    d3d.load_direct3d_v3_denoiser(ckpt_incomplete, {}, dtype=torch.float16, dequant_to_fp16=False)
+
+        # 4. voxelize_mesh_pure_torch invokes _subdivide_large_triangles
+        vox = torch.zeros(128**3, dtype=torch.bool)
+        with mock.patch.object(d3d, "_subdivide_large_triangles", wraps=d3d._subdivide_large_triangles) as m_sub:
+            d3d.voxelize_mesh_pure_torch(verts, faces, vox, len(faces), dim=128)
+            self.assertEqual(m_sub.call_count, 1)
+            self.assertGreater(int(vox.sum().item()), 0)
+
+    def test_l10_scoped_shims_thread_lock_and_token_kwargs(self):
+        def fn_with_token(a, token=None):
+            return token
+
+        def fn_without_token(a):
+            return a
+
+        self.assertEqual(d3d._token_kwargs(fn_with_token, "hf_secret"), {"token": "hf_secret"})
+        self.assertEqual(d3d._token_kwargs(fn_without_token, "hf_secret"), {})
+
+        errors = []
+
+        def worker():
+            try:
+                with d3d.scoped_direct3d_v3_shims() as st:
+                    self.assertIn("flash_attn", st)
+            except Exception as exc:
+                errors.append(exc)
+
+        with mock.patch.dict(sys.modules, {"flash_attn": None}):
+            threads = [threading.Thread(target=worker) for _ in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        self.assertEqual(errors, [])
 
 
 if __name__ == "__main__":

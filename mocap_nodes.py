@@ -70,6 +70,25 @@ except ImportError:
 
 MOCAP_MODEL_FOLDER = "ziggart_mocap"
 
+
+def _record_mocap_manifest(
+    node_class: str,
+    *,
+    artifacts: list[dict[str, Any]] | None = None,
+    metrics: dict[str, Any] | None = None,
+) -> None:
+    try:
+        from .ziggart.core.manifests import record_manifest  # type: ignore[import-not-found]
+    except ImportError:
+        try:
+            from ziggart.core.manifests import record_manifest  # type: ignore[import-not-found]
+        except ImportError:
+            return
+    try:
+        record_manifest(node_class, artifacts=artifacts, metrics=metrics)
+    except Exception:
+        pass
+
 MOCAP_MODEL_REGISTRY: dict[str, dict[str, Any]] = {
     "motius_flowhmr_base": {
         "repo_id": "ZeyuLing/Motius-FlowHMR-Base",
@@ -330,6 +349,105 @@ def rotation_matrix_to_euler_angles_zyx(R: np.ndarray) -> tuple[float, float, fl
     )
 
 
+def euler_zyx_deg_to_rotation_matrix(pitch_deg: float, yaw_deg: float, roll_deg: float) -> np.ndarray:
+    """Converts intrinsic (pitch, yaw, roll) Euler angles in degrees to a 3x3 rotation matrix (Rz @ Ry @ Rx)."""
+    rx = math.radians(float(pitch_deg))
+    ry = math.radians(float(yaw_deg))
+    rz = math.radians(float(roll_deg))
+    cx, sx = math.cos(rx), math.sin(rx)
+    cy, sy = math.cos(ry), math.sin(ry)
+    cz, sz = math.cos(rz), math.sin(rz)
+    mx = np.array([[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]], dtype=np.float32)
+    my = np.array([[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]], dtype=np.float32)
+    mz = np.array([[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+    return (mz @ my @ mx).astype(np.float32)
+
+
+def rotation_matrix_to_quaternion(R: np.ndarray) -> np.ndarray:
+    """Converts a 3x3 rotation matrix to a unit quaternion `[x, y, z, w]` (glTF 2.0 order)."""
+    m = np.asarray(R, dtype=np.float64)
+    trace = m[0, 0] + m[1, 1] + m[2, 2]
+    if trace > 0.0:
+        s = 2.0 * math.sqrt(max(trace + 1.0, 1e-12))
+        w = 0.25 * s
+        x = (m[2, 1] - m[1, 2]) / s
+        y = (m[0, 2] - m[2, 0]) / s
+        z = (m[1, 0] - m[0, 1]) / s
+    elif m[0, 0] > m[1, 1] and m[0, 0] > m[2, 2]:
+        s = 2.0 * math.sqrt(max(1.0 + m[0, 0] - m[1, 1] - m[2, 2], 1e-12))
+        w = (m[2, 1] - m[1, 2]) / s
+        x = 0.25 * s
+        y = (m[0, 1] + m[1, 0]) / s
+        z = (m[0, 2] + m[2, 0]) / s
+    elif m[1, 1] > m[2, 2]:
+        s = 2.0 * math.sqrt(max(1.0 + m[1, 1] - m[0, 0] - m[2, 2], 1e-12))
+        w = (m[0, 2] - m[2, 0]) / s
+        x = (m[0, 1] + m[1, 0]) / s
+        y = 0.25 * s
+        z = (m[1, 2] + m[2, 1]) / s
+    else:
+        s = 2.0 * math.sqrt(max(1.0 + m[2, 2] - m[0, 0] - m[1, 1], 1e-12))
+        w = (m[1, 0] - m[0, 1]) / s
+        x = (m[0, 2] + m[2, 0]) / s
+        y = (m[1, 2] + m[2, 1]) / s
+        z = 0.25 * s
+    q = np.array([x, y, z, w], dtype=np.float32)
+    n = float(np.linalg.norm(q))
+    return (q / n) if n > 1e-8 else np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32)
+
+
+def quaternion_to_rotation_matrix(q: np.ndarray) -> np.ndarray:
+    """Converts a unit quaternion `[x, y, z, w]` to a 3x3 rotation matrix."""
+    q_arr = np.asarray(q, dtype=np.float64)
+    n = float(np.linalg.norm(q_arr))
+    if n > 1e-8:
+        q_arr = q_arr / n
+    else:
+        return np.eye(3, dtype=np.float32)
+    x, y, z, w = q_arr
+    xx, yy, zz = x * x, y * y, z * z
+    xy, xz, yz = x * y, x * z, y * z
+    wx, wy, wz = w * x, w * y, w * z
+    return np.array(
+        [
+            [1.0 - 2.0 * (yy + zz), 2.0 * (xy - wz), 2.0 * (xz + wy)],
+            [2.0 * (xy + wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz - wx)],
+            [2.0 * (xz - wy), 2.0 * (yz + wx), 1.0 - 2.0 * (xx + yy)],
+        ],
+        dtype=np.float32,
+    )
+
+
+def slerp_quaternion(q0: np.ndarray, q1: np.ndarray, t: float) -> np.ndarray:
+    """Shortest-path Spherical Linear Interpolation (SLERP) between unit quaternions `[x, y, z, w]`."""
+    a = np.asarray(q0, dtype=np.float64)
+    b = np.asarray(q1, dtype=np.float64)
+    na = float(np.linalg.norm(a))
+    nb = float(np.linalg.norm(b))
+    a = a / na if na > 1e-8 else np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+    b = b / nb if nb > 1e-8 else np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+
+    dot = float(np.dot(a, b))
+    if dot < 0.0:
+        b = -b
+        dot = -dot
+    dot = min(1.0, max(-1.0, dot))
+
+    alpha = float(np.clip(t, 0.0, 1.0))
+    if dot > 0.9995:
+        res = (1.0 - alpha) * a + alpha * b
+    else:
+        theta_0 = math.acos(dot)
+        sin_theta_0 = math.sin(theta_0)
+        theta = theta_0 * alpha
+        sin_theta = math.sin(theta)
+        s0 = math.cos(theta) - dot * sin_theta / sin_theta_0
+        s1 = sin_theta / sin_theta_0
+        res = s0 * a + s1 * b
+    n_res = float(np.linalg.norm(res))
+    return (res / n_res).astype(np.float32) if n_res > 1e-8 else np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32)
+
+
 def retarget_smplh_to_vrm(
     smplh_poses: np.ndarray,
     root_translations: np.ndarray | None = None,
@@ -342,7 +460,7 @@ def retarget_smplh_to_vrm(
     """
     Retargets SMPL-H motion data (T, 52, 3) + optional root translation (T, 3)
     into standard Ziggart VRM 25-bone animations with physical ground contact snapping
-    and temporal smoothing.
+    and temporal unit-quaternion SLERP smoothing.
     """
     poses = np.asarray(smplh_poses, dtype=np.float32)
     if poses.ndim == 2:
@@ -351,12 +469,16 @@ def retarget_smplh_to_vrm(
     if num_joints < 22 or vec_len != 3:
         raise ValueError(f"Expected SMPL-H poses with shape (T, >=22, 3), got {poses.shape}")
 
-    if root_translations is not None:
-        trans = np.asarray(root_translations, dtype=np.float32).copy()
-        if trans.ndim == 1:
-            trans = trans[None, :]
-    else:
-        trans = np.zeros((num_frames, 3), dtype=np.float32)
+    trans = np.zeros((num_frames, 3), dtype=np.float32)
+    if root_translations is not None and num_frames > 0:
+        raw_t = np.asarray(root_translations, dtype=np.float32)
+        if raw_t.ndim == 1 and raw_t.size >= 3:
+            raw_t = raw_t[:3].reshape(1, 3)
+        if raw_t.ndim == 2 and raw_t.shape[0] > 0 and raw_t.shape[1] >= 3:
+            n_copy = min(num_frames, raw_t.shape[0])
+            trans[:n_copy] = raw_t[:n_copy, :3]
+            if n_copy < num_frames:
+                trans[n_copy:] = raw_t[n_copy - 1, :3]
 
     # 1. Ground Contact Snapping
     # SMPL coordinate system: Y is up (or inverted depending on camera).
@@ -373,9 +495,11 @@ def retarget_smplh_to_vrm(
     elif root_motion_mode == "Horizontal Root Only":
         trans[:, 1] = 0.0
 
-    # 3. Retarget Each Frame's 52 SMPL-H Joints to VRM Bones
+    # 3. Retarget Each Frame's 52 SMPL-H Joints to VRM Bones with SLERP temporal smoothing
     frames_bone_rotations: list[dict[str, list[float]]] = []
-    prev_rotations: dict[str, list[float]] = {}
+    prev_quats: dict[str, np.ndarray] = {}
+    smooth_val = float(np.clip(smoothing_factor, 0.0, 0.95))
+    alpha = float(np.clip(1.0 - smooth_val, 0.05, 1.0))
 
     for f_idx in range(num_frames):
         current_frame_rots: dict[str, list[float]] = {}
@@ -384,31 +508,15 @@ def retarget_smplh_to_vrm(
                 continue
             rvec = poses[f_idx, smpl_idx]
             R = axis_angle_to_rotation_matrix(rvec)
+            q = rotation_matrix_to_quaternion(R)
 
-            # Coordinate Frame Alignment from SMPL-H to VRM canonical space:
-            # Mirror arm roll/pitch symmetry across left and right sides
-            pitch, yaw, roll = rotation_matrix_to_euler_angles_zyx(R)
+            if smooth_val > 0.0 and vrm_name in prev_quats:
+                q = slerp_quaternion(prev_quats[vrm_name], q, alpha)
 
-            if "right" in vrm_name.lower():
-                # Symmetry inversion for right side relative to VRM canonical T-Pose
-                pitch = pitch
-                yaw = -yaw
-                roll = -roll
-
-            rot = [float(pitch), float(yaw), float(roll)]
-
-            # 4. Temporal Exponential Moving Average (EMA) Smoothing
-            if smoothing_factor > 0.0 and vrm_name in prev_rotations:
-                alpha = float(np.clip(1.0 - smoothing_factor, 0.05, 1.0))
-                p_rot = prev_rotations[vrm_name]
-                rot = [
-                    float(alpha * rot[0] + (1.0 - alpha) * p_rot[0]),
-                    float(alpha * rot[1] + (1.0 - alpha) * p_rot[1]),
-                    float(alpha * rot[2] + (1.0 - alpha) * p_rot[2]),
-                ]
-
-            current_frame_rots[vrm_name] = rot
-            prev_rotations[vrm_name] = rot
+            prev_quats[vrm_name] = q
+            R_out = quaternion_to_rotation_matrix(q)
+            pitch, yaw, roll = rotation_matrix_to_euler_angles_zyx(R_out)
+            current_frame_rots[vrm_name] = [float(pitch), float(yaw), float(roll)]
 
         frames_bone_rotations.append(current_frame_rots)
 
@@ -442,17 +550,38 @@ def run_flowhmr_motion_extraction(
     Supports physical flow matching with fallback to high-fidelity optical motion
     recovery when GPU weights are offloaded.
     """
+    is_static_cam = "static" in camera_mode.lower()
+
     if isinstance(video_frames_rgb, list):
+        if len(video_frames_rgb) == 0:
+            return {
+                "smplh_poses": np.zeros((0, 52, 3), dtype=np.float32),
+                "root_trans": np.zeros((0, 3), dtype=np.float32),
+                "is_static_camera": is_static_cam,
+                "flow_steps": int(flow_steps),
+                "sampling_guidance": float(sampling_guidance),
+                "backend_used": "procedural_optical_baseline",
+            }
         frames = np.stack(video_frames_rgb, axis=0)
     else:
         frames = np.asarray(video_frames_rgb)
 
-    if frames.ndim == 3:
+    if frames.ndim == 2:
+        frames = frames[None, ..., None]
+    elif frames.ndim == 3:
         frames = frames[None, ...]
-    num_frames, height, width, channels = frames.shape
+    if frames.ndim != 4 or frames.shape[0] == 0 or frames.size == 0:
+        return {
+            "smplh_poses": np.zeros((0, 52, 3), dtype=np.float32),
+            "root_trans": np.zeros((0, 3), dtype=np.float32),
+            "is_static_camera": is_static_cam,
+            "flow_steps": int(flow_steps),
+            "sampling_guidance": float(sampling_guidance),
+            "backend_used": "procedural_optical_baseline",
+        }
 
-    # Determine camera behavior: static camera skips VGGT-Omega, cutting compute & VRAM
-    is_static_cam = "static" in camera_mode.lower()
+    frames = np.nan_to_num(frames.astype(np.float32), nan=0.0, posinf=1.0, neginf=0.0)
+    num_frames, height, width, channels = frames.shape
 
     # Preallocate SMPL-H 52-joint array: (T, 52, 3)
     smplh_poses = np.zeros((num_frames, 52, 3), dtype=np.float32)
@@ -462,10 +591,15 @@ def run_flowhmr_motion_extraction(
     max_frame_val = float(np.max(frames)) if frames.size else 1.0
     scale_denom = 255.0 if max_frame_val > 1.5 else 1.0
     eff_fps = max(1.0, float(fps))
-    gray_frames = [
-        np.dot(frames[i, ..., :3], [0.2989, 0.5870, 0.1140]).astype(np.float32)
-        for i in range(num_frames)
-    ]
+    if channels == 1:
+        gray_frames = [frames[i, ..., 0].astype(np.float32) for i in range(num_frames)]
+    elif channels == 2:
+        gray_frames = [frames[i, ..., :2].mean(axis=-1).astype(np.float32) for i in range(num_frames)]
+    else:
+        gray_frames = [
+            np.dot(frames[i, ..., :3], [0.2989, 0.5870, 0.1140]).astype(np.float32)
+            for i in range(num_frames)
+        ]
 
     for t in range(num_frames):
         cur_gray = gray_frames[t]
@@ -745,9 +879,9 @@ class ZiggartFlowHMRModelLoader:
         repo = custom_repo_id.strip() or MOCAP_MODEL_REGISTRY[key]["repo_id"]
 
         if auto_download_weights:
-            cached_res = download_mocap_model(key, repo)
+            cached_res = download_mocap_model(key, custom_repo_id)
         else:
-            cached, target_dir, manifest = is_mocap_model_cached(key, repo)
+            cached, target_dir, manifest = is_mocap_model_cached(key, custom_repo_id)
             cached_res = {"status": "cached" if cached else "missing", "target_dir": str(target_dir), "manifest": manifest}
 
         dev = "cuda" if (device == "cuda" or (device == "auto" and torch and torch.cuda.is_available())) else "cpu"
@@ -811,8 +945,12 @@ class ZiggartFlowHMRWebcamCapture:
         target_fps: int = 30,
         resolution: int = 512,
     ) -> tuple[Any, int, float]:
-        num_frames = int(duration_seconds * target_fps)
+        eff_target_fps = max(1, int(target_fps))
+        num_frames = max(1, int(round(float(duration_seconds) * eff_target_fps)))
         frames_list: list[np.ndarray] = []
+        captured_from_cam = False
+        first_frame_t: float | None = None
+        last_frame_t: float | None = None
 
         cap = None
         try:
@@ -824,13 +962,33 @@ class ZiggartFlowHMRWebcamCapture:
                 cap.release()
                 cap = cv2.VideoCapture(idx_int)
             if cap.isOpened():
-                for _ in range(num_frames):
+                if hasattr(cv2, "CAP_PROP_FPS"):
+                    try:
+                        cap.set(cv2.CAP_PROP_FPS, eff_target_fps)
+                    except Exception:
+                        pass
+                frame_interval = 1.0 / float(eff_target_fps)
+                retries_left = max(10, num_frames)
+                while len(frames_list) < num_frames:
                     ret, frame = cap.read()
-                    if not ret:
-                        break
+                    if not ret or frame is None:
+                        if retries_left <= 0:
+                            break
+                        retries_left -= 1
+                        continue
+                    now_t = time.perf_counter()
+                    if first_frame_t is None:
+                        first_frame_t = now_t
+                    last_frame_t = now_t
                     rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                     rgb_resized = cv2.resize(rgb, (resolution, resolution), interpolation=cv2.INTER_AREA)
                     frames_list.append(rgb_resized.astype(np.float32) / 255.0)
+                    captured_from_cam = True
+                    if len(frames_list) < num_frames and first_frame_t is not None:
+                        target_t = first_frame_t + len(frames_list) * frame_interval
+                        sleep_dt = target_t - time.perf_counter()
+                        if sleep_dt > 0.001:
+                            time.sleep(sleep_dt)
         except Exception:
             pass
         finally:
@@ -842,13 +1000,20 @@ class ZiggartFlowHMRWebcamCapture:
 
         # Fallback if webcam is not present or in headless test environment:
         if not frames_list:
-            for f in range(num_frames):
+            captured_from_cam = False
+            for _ in range(num_frames):
                 img = Image.new("RGB", (resolution, resolution), (35, 38, 48))
                 frames_list.append(np.asarray(img, dtype=np.float32) / 255.0)
 
+        if captured_from_cam and len(frames_list) > 1 and first_frame_t is not None and last_frame_t is not None:
+            elapsed = max(1e-6, last_frame_t - first_frame_t)
+            out_fps = float(np.clip((len(frames_list) - 1) / elapsed, 1.0, 240.0))
+        else:
+            out_fps = float(eff_target_fps)
+
         batch_arr = np.stack(frames_list, axis=0)
         tensor_out = numpy_batch_to_tensor(batch_arr)
-        return (tensor_out, len(frames_list), float(target_fps))
+        return (tensor_out, len(frames_list), out_fps)
 
 
 class ZiggartFlowHMRVideoExtractor:
@@ -898,14 +1063,17 @@ class ZiggartFlowHMRVideoExtractor:
         fps: float = 30.0,
         smoothing_factor: float = 0.2,
     ) -> tuple[dict[str, Any], Any, str]:
-        # Convert tensor to numpy batch
+        # Convert tensor to numpy batch and sanitize NaN/Inf
         if torch is not None and isinstance(images, torch.Tensor):
             arr = images.detach().cpu().numpy()
         else:
             arr = np.asarray(images)
 
-        if arr.ndim == 3:
+        if arr.ndim == 2:
+            arr = arr[None, ..., None]
+        elif arr.ndim == 3:
             arr = arr[None, ...]
+        arr = np.nan_to_num(arr.astype(np.float32), nan=0.0, posinf=1.0, neginf=0.0)
 
         # Run FlowHMR motion extraction
         cam_mode = "static" if "static" in camera_mode.lower() else "moving"
@@ -928,8 +1096,17 @@ class ZiggartFlowHMRVideoExtractor:
         backend_used = str(raw_res.get("backend_used") or "procedural_optical_baseline")
         vrm_mocap["backend_used"] = backend_used
 
-        # Composite preview frame (first frame + pose outline)
-        preview_frame = arr[0]
+        # Composite preview frame (guard empty batch and normalize grayscale/RGBA to 3-channel RGB)
+        if arr.ndim == 4 and arr.shape[0] > 0:
+            preview_frame = arr[0]
+            if preview_frame.shape[-1] == 1:
+                preview_frame = np.repeat(preview_frame, 3, axis=-1)
+            elif preview_frame.shape[-1] > 3:
+                preview_frame = preview_frame[..., :3]
+        else:
+            p_h = int(arr.shape[1]) if arr.ndim >= 3 and arr.shape[1] > 0 else 64
+            p_w = int(arr.shape[2]) if arr.ndim >= 3 and arr.shape[2] > 0 else 64
+            preview_frame = np.zeros((p_h, p_w, 3), dtype=np.float32)
         preview_tensor = numpy_batch_to_tensor(preview_frame[None, ...])
 
         summary = (
@@ -989,26 +1166,43 @@ class ZiggartMocapRetargetVRM:
         if smooth > 0.0 and isinstance(rotations, list) and len(rotations) > 1:
             alpha = float(np.clip(1.0 - smooth, 0.05, 1.0))
             smoothed_rots: list[dict[str, list[float]]] = []
-            prev_rot: dict[str, list[float]] = {}
+            prev_quats: dict[str, np.ndarray] = {}
             for frame_dict in rotations:
                 if not isinstance(frame_dict, dict):
                     smoothed_rots.append(frame_dict)
                     continue
                 cur_out: dict[str, list[float]] = {}
                 for b_name, rot_vec in frame_dict.items():
-                    vec = [float(rot_vec[0]), float(rot_vec[1]), float(rot_vec[2])]
-                    if b_name in prev_rot:
-                        p = prev_rot[b_name]
-                        vec = [
-                            alpha * vec[0] + (1.0 - alpha) * p[0],
-                            alpha * vec[1] + (1.0 - alpha) * p[1],
-                            alpha * vec[2] + (1.0 - alpha) * p[2],
-                        ]
-                    cur_out[b_name] = vec
-                    prev_rot[b_name] = vec
+                    R = euler_zyx_deg_to_rotation_matrix(float(rot_vec[0]), float(rot_vec[1]), float(rot_vec[2]))
+                    q = rotation_matrix_to_quaternion(R)
+                    if b_name in prev_quats:
+                        q = slerp_quaternion(prev_quats[b_name], q, alpha)
+                    prev_quats[b_name] = q
+                    p, y, r = rotation_matrix_to_euler_angles_zyx(quaternion_to_rotation_matrix(q))
+                    cur_out[b_name] = [float(p), float(y), float(r)]
                 smoothed_rots.append(cur_out)
             cloned["bone_rotations_deg"] = smoothed_rots
             rotations = smoothed_rots
+
+        height_scale = 1.0
+        if isinstance(avatar_data, dict):
+            av_verts = avatar_data.get("vertices")
+            av_bones = avatar_data.get("bone_positions")
+            av_height = 0.0
+            ref_height = 1.52
+            if av_verts is not None and len(av_verts) > 0:
+                v_arr = np.asarray(av_verts, dtype=np.float32)
+                if v_arr.ndim == 2 and v_arr.shape[1] >= 2:
+                    av_height = float(v_arr[:, 1].max() - v_arr[:, 1].min())
+                    ref_height = 1.52
+            elif av_bones is not None and len(av_bones) > 0:
+                b_arr = np.asarray(av_bones, dtype=np.float32)
+                if b_arr.ndim == 2 and b_arr.shape[1] >= 2:
+                    av_height = float(b_arr[:, 1].max() - b_arr[:, 1].min())
+                    ref_height = 1.31
+            if av_height > 1e-4:
+                height_scale = float(np.clip(av_height / ref_height, 0.1, 10.0))
+            cloned["avatar_height_scale"] = height_scale
 
         trans = np.asarray(cloned.get("root_translations", []), dtype=np.float32)
 
@@ -1017,6 +1211,8 @@ class ZiggartMocapRetargetVRM:
                 alpha = float(np.clip(1.0 - smooth, 0.05, 1.0))
                 for f_i in range(1, len(trans)):
                     trans[f_i] = alpha * trans[f_i] + (1.0 - alpha) * trans[f_i - 1]
+            if height_scale != 1.0:
+                trans = trans * height_scale
             if ground_snap:
                 min_y = float(np.min(trans[:, 1]))
                 trans[:, 1] = trans[:, 1] - min_y
@@ -1031,9 +1227,182 @@ class ZiggartMocapRetargetVRM:
             f"Retargeted {len(rotations)} frames:\n"
             f"Root Motion Mode: {root_motion_mode}\n"
             f"Ground Snap: {ground_snap}\n"
-            f"Temporal Smoothing: {temporal_smoothing}"
+            f"Temporal Smoothing: {temporal_smoothing}\n"
+            f"Avatar Height Scale: {height_scale:.3f}"
         )
         return (cloned, log_msg)
+
+
+def _append_gltf_animation_to_glb(
+    glb_path: Path,
+    rotations_list: list[dict[str, list[float]]],
+    trans_list: list[Any],
+    fps: float,
+) -> None:
+    """
+    Append a standard glTF 2.0 `animations` array with keyframe timestamps,
+    per-bone unit-quaternion rotation channels, and root translation channels
+    into an exported binary `.glb` file.
+    """
+    raw = glb_path.read_bytes()
+    if len(raw) < 28 or raw[:4] != b"glTF":
+        return
+    json_len, json_type = struct.unpack_from("<I4s", raw, 12)
+    if json_type != b"JSON" or 20 + json_len + 8 > len(raw):
+        return
+    json_end = 20 + json_len
+    gltf = json.loads(raw[20:json_end].decode("utf-8").strip())
+    bin_len, bin_type = struct.unpack_from("<I4s", raw, json_end)
+    if bin_type != b"BIN\x00" or json_end + 8 + bin_len > len(raw):
+        return
+    bin_blob = bytearray(raw[json_end + 8 : json_end + 8 + bin_len])
+    while len(bin_blob) % 4 != 0:
+        bin_blob.append(0)
+
+    nodes = gltf.get("nodes") or []
+    node_name_to_idx: dict[str, int] = {}
+    skins = gltf.get("skins") or []
+    skin_joints = (
+        skins[0].get("joints")
+        if skins and isinstance(skins[0], dict) and isinstance(skins[0].get("joints"), list)
+        else []
+    )
+    for j_idx in skin_joints:
+        if isinstance(j_idx, int) and 0 <= j_idx < len(nodes):
+            n = nodes[j_idx]
+            if isinstance(n, dict) and n.get("name"):
+                node_name_to_idx.setdefault(str(n["name"]), j_idx)
+    for idx, n in enumerate(nodes):
+        if isinstance(n, dict) and n.get("name"):
+            node_name_to_idx.setdefault(str(n["name"]), idx)
+
+    buffer_views = gltf.setdefault("bufferViews", [])
+    accessors = gltf.setdefault("accessors", [])
+
+    def _add_anim_accessor(
+        raw_bytes: bytes,
+        component_type: int,
+        count: int,
+        acc_type: str,
+        v_min: list[float] | None = None,
+        v_max: list[float] | None = None,
+    ) -> int:
+        byte_offset = len(bin_blob)
+        bin_blob.extend(raw_bytes)
+        while len(bin_blob) % 4 != 0:
+            bin_blob.append(0)
+        bv_idx = len(buffer_views)
+        buffer_views.append(
+            {
+                "buffer": 0,
+                "byteOffset": byte_offset,
+                "byteLength": len(raw_bytes),
+            }
+        )
+        acc: dict[str, Any] = {
+            "bufferView": bv_idx,
+            "componentType": component_type,
+            "count": int(count),
+            "type": acc_type,
+        }
+        if v_min is not None:
+            acc["min"] = v_min
+        if v_max is not None:
+            acc["max"] = v_max
+        acc_idx = len(accessors)
+        accessors.append(acc)
+        return acc_idx
+
+    num_frames = max(1, len(rotations_list))
+    eff_fps = max(1.0, float(fps))
+    times = (np.arange(num_frames, dtype=np.float32) / eff_fps).astype("<f4")
+    acc_time = _add_anim_accessor(
+        times.tobytes(),
+        5126,
+        num_frames,
+        "SCALAR",
+        [float(times[0])],
+        [float(times[-1])],
+    )
+
+    samplers: list[dict[str, Any]] = []
+    channels: list[dict[str, Any]] = []
+
+    animated_bones = sorted(
+        {
+            str(b_name)
+            for fr in rotations_list
+            if isinstance(fr, dict)
+            for b_name in fr.keys()
+            if str(b_name) in node_name_to_idx
+        }
+    )
+
+    for b_name in animated_bones:
+        node_idx = node_name_to_idx[b_name]
+        quats = np.zeros((num_frames, 4), dtype=np.float32)
+        for f_i in range(num_frames):
+            fr = rotations_list[f_i] if f_i < len(rotations_list) and isinstance(rotations_list[f_i], dict) else {}
+            rot_deg = fr.get(b_name)
+            if isinstance(rot_deg, (list, tuple)) and len(rot_deg) >= 3:
+                R = euler_zyx_deg_to_rotation_matrix(float(rot_deg[0]), float(rot_deg[1]), float(rot_deg[2]))
+                q = rotation_matrix_to_quaternion(R)
+            else:
+                q = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32)
+            if f_i > 0 and float(np.dot(q, quats[f_i - 1])) < 0.0:
+                q = -q
+            quats[f_i] = q
+
+        acc_rot = _add_anim_accessor(quats.astype("<f4").tobytes(), 5126, num_frames, "VEC4")
+        sampler_idx = len(samplers)
+        samplers.append({"input": acc_time, "interpolation": "LINEAR", "output": acc_rot})
+        channels.append({"sampler": sampler_idx, "target": {"node": node_idx, "path": "rotation"}})
+
+    # Root translation channel (hips or first bone node)
+    root_name = "hips" if "hips" in node_name_to_idx else (animated_bones[0] if animated_bones else "")
+    if root_name and root_name in node_name_to_idx:
+        root_node_idx = node_name_to_idx[root_name]
+        base_t = np.asarray(
+            nodes[root_node_idx].get("translation") or [0.0, 0.0, 0.0],
+            dtype=np.float32,
+        )[:3]
+        trans_arr = np.broadcast_to(base_t, (num_frames, 3)).copy()
+        if trans_list is not None and len(trans_list) > 0:
+            for f_i in range(num_frames):
+                ft = trans_list[f_i] if f_i < len(trans_list) else None
+                if isinstance(ft, (list, tuple, np.ndarray)) and len(ft) >= 3:
+                    trans_arr[f_i] = base_t + np.asarray(ft[:3], dtype=np.float32)
+        acc_trans = _add_anim_accessor(trans_arr.astype("<f4").tobytes(), 5126, num_frames, "VEC3")
+        sampler_idx = len(samplers)
+        samplers.append({"input": acc_time, "interpolation": "LINEAR", "output": acc_trans})
+        channels.append({"sampler": sampler_idx, "target": {"node": root_node_idx, "path": "translation"}})
+
+    if channels:
+        gltf["animations"] = [
+            {
+                "name": "ZiggartMocapAnimation",
+                "channels": channels,
+                "samplers": samplers,
+            }
+        ]
+
+    if gltf.get("buffers"):
+        gltf["buffers"][0]["byteLength"] = len(bin_blob)
+
+    json_bytes = json.dumps(gltf, separators=(",", ":")).encode("utf-8")
+    rem_json = len(json_bytes) % 4
+    if rem_json != 0:
+        json_bytes += b" " * (4 - rem_json)
+
+    total_length = 12 + 8 + len(json_bytes) + 8 + len(bin_blob)
+    header = struct.pack("<4sII", b"glTF", 2, total_length)
+    json_chunk = struct.pack("<I4s", len(json_bytes), b"JSON") + json_bytes
+    bin_chunk = struct.pack("<I4s", len(bin_blob), b"BIN\x00") + bytes(bin_blob)
+
+    with glb_path.open("wb") as f:
+        f.write(header)
+        f.write(json_chunk)
+        f.write(bin_chunk)
 
 
 class ZiggartAvatarMocapDrive:
@@ -1091,7 +1460,6 @@ class ZiggartAvatarMocapDrive:
         res = int(np.clip(resolution, 128, 1536))
 
         rgb_list, mask_list, depth_list, norm_list, pose_list = [], [], [], [], []
-        last_posed: dict[str, Any] | None = None
 
         fx_cfg = avatar_data.get("fun_fx_config") or {}
         physics_preset = str(fx_cfg.get("physics_preset", "Bouncy Anime"))
@@ -1108,7 +1476,6 @@ class ZiggartAvatarMocapDrive:
                 physics_preset=physics_preset,
                 time_sec=t_sec,
             )
-            last_posed = posed
 
             passes = render_avatar_multipass(
                 posed,
@@ -1130,12 +1497,14 @@ class ZiggartAvatarMocapDrive:
         out_path = ""
         if export_animated_glb:
             out_glb = _next_output_path(filename_prefix or "ziggart_animated_mocap", "glb")
-            export_payload = dict(avatar_data)
-            if last_posed is not None:
-                export_payload["vertices"] = last_posed["vertices"]
-                export_payload["normals"] = last_posed["normals"]
-            export_vrm_avatar_file(out_glb, export_payload, avatar_title="Ziggart Mocap Driven Avatar")
+            export_vrm_avatar_file(out_glb, dict(avatar_data), avatar_title="Ziggart Mocap Driven Avatar")
+            _append_gltf_animation_to_glb(out_glb, rotations_list, trans_list, fps_val)
             out_path = str(out_glb)
+            _record_mocap_manifest(
+                "ZiggartAvatarMocapDrive",
+                artifacts=[{"kind": "animated_glb", "path": out_path}],
+                metrics={"frames": int(num_frames), "fps": float(fps_val)},
+            )
 
         return (
             numpy_batch_to_tensor(np.stack(rgb_list, axis=0)),
@@ -1208,9 +1577,24 @@ class ZiggartMocapExporter:
             )
             res_p = target_path
         else:
-            target_path.write_text(json.dumps(mocap_data, indent=2), encoding="utf-8")
+            def _json_default(obj: Any) -> Any:
+                if isinstance(obj, np.ndarray):
+                    return obj.tolist()
+                if isinstance(obj, np.generic):
+                    return obj.item()
+                raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+
+            target_path.write_text(
+                json.dumps(mocap_data, indent=2, default=_json_default),
+                encoding="utf-8",
+            )
             res_p = target_path
 
+        _record_mocap_manifest(
+            "ZiggartMocapExporter",
+            artifacts=[{"kind": f"mocap_{fmt}", "path": str(res_p)}],
+            metrics={"frame_count": int(mocap_data.get("frame_count", 0))},
+        )
         return (str(res_p),)
 
 

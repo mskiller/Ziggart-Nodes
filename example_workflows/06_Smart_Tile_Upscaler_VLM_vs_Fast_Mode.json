@@ -296,7 +296,9 @@
         "",
         -1,
         4096,
-        true
+        true,
+        true,
+        ""
       ],
       "widgets_values_named": {
         "upscale_by": 2.0,
@@ -319,7 +321,8 @@
         "vlm_mmproj_override": "",
         "gpu_layers": -1,
         "context_size": 4096,
-        "use_latent_mask": true
+        "use_latent_mask": true,
+        "alpha_aware": true
       },
       "color": "#233",
       "bgcolor": "#355"
@@ -528,7 +531,9 @@
         "",
         -1,
         4096,
-        true
+        true,
+        true,
+        ""
       ],
       "widgets_values_named": {
         "upscale_by": 2.0,
@@ -551,7 +556,8 @@
         "vlm_mmproj_override": "",
         "gpu_layers": -1,
         "context_size": 4096,
-        "use_latent_mask": true
+        "use_latent_mask": true,
+        "alpha_aware": true
       },
       "color": "#233",
       "bgcolor": "#355"

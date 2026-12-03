@@ -235,7 +235,7 @@ class EmbeddedManagerTests(unittest.TestCase):
         self.assertEqual(p["presence_penalty"], 1.5)
         self.assertEqual(p["chat_template_kwargs"], {"enable_thinking": True})
 
-    def test_is_compatible_loaded_config_ignores_thread_differences_and_chat_batch(self):
+    def test_is_compatible_loaded_config_checks_threads_and_chat_batch(self):
         cfg_a = embedded_model.ModelConfig(
             model_path="model.gguf",
             mmproj_path="mmproj.gguf",
@@ -263,10 +263,20 @@ class EmbeddedManagerTests(unittest.TestCase):
             flash_attention=True,
             mmproj_on_gpu=True,
         )
+        cfg_d_same = embedded_model.ModelConfig(
+            model_path="model.gguf",
+            mmproj_path="mmproj.gguf",
+            context_size=8192,
+            gpu_layers=-1,
+            threads=14,
+            flash_attention=True,
+            mmproj_on_gpu=True,
+        )
         manager = embedded_model.EmbeddedModelManager()
         manager._model = object()
         manager._config = cfg_a
-        self.assertTrue(manager._is_compatible_loaded_config(cfg_b_threads_diff))
+        self.assertTrue(manager._is_compatible_loaded_config(cfg_d_same))
+        self.assertFalse(manager._is_compatible_loaded_config(cfg_b_threads_diff))
         self.assertFalse(manager._is_compatible_loaded_config(cfg_c_ctx_diff))
 
         seen_seeds = []
@@ -638,7 +648,7 @@ class NodeExecutionTests(unittest.TestCase):
         self.assertLess(opt_keys.index("verbosity"), opt_keys.index("min_p"))
         self.assertEqual(
             opt_keys[opt_keys.index("caption_preset") :],
-            ["caption_preset", "verbosity", "min_p", "repeat_penalty", "presence_penalty", "prompt_bundle", "verbose_cli"],
+            ["caption_preset", "verbosity", "min_p", "repeat_penalty", "presence_penalty", "prompt_bundle", "verbose_cli", "json_schema"],
         )
 
         class FakeManager:
@@ -702,11 +712,17 @@ class NodeExecutionTests(unittest.TestCase):
             nodes.MODEL_MANAGER = original
 
     def test_verbose_cli_widget_defaults_and_config_compatibility(self):
-        for cls in (nodes.GGUFVisionPrompt, nodes.ZiggartOpenAIVLMLoader):
-            opt = cls.INPUT_TYPES()["optional"]
-            self.assertEqual(list(opt.keys())[-1], "verbose_cli")
-            self.assertEqual(opt["verbose_cli"][0], "BOOLEAN")
-            self.assertFalse(opt["verbose_cli"][1]["default"])
+        gguf_opt = nodes.GGUFVisionPrompt.INPUT_TYPES()["optional"]
+        self.assertEqual(list(gguf_opt.keys())[-2:], ["verbose_cli", "json_schema"])
+        self.assertEqual(gguf_opt["verbose_cli"][0], "BOOLEAN")
+        self.assertFalse(gguf_opt["verbose_cli"][1]["default"])
+        self.assertEqual(gguf_opt["json_schema"][0], "STRING")
+        self.assertEqual(gguf_opt["json_schema"][1]["default"], "")
+
+        oai_opt = nodes.ZiggartOpenAIVLMLoader.INPUT_TYPES()["optional"]
+        self.assertEqual(list(oai_opt.keys())[-1], "verbose_cli")
+        self.assertEqual(oai_opt["verbose_cli"][0], "BOOLEAN")
+        self.assertFalse(oai_opt["verbose_cli"][1]["default"])
 
         loader_opt = nodes.ZiggartGGUFVLMLoader.INPUT_TYPES()["optional"]
         self.assertEqual(list(loader_opt.keys())[-2:], ["verbose_cli", "request_timeout"])
@@ -1127,6 +1143,313 @@ class NodeExecutionTests(unittest.TestCase):
         self.assertIn("idle timeout=600s", err_msg)
         self.assertIn("llama-server stderr:", err_msg)
         self.assertIn("slot 0: decoding batch", err_msg)
+
+
+class AuditRegressionTests(unittest.TestCase):
+    def test_h6_stderr_lock_and_thread_join_on_stop(self):
+        mgr = embedded_model.EmbeddedModelManager()
+        self.assertTrue(hasattr(mgr, "_stderr_lock"))
+
+        fake_proc = mock.MagicMock()
+        fake_proc.poll.return_value = None
+        fake_proc.stderr = mock.MagicMock()
+        fake_thread = mock.MagicMock()
+        fake_thread.is_alive.return_value = True
+
+        mgr._server_proc = fake_proc
+        mgr._server_base_url = "http://127.0.0.1:9999/v1"
+        mgr._server_stderr_thread = fake_thread
+        with mgr._stderr_lock:
+            mgr._server_stderr_tail.append("line 1")
+        self.assertEqual(mgr._read_stderr_tail(10), "line 1")
+
+        mgr._stop_server_process()
+        fake_thread.join.assert_called_once_with(timeout=1.0)
+        self.assertIsNone(mgr._server_stderr_thread)
+
+    def test_h7_gemma4_raises_n_batch_for_ubatch_in_server_and_inprocess(self):
+        class FakeResp:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        fake_proc = mock.MagicMock()
+        fake_proc.poll.return_value = None
+        fake_proc.stderr = io.BytesIO(b"")
+
+        mgr = embedded_model.EmbeddedModelManager()
+        cfg = embedded_model.ModelConfig(
+            model_path="gemma4.gguf",
+            mmproj_path="mm.gguf",
+            context_size=8192,
+            n_batch=512,
+            backend="llama_server",
+        )
+        with mock.patch.object(embedded_model, "read_gguf_metadata", return_value={"general.architecture": "gemma4"}), \
+             mock.patch.object(embedded_model, "find_llama_server_binary", return_value="C:/fake/llama-server.exe"), \
+             mock.patch("subprocess.Popen", return_value=fake_proc) as m_popen, \
+             mock.patch("urllib.request.urlopen", return_value=FakeResp()):
+            mgr.load(cfg, unload_comfy_models=False)
+            cmd = m_popen.call_args[0][0]
+            self.assertEqual(cmd[cmd.index("--batch-size") + 1], "2048")
+            self.assertEqual(cmd[cmd.index("--ubatch-size") + 1], "2048")
+        mgr.unload()
+
+        captured_kwargs = {}
+
+        class FakeLlama:
+            def __init__(self, **kwargs):
+                captured_kwargs.update(kwargs)
+
+            def close(self):
+                pass
+
+        fake_llama_mod = types.SimpleNamespace(__version__="0.3.99", Llama=FakeLlama)
+        cfg_local = embedded_model.ModelConfig(
+            model_path="gemma4.gguf",
+            mmproj_path="",
+            context_size=8192,
+            n_batch=512,
+            backend="in_process_gguf",
+            enable_prefix_cache=False,
+        )
+        with mock.patch.dict(sys.modules, {"llama_cpp": fake_llama_mod}), \
+             mock.patch.object(embedded_model, "read_gguf_metadata", return_value={"general.architecture": "gemma4"}):
+            mgr.load(cfg_local, unload_comfy_models=False)
+        self.assertEqual(captured_kwargs["n_batch"], 2048)
+        self.assertEqual(captured_kwargs["n_ubatch"], 2048)
+        mgr.unload()
+
+    def test_m2_ssrf_ipv4_mapped_metadata_dns_and_redirect_validation(self):
+        for bad_url in (
+            "http://[::ffff:169.254.169.254]/latest/meta-data",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://metadata.goog/v1",
+        ):
+            with self.assertRaises(embedded_model.EmbeddedLlamaError, msg=f"Should reject {bad_url}"):
+                embedded_model._validate_openai_base_url(bad_url)
+
+        fake_addrinfo = [(2, 1, 6, "", ("169.254.169.254", 80))]
+        with mock.patch("socket.getaddrinfo", return_value=fake_addrinfo):
+            with self.assertRaises(embedded_model.EmbeddedLlamaError):
+                embedded_model._validate_openai_base_url("http://rebind.example.com/v1")
+
+        handler = embedded_model._ValidatingRedirectHandler()
+        req = embedded_model.urllib.request.Request("http://127.0.0.1:8000/v1/chat/completions")
+        with self.assertRaises(embedded_model.EmbeddedLlamaError):
+            handler.redirect_request(req, None, 302, "Found", {}, "http://169.254.169.254/latest/meta-data")
+
+    def test_m13_llama_init_iterative_type_error_strip_loop(self):
+        attempts = []
+
+        class StrictFakeLlama:
+            def __init__(self, **kwargs):
+                attempts.append(dict(kwargs))
+                for bad_key in ("type_k", "type_v", "n_ubatch"):
+                    if bad_key in kwargs:
+                        raise TypeError(f"__init__() got an unexpected keyword argument '{bad_key}'")
+
+            def close(self):
+                pass
+
+        fake_llama_mod = types.SimpleNamespace(
+            __version__="0.3.1",
+            Llama=StrictFakeLlama,
+            GGML_TYPE_Q8_0=8,
+        )
+        mgr = embedded_model.EmbeddedModelManager()
+        cfg = embedded_model.ModelConfig(
+            model_path="gemma4.gguf",
+            mmproj_path="",
+            context_size=4096,
+            kv_cache_type="q8_0",
+            backend="in_process_gguf",
+            enable_prefix_cache=False,
+        )
+        with mock.patch.dict(sys.modules, {"llama_cpp": fake_llama_mod}), \
+             mock.patch.object(embedded_model, "read_gguf_metadata", return_value={"general.architecture": "gemma4"}):
+            mgr.load(cfg, unload_comfy_models=False)
+        self.assertGreaterEqual(len(attempts), 4)
+        self.assertNotIn("type_k", attempts[-1])
+        self.assertNotIn("type_v", attempts[-1])
+        self.assertNotIn("n_ubatch", attempts[-1])
+        mgr.unload()
+
+    def test_m15_and_l3_null_content_narrow_stream_catch_and_schema_fallback_flag(self):
+        def handler_returns_none(**kwargs):
+            return {"choices": [{"message": {"content": None}}]}
+
+        mgr = embedded_model.EmbeddedModelManager()
+        mgr._model = object()
+        mgr._handler = handler_returns_none
+
+        self.assertEqual(
+            mgr.chat(
+                [{"role": "user", "content": "hi"}],
+                max_tokens=16,
+                temperature=0.1,
+                top_p=0.9,
+                top_k=40,
+                seed=-1,
+                enable_thinking=False,
+            ),
+            "",
+        )
+        self.assertEqual(
+            mgr.chat_stream(
+                [{"role": "user", "content": "hi"}],
+                max_tokens=16,
+                temperature=0.1,
+                top_p=0.9,
+                top_k=40,
+                seed=-1,
+                enable_thinking=False,
+            ),
+            "",
+        )
+
+        # L3: TypeError inside on_token must NOT fall back to self.chat()
+        def stream_handler(**kwargs):
+            return iter([{"choices": [{"delta": {"content": "tok"}}]}])
+
+        mgr._handler = stream_handler
+        with mock.patch.object(mgr, "chat", side_effect=AssertionError("Should not fall back to chat()")):
+            with self.assertRaises(embedded_model.EmbeddedLlamaError):
+                mgr.chat_stream(
+                    [{"role": "user", "content": "hi"}],
+                    max_tokens=16,
+                    temperature=0.1,
+                    top_p=0.9,
+                    top_k=40,
+                    seed=-1,
+                    enable_thinking=False,
+                    on_token=lambda _tok: (_ for _ in ()).throw(TypeError("bad callback")),
+                )
+
+        # L3: last_schema_fallback = True when response_format is popped
+        def no_schema_handler(llama, messages, max_tokens, temperature, top_p, top_k, seed, stream):
+            return {"choices": [{"message": {"content": "{}"}}]}
+
+        mgr._handler = no_schema_handler
+        mgr.last_schema_fallback = False
+        mgr._invoke_local_completion(
+            [{"role": "user", "content": "hi"}],
+            max_tokens=16,
+            temperature=0.1,
+            top_p=0.9,
+            top_k=40,
+            seed=-1,
+            enable_thinking=False,
+            response_format={"type": "json_object", "schema": {"type": "object"}},
+            stream=False,
+        )
+        self.assertTrue(mgr.last_schema_fallback)
+
+    def test_contract1_run_chat_and_active_request_refcount_prevent_premature_unload(self):
+        mgr = embedded_model.EmbeddedModelManager()
+        unload_calls = []
+
+        def fake_load(cfg, unload_comfy_models):
+            mgr._model = object()
+            mgr._config = cfg
+
+        def fake_unload():
+            unload_calls.append("unload")
+            mgr._model = None
+            mgr._config = None
+
+        cfg = embedded_model.ModelConfig(model_path="m.gguf")
+        with mock.patch.object(mgr, "load", side_effect=fake_load), \
+             mock.patch.object(mgr, "unload", side_effect=fake_unload), \
+             mock.patch.object(mgr, "chat", return_value="ok") as m_chat:
+            # While another request is acquired, keep_alive_seconds=0 must NOT unload
+            mgr.acquire_request()
+            try:
+                text, stats = mgr.run_chat(
+                    cfg,
+                    [{"role": "user", "content": "hi"}],
+                    keep_alive_seconds=0,
+                    max_tokens=16,
+                    temperature=0.1,
+                    top_p=0.9,
+                    top_k=40,
+                    seed=-1,
+                    enable_thinking=False,
+                )
+                self.assertEqual(text, "ok")
+                self.assertIsInstance(stats, dict)
+                self.assertEqual(unload_calls, [])
+            finally:
+                mgr.release_request(keep_alive_seconds=0)
+            # Once final refcount drops to 0 with keep_alive_seconds <= 0, it unloads
+            self.assertEqual(len(unload_calls), 1)
+            self.assertEqual(m_chat.call_count, 1)
+
+    def test_m16_m19_and_l14_reviser_thinking_and_specialist_response_format(self):
+        # L14: _parse_revision_response handles revised_prompt: null without returning "None"
+        revised, _, _ = nodes._parse_revision_response(
+            '{"fidelity_score": 6.0, "revised_prompt": null, "notes": "n"}',
+            "fallback prompt",
+        )
+        self.assertEqual(revised, "fallback prompt")
+
+        # M16: ZiggartGGUFVisionPromptReviser with enable_thinking=True passes response_format=None
+        seen_calls = []
+
+        class FakeMgr:
+            def load(self, cfg, unload_before):
+                pass
+
+            def chat(self, messages, **kwargs):
+                seen_calls.append(kwargs)
+                return '{"fidelity_score": 9.0, "missing_or_wrong": [], "hallucinated_elements": [], "notes": "ok", "revised_prompt": "fixed"}'
+
+            def unload(self):
+                pass
+
+        orig_mgr = nodes.MODEL_MANAGER
+        nodes.MODEL_MANAGER = FakeMgr()
+        try:
+            img = np.zeros((1, 8, 8, 3), dtype=np.float32)
+            nodes.ZiggartGGUFVisionPromptReviser().revise(
+                original_image=img,
+                generated_image=img,
+                current_prompt="orig",
+                model="m",
+                mmproj="mm",
+                free_vram_after=False,
+                enable_thinking=True,
+                vlm_config=embedded_model.ModelConfig(model_path="m.gguf", mmproj_path="mm.gguf"),
+            )
+            self.assertTrue(seen_calls[0]["enable_thinking"])
+            self.assertIsNone(seen_calls[0]["response_format"])
+
+            # M19: GGUFVisionPrompt applies response_format only on final synthesis pass
+            seen_calls.clear()
+            nodes.GGUFVisionPrompt().generate(
+                model=nodes.NO_MODEL,
+                mmproj=nodes.NO_MMPROJ,
+                system_prompt="sys",
+                prompt="final",
+                free_vram_after=False,
+                enable_thinking=False,
+                image=img,
+                analyze_composition=True,
+                analyze_subject=True,
+                analyze_style=False,
+                json_schema='{"type":"object","properties":{"prompt":{"type":"string"}}}',
+                vlm_config=embedded_model.ModelConfig(model_path="m.gguf", mmproj_path="mm.gguf"),
+            )
+            self.assertEqual(len(seen_calls), 3)
+            self.assertIsNone(seen_calls[0]["response_format"])
+            self.assertIsNone(seen_calls[1]["response_format"])
+            self.assertIsNotNone(seen_calls[2]["response_format"])
+        finally:
+            nodes.MODEL_MANAGER = orig_mgr
 
 
 if __name__ == "__main__":

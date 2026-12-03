@@ -4,6 +4,7 @@ import atexit
 import contextlib
 import gc
 import importlib
+import inspect
 import json
 import logging
 import math
@@ -37,6 +38,31 @@ logger = logging.getLogger(__name__)
 
 THREED_MODEL_FOLDER = "ziggart_3d"
 SH_C0 = 0.28209479177387814
+DEFAULT_IDOL_CAMERA: dict[str, float] = {
+    "azimuth": 0.0,
+    "elevation": 15.0,
+    "fov": 40.0,
+    "distance": 2.0,
+}
+
+
+def _record_3d_manifest(
+    node_class: str,
+    *,
+    artifacts: list[dict[str, Any]] | None = None,
+    metrics: dict[str, Any] | None = None,
+) -> None:
+    try:
+        from .ziggart.core.manifests import record_manifest  # type: ignore[import-not-found]
+    except ImportError:
+        try:
+            from ziggart.core.manifests import record_manifest  # type: ignore[import-not-found]
+        except ImportError:
+            return
+    try:
+        record_manifest(node_class, artifacts=artifacts, metrics=metrics)
+    except Exception:
+        pass
 
 
 def _register_3d_folders() -> None:
@@ -148,12 +174,14 @@ def find_or_download_idol_weight(
         if hasattr(folder_paths, "models_dir"):
             m_dir = Path(folder_paths.models_dir)
             candidates.append(m_dir / subfolder / local_name)
+            candidates.append(m_dir / spec["filename"])
             candidates.append(m_dir / "3d" / THREED_MODEL_FOLDER / "idol" / subfolder / local_name)
             candidates.append(m_dir / "3d" / THREED_MODEL_FOLDER / "idol" / local_name)
             candidates.append(m_dir / "3d" / local_name)
 
     root_3d = get_3d_models_root()
     candidates.append(root_3d / "idol" / subfolder / local_name)
+    candidates.append(root_3d / "idol" / spec["filename"])
     candidates.append(root_3d / "idol" / local_name)
     candidates.append(root_3d / local_name)
 
@@ -185,14 +213,14 @@ def find_or_download_idol_weight(
         )
         downloaded_path = Path(downloaded)
         if downloaded_path.is_file():
-            if dest_file != downloaded_path and not dest_file.exists():
+            if dest_file != downloaded_path and (force_redownload or not dest_file.exists()):
                 try:
                     shutil.copyfile(downloaded_path, dest_file)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("Failed to copy Idol weight alias '%s' -> '%s': %s", downloaded_path, dest_file, exc)
             return downloaded_path if downloaded_path.exists() else dest_file
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Failed to download Idol weight '%s': %s", key, exc)
 
     return dest_file if dest_file.is_file() else None
 
@@ -243,7 +271,12 @@ def prune_gaussian_splat(
     min_gaussians_keep: int = 16,
 ) -> dict[str, Any]:
     """Drops Gaussians with opacity below threshold to eliminate floaters and haze."""
-    opacities = np.asarray(gsplat_data["opacities"], dtype=np.float32)
+    opacities = np.nan_to_num(
+        np.asarray(gsplat_data["opacities"], dtype=np.float32),
+        nan=0.0,
+        posinf=1.0,
+        neginf=0.0,
+    )
     mask = opacities >= float(opacity_threshold)
     if np.count_nonzero(mask) < min_gaussians_keep:
         k = min(len(opacities), max(min_gaussians_keep, int(len(opacities) * 0.1)))
@@ -262,6 +295,9 @@ def prune_gaussian_splat(
         pruned["scales"] = np.ascontiguousarray(gsplat_data["scales"][mask])
     if "rotations" in gsplat_data and gsplat_data["rotations"] is not None:
         pruned["rotations"] = np.ascontiguousarray(gsplat_data["rotations"][mask])
+    if "camera" in gsplat_data and gsplat_data["camera"] is not None:
+        cam = gsplat_data["camera"]
+        pruned["camera"] = dict(cam) if isinstance(cam, dict) else cam
     return pruned
 
 
@@ -481,6 +517,12 @@ def remove_background_fallback(pil_img: Image.Image) -> Image.Image:
 # ---------------------------------------------------------------------------
 
 
+def _invert_y_rotations(rotations: np.ndarray) -> np.ndarray:
+    """Apply 180-degree X-axis rotation q_x(pi) = (0, 1, 0, 0) to (w, x, y, z) quaternions -> (-x, w, -z, y)."""
+    rot = np.asarray(rotations, dtype=np.float32)
+    return np.ascontiguousarray(np.column_stack([-rot[:, 1], rot[:, 0], -rot[:, 3], rot[:, 2]]))
+
+
 def load_gaussian_ply(ply_path: str | Path, invert_y: bool = False) -> dict[str, Any]:
     """
     Parse a 3D Gaussian Splatting .ply file (binary_little_endian or ascii) into
@@ -562,6 +604,12 @@ def load_gaussian_ply(ply_path: str | Path, invert_y: bool = False) -> dict[str,
         with path.open("rb") as f:
             f.seek(body_offset)
             raw = np.fromfile(f, dtype=dtype, count=vertex_count)
+        if len(raw) == 0:
+            raise ValueError(f"PLY file contains no vertex records (empty or truncated): {path}")
+        if len(raw) < vertex_count:
+            raise ValueError(
+                f"PLY file is truncated (expected {vertex_count} vertices, got {len(raw)}): {path}"
+            )
     elif fmt == "ascii":
         prop_names = [p[0] for p in properties]
         rows = []
@@ -575,6 +623,12 @@ def load_gaussian_ply(ply_path: str | Path, invert_y: bool = False) -> dict[str,
                 vals = [float(v) for v in line.strip().split()]
                 if len(vals) >= len(prop_names):
                     rows.append(vals[: len(prop_names)])
+        if not rows:
+            raise ValueError(f"ASCII PLY file contains no valid vertex rows (empty or truncated): {path}")
+        if len(rows) < vertex_count:
+            raise ValueError(
+                f"ASCII PLY file is truncated (expected {vertex_count} vertices, got {len(rows)}): {path}"
+            )
         arr_2d = np.asarray(rows, dtype=np.float32)
         dtype = np.dtype([(name, "<f4") for name in prop_names])
         raw = np.zeros(len(rows), dtype=dtype)
@@ -582,6 +636,9 @@ def load_gaussian_ply(ply_path: str | Path, invert_y: bool = False) -> dict[str,
             raw[name] = arr_2d[:, idx]
     else:
         raise ValueError(f"Unsupported PLY format '{fmt}' in {path}")
+
+    if len(raw) == 0:
+        raise ValueError(f"PLY file contains no vertices: {path}")
 
     is_y_up = any("coordinate_system y_up" in line for line in header_lines)
     names = set(raw.dtype.names or ())
@@ -634,6 +691,8 @@ def load_gaussian_ply(ply_path: str | Path, invert_y: bool = False) -> dict[str,
         rotations = np.where(norms > 1e-8, rot / np.maximum(norms, 1e-8), np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32))
     else:
         rotations = np.tile(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), (len(raw), 1))
+    if invert_y:
+        rotations = _invert_y_rotations(rotations)
 
     return {
         "positions": positions,
@@ -1029,6 +1088,21 @@ def export_mesh_file(
     return path
 
 
+def _separable_blur_3d(grid: np.ndarray) -> np.ndarray:
+    """Apply 3-axis separable [0.25, 0.5, 0.25] blur along spatial axes 0, 1, 2."""
+    pad_width = ((1, 1), (1, 1), (1, 1)) + ((0, 0),) * (grid.ndim - 3)
+    out = grid
+    for axis in (0, 1, 2):
+        padded = np.pad(out, pad_width, mode="edge")
+        if axis == 0:
+            out = 0.25 * padded[:-2, 1:-1, 1:-1] + 0.5 * padded[1:-1, 1:-1, 1:-1] + 0.25 * padded[2:, 1:-1, 1:-1]
+        elif axis == 1:
+            out = 0.25 * padded[1:-1, :-2, 1:-1] + 0.5 * padded[1:-1, 1:-1, 1:-1] + 0.25 * padded[1:-1, 2:, 1:-1]
+        else:
+            out = 0.25 * padded[1:-1, 1:-1, :-2] + 0.5 * padded[1:-1, 1:-1, 1:-1] + 0.25 * padded[1:-1, 1:-1, 2:]
+    return out
+
+
 def _extract_surface_from_gaussian_grid(
     positions: np.ndarray,
     colors: np.ndarray,
@@ -1086,14 +1160,8 @@ def _extract_surface_from_gaussian_grid(
             np.add.at(color_grid[..., c_idx], (nx, ny, nz), w_n * colors[:, c_idx])
 
     # Separable 3-tap box/Gaussian blur along X, Y, Z to form a smooth implicit field
-    for axis in (0, 1, 2):
-        padded = np.pad(density, 1, mode="edge")
-        if axis == 0:
-            density = 0.25 * padded[:-2, 1:-1, 1:-1] + 0.5 * padded[1:-1, 1:-1, 1:-1] + 0.25 * padded[2:, 1:-1, 1:-1]
-        elif axis == 1:
-            density = 0.25 * padded[1:-1, :-2, 1:-1] + 0.5 * padded[1:-1, 1:-1, 1:-1] + 0.25 * padded[1:-1, 2:, 1:-1]
-        else:
-            density = 0.25 * padded[1:-1, 1:-1, :-2] + 0.5 * padded[1:-1, 1:-1, 1:-1] + 0.25 * padded[1:-1, 1:-1, 2:]
+    density = _separable_blur_3d(density)
+    color_grid = _separable_blur_3d(color_grid)
 
     max_d = float(np.max(density))
     if max_d <= 1e-8:
@@ -1275,7 +1343,11 @@ def convert_gaussian_to_mesh(
     positions = np.asarray(gsplat_data["positions"], dtype=np.float32)
     colors = np.asarray(gsplat_data["colors"], dtype=np.float32)
     opacities = np.asarray(gsplat_data["opacities"], dtype=np.float32)
-    scales = np.asarray(gsplat_data["scales"], dtype=np.float32)
+    raw_scales = gsplat_data.get("scales")
+    if raw_scales is not None:
+        scales = np.asarray(raw_scales, dtype=np.float32)
+    else:
+        scales = np.full((len(positions), 3), 0.01, dtype=np.float32)
 
     valid = np.isfinite(positions).all(axis=-1) & (opacities >= float(opacity_threshold))
     if np.count_nonzero(valid) < 32:
@@ -1370,6 +1442,576 @@ def convert_gaussian_to_mesh(
 # ---------------------------------------------------------------------------
 
 
+_DISK_OFFSETS: dict[int, tuple[tuple[int, int], ...]] = {
+    r: tuple(
+        (dx, dy)
+        for dy in range(-r, r + 1)
+        for dx in range(-r, r + 1)
+        if dx * dx + dy * dy <= r * r
+    )
+    for r in range(1, 5)
+}
+
+
+_NVDIFFRAST_CTX_CACHE: dict[int, Any] = {}
+_NVDIFFRAST_CTX_LOCK = threading.Lock()
+
+
+def _get_nvdiffrast_context(dr_mod: Any, dev: Any) -> Any:
+    """Return a cached `dr.RasterizeCudaContext` per CUDA device index."""
+    dev_idx = dev.index if getattr(dev, "index", None) is not None else torch.cuda.current_device()
+    with _NVDIFFRAST_CTX_LOCK:
+        ctx = _NVDIFFRAST_CTX_CACHE.get(dev_idx)
+        if ctx is None:
+            ctx = dr_mod.RasterizeCudaContext(device=dev)
+            _NVDIFFRAST_CTX_CACHE[dev_idx] = ctx
+        return ctx
+
+
+def _iter_area_bounded_chunks(
+    sel: Any,
+    dh: Any,
+    dw: Any,
+    base_chunk_size: int,
+    max_area: int = 4_000_000,
+) -> Any:
+    """Yield `(chunk_indices, bh, bw)` slices bounded by `len(chunk) * bh * bw <= max_area`."""
+    n_sel = int(sel.numel())
+    start = 0
+    while start < n_sel:
+        end = min(n_sel, start + base_chunk_size)
+        chunk = sel[start:end]
+        bh = int(dh[chunk].max().item())
+        bw = int(dw[chunk].max().item())
+        max_tris = max(1, max_area // max(1, bh * bw))
+        if (end - start) > max_tris:
+            end = start + max_tris
+            chunk = sel[start:end]
+            bh = int(dh[chunk].max().item())
+            bw = int(dw[chunk].max().item())
+        start = end
+        yield chunk, bh, bw
+
+
+def _gpu_rasterize_mesh_view(
+    *,
+    cam_pts: np.ndarray,
+    px: np.ndarray,
+    py: np.ndarray,
+    z: np.ndarray,
+    tris: np.ndarray,
+    shaded_cols: np.ndarray,
+    res: int,
+    bg_color: tuple[float, float, float],
+    focal: float = 1.65,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    GPU-accelerated triangle rasterizer for `render_3d_view`.
+    Uses `nvdiffrast.torch` when available, otherwise runs a vectorized CUDA PyTorch
+    triangle rasterizer using deterministic `scatter_reduce("amin")` on packed int64 keys.
+    """
+    assert torch is not None
+    dev = torch.device("cuda", torch.cuda.current_device())
+
+    # 1. Optional nvdiffrast fast path
+    try:
+        import nvdiffrast.torch as dr  # type: ignore[import-not-found]
+
+        cam_t = torch.as_tensor(cam_pts, dtype=torch.float32, device=dev)
+        z_t = torch.as_tensor(z, dtype=torch.float32, device=dev).clamp(min=0.2)
+        tri_t = torch.as_tensor(tris, dtype=torch.int32, device=dev).contiguous()
+        col_t = torch.as_tensor(shaded_cols, dtype=torch.float32, device=dev).contiguous()
+
+        x_clip = cam_t[:, 0] * float(focal)
+        y_clip = -cam_t[:, 1] * float(focal)
+        # Map z in [0.2, 5.0] monotonically into clip z in [-w, +w]
+        z_ndc = ((z_t - 0.2) / 4.8) * 1.8 - 0.9
+        z_clip = z_ndc * z_t
+        pos_clip = torch.stack([x_clip, y_clip, z_clip, z_t], dim=-1).unsqueeze(0).contiguous()
+
+        glctx = _get_nvdiffrast_context(dr, dev)
+        rast_out, _ = dr.rasterize(glctx, pos_clip, tri_t, resolution=[res, res])
+        interp_col, _ = dr.interpolate(col_t.unsqueeze(0), rast_out, tri_t)
+        fg_mask = (rast_out[0, ..., 3] > 0).float()
+        bg_t = torch.tensor(bg_color, dtype=torch.float32, device=dev).view(1, 1, 3)
+        out_rgb = interp_col[0] * fg_mask.unsqueeze(-1) + bg_t * (1.0 - fg_mask.unsqueeze(-1))
+        return (
+            np.clip(out_rgb.detach().cpu().numpy().astype(np.float32), 0.0, 1.0),
+            np.clip(fg_mask.detach().cpu().numpy().astype(np.float32), 0.0, 1.0),
+        )
+    except Exception:
+        pass
+
+    # 2. Vectorized CUDA PyTorch triangle rasterizer with deterministic scatter_reduce("amin")
+    sx = torch.as_tensor(px, dtype=torch.float32, device=dev)
+    sy = torch.as_tensor(py, dtype=torch.float32, device=dev)
+    sz = torch.as_tensor(z, dtype=torch.float32, device=dev).clamp(min=0.2)
+    tri_t = torch.as_tensor(tris, dtype=torch.long, device=dev)
+    col_t = torch.as_tensor(shaded_cols, dtype=torch.float32, device=dev)
+
+    bg_t = torch.tensor(bg_color, dtype=torch.float32, device=dev)
+    img_flat = bg_t.view(1, 3).expand(res * res, 3).clone()
+    mask_flat = torch.zeros((res * res,), dtype=torch.float32, device=dev)
+
+    num_faces = int(tri_t.shape[0])
+    if num_faces == 0:
+        return img_flat.view(res, res, 3).cpu().numpy(), mask_flat.view(res, res).cpu().numpy()
+
+    tx = sx[tri_t]  # (F, 3)
+    ty = sy[tri_t]  # (F, 3)
+    tz = sz[tri_t]  # (F, 3)
+    tc = col_t[tri_t]  # (F, 3, 3)
+
+    x_min_f = tx.min(dim=1).values
+    x_max_f = tx.max(dim=1).values
+    y_min_f = ty.min(dim=1).values
+    y_max_f = ty.max(dim=1).values
+
+    x0, x1, x2 = tx[:, 0], tx[:, 1], tx[:, 2]
+    y0, y1, y2 = ty[:, 0], ty[:, 1], ty[:, 2]
+    denom = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
+
+    on_screen = (
+        (x_max_f >= 0.0)
+        & (x_min_f <= float(res - 1))
+        & (y_max_f >= 0.0)
+        & (y_min_f <= float(res - 1))
+        & (denom.abs() > 1e-8)
+    )
+    if not on_screen.any():
+        return img_flat.view(res, res, 3).cpu().numpy(), mask_flat.view(res, res).cpu().numpy()
+
+    valid_ids = torch.nonzero(on_screen, as_tuple=False).squeeze(-1)
+    c_min = torch.floor(x_min_f[valid_ids]).long().clamp(0, res - 1)
+    c_max = torch.ceil(x_max_f[valid_ids]).long().clamp(0, res - 1)
+    r_min = torch.floor(y_min_f[valid_ids]).long().clamp(0, res - 1)
+    r_max = torch.ceil(y_max_f[valid_ids]).long().clamp(0, res - 1)
+
+    dh = (r_max - r_min + 1).clamp(min=1)
+    dw = (c_max - c_min + 1).clamp(min=1)
+    span = torch.maximum(dh, dw)
+
+    max_i64 = torch.iinfo(torch.int64).max
+    best_depth_bits = torch.full((res * res,), max_i64, dtype=torch.int64, device=dev)
+    chunk_best = torch.empty((res * res,), dtype=torch.int64, device=dev)
+
+    buckets = [
+        (1, 16, 4096),
+        (17, 64, 512),
+        (65, res + 1, 32),
+    ]
+    for lo, hi, chunk_size in buckets:
+        sel = torch.nonzero((span >= lo) & (span <= hi), as_tuple=False).squeeze(-1)
+        if sel.numel() == 0:
+            continue
+        for b_idx, bh, bw in _iter_area_bounded_chunks(sel, dh, dw, chunk_size):
+            t_ids = valid_ids[b_idx]
+
+            dr = torch.arange(bh, device=dev, dtype=torch.long)[None, :, None]
+            dc = torch.arange(bw, device=dev, dtype=torch.long)[None, None, :]
+            rows = (r_min[b_idx, None, None] + dr).expand(-1, bh, bw)
+            cols = (c_min[b_idx, None, None] + dc).expand(-1, bh, bw)
+            in_box = (rows <= r_max[b_idx, None, None]) & (cols <= c_max[b_idx, None, None])
+
+            px_g = cols.float()
+            py_g = rows.float()
+
+            tx0, tx1, tx2 = x0[t_ids, None, None], x1[t_ids, None, None], x2[t_ids, None, None]
+            ty0, ty1, ty2 = y0[t_ids, None, None], y1[t_ids, None, None], y2[t_ids, None, None]
+            den = denom[t_ids, None, None]
+
+            b0 = ((ty1 - ty2) * (px_g - tx2) + (tx2 - tx1) * (py_g - ty2)) / den
+            b1 = ((ty2 - ty0) * (px_g - tx2) + (tx0 - tx2) * (py_g - ty2)) / den
+            b2 = 1.0 - b0 - b1
+
+            inside = in_box & (b0 >= -1e-4) & (b1 >= -1e-4) & (b2 >= -1e-4)
+            if not inside.any():
+                continue
+
+            tri_local, rr, cc = torch.nonzero(inside, as_tuple=True)
+            b0_h = b0[tri_local, rr, cc].clamp(min=0.0)
+            b1_h = b1[tri_local, rr, cc].clamp(min=0.0)
+            b2_h = b2[tri_local, rr, cc].clamp(min=0.0)
+
+            r_hit = rows[tri_local, rr, cc]
+            c_hit = cols[tri_local, rr, cc]
+            flat_pix = r_hit * res + c_hit
+
+            tz_hit = tz[t_ids[tri_local]]
+            # Perspective-correct depth & color interpolation
+            inv_z0 = b0_h / tz_hit[:, 0]
+            inv_z1 = b1_h / tz_hit[:, 1]
+            inv_z2 = b2_h / tz_hit[:, 2]
+            inv_z_sum = (inv_z0 + inv_z1 + inv_z2).clamp(min=1e-8)
+            d_hit = 1.0 / inv_z_sum
+
+            # Positive IEEE-754 float32 bit pattern has bit 31 == 0 and preserves monotonic order
+            d_bits = d_hit.clamp(min=0.0).view(torch.int32).to(torch.int64)
+            closer = d_bits < best_depth_bits[flat_pix]
+            if not closer.any():
+                continue
+
+            fp_c = flat_pix[closer]
+            db_c = d_bits[closer]
+            tl_c = tri_local[closer]
+            iz0_c = inv_z0[closer] / inv_z_sum[closer]
+            iz1_c = inv_z1[closer] / inv_z_sum[closer]
+            iz2_c = inv_z2[closer] / inv_z_sum[closer]
+            tc_hit = tc[t_ids[tl_c]]  # (K, 3, 3)
+            col_c = (
+                tc_hit[:, 0, :] * iz0_c.unsqueeze(-1)
+                + tc_hit[:, 1, :] * iz1_c.unsqueeze(-1)
+                + tc_hit[:, 2, :] * iz2_c.unsqueeze(-1)
+            )
+
+            local_idx = torch.arange(fp_c.numel(), device=dev, dtype=torch.int64)
+            keys = (db_c << 32) | local_idx
+            chunk_best.fill_(max_i64)
+            chunk_best.scatter_reduce_(0, fp_c, keys, reduce="amin", include_self=True)
+
+            won = chunk_best < max_i64
+            if won.any():
+                win_pix = torch.nonzero(won, as_tuple=False).squeeze(-1)
+                win_keys = chunk_best[win_pix]
+                win_idx = win_keys & 0xFFFFFFFF
+                best_depth_bits[win_pix] = win_keys >> 32
+                img_flat[win_pix] = col_c[win_idx]
+                mask_flat[win_pix] = 1.0
+
+    rgb_np = np.clip(img_flat.view(res, res, 3).detach().cpu().numpy().astype(np.float32), 0.0, 1.0)
+    mask_np = np.clip(mask_flat.view(res, res).detach().cpu().numpy().astype(np.float32), 0.0, 1.0)
+    return rgb_np, mask_np
+
+
+def _gsplat_rasterize_view(
+    *,
+    centered: np.ndarray,
+    cols: np.ndarray,
+    opacities: np.ndarray,
+    rot_mat: np.ndarray,
+    res: int,
+    bg_color: tuple[float, float, float],
+    rad: int,
+    scales: np.ndarray | None = None,
+    rotations: np.ndarray | None = None,
+    norm_scale: float = 1.0,
+    cam_dist: float = 2.4,
+    focal: float = 1.65,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Optional CUDA Gaussian splat rendering via `gsplat` when installed."""
+    if torch is None or not torch.cuda.is_available():
+        return None
+    try:
+        import gsplat  # type: ignore[import-not-found]
+    except Exception:
+        return None
+
+    try:
+        dev = torch.device("cuda", torch.cuda.current_device())
+        n_pts = len(centered)
+        means = torch.as_tensor(centered, dtype=torch.float32, device=dev)
+        if rotations is not None and len(rotations) == n_pts:
+            quats = torch.as_tensor(rotations, dtype=torch.float32, device=dev)
+            quats = quats / quats.norm(dim=-1, keepdim=True).clamp(min=1e-8)
+        else:
+            quats = torch.zeros((n_pts, 4), dtype=torch.float32, device=dev)
+            quats[:, 0] = 1.0
+        if scales is not None and len(scales) == n_pts:
+            scales_t = (torch.as_tensor(scales, dtype=torch.float32, device=dev) * float(norm_scale)).clamp(
+                min=1e-4, max=0.5
+            )
+        else:
+            scale_val = max(0.002, (float(rad) / float(res)) * 1.4)
+            scales_t = torch.full((n_pts, 3), scale_val, dtype=torch.float32, device=dev)
+        ops = torch.as_tensor(opacities, dtype=torch.float32, device=dev).clamp(0.0, 1.0)
+        rgbs = torch.as_tensor(cols, dtype=torch.float32, device=dev).clamp(0.0, 1.0)
+
+        viewmat = np.eye(4, dtype=np.float32)
+        viewmat[0, :3] = rot_mat[0]
+        viewmat[1, :3] = -rot_mat[1]
+        viewmat[2, :3] = -rot_mat[2]
+        viewmat[2, 3] = float(cam_dist)
+        viewmats = torch.as_tensor(viewmat, dtype=torch.float32, device=dev).unsqueeze(0)
+
+        f_px = 0.5 * float(focal) * float(res - 1)
+        c_px = 0.5 * float(res - 1)
+        k_mat = np.array([[f_px, 0.0, c_px], [0.0, f_px, c_px], [0.0, 0.0, 1.0]], dtype=np.float32)
+        ks = torch.as_tensor(k_mat, dtype=torch.float32, device=dev).unsqueeze(0)
+        bg_t = torch.tensor(bg_color, dtype=torch.float32, device=dev).unsqueeze(0)
+
+        renders, alphas, _ = gsplat.rasterization(
+            means=means,
+            quats=quats,
+            scales=scales_t,
+            opacities=ops,
+            colors=rgbs,
+            viewmats=viewmats,
+            Ks=ks,
+            width=res,
+            height=res,
+            backgrounds=bg_t,
+        )
+        rgb_np = np.clip(renders[0, ..., :3].detach().cpu().numpy().astype(np.float32), 0.0, 1.0)
+        alpha_np = np.clip(alphas[0, ..., 0].detach().cpu().numpy().astype(np.float32), 0.0, 1.0)
+        return rgb_np, alpha_np
+    except Exception:
+        return None
+
+
+def _render_gaussians_gpu(
+    *,
+    px: np.ndarray,
+    py: np.ndarray,
+    z: np.ndarray,
+    cols: np.ndarray,
+    opacities: np.ndarray,
+    res: int,
+    bg_color: tuple[float, float, float],
+    rad: int,
+    scales: np.ndarray | None = None,
+    norm_scale: float = 1.0,
+    focal: float = 1.65,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Fast vectorized PyTorch GPU (or CPU tensor) projected-splat depth-sorted alpha compositor.
+    Supports projected splat radius from `scales` when present and front-to-back GPU
+    `torch.argsort` sorting without large CPU NumPy sorts.
+    """
+    assert torch is not None
+    dev = torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else torch.device("cpu")
+
+    bg_t = torch.tensor(bg_color, dtype=torch.float32, device=dev)
+    ops_t = torch.as_tensor(opacities, dtype=torch.float32, device=dev).clamp(0.0, 1.0)
+    px_t = torch.as_tensor(px, dtype=torch.float32, device=dev)
+    py_t = torch.as_tensor(py, dtype=torch.float32, device=dev)
+    z_t = torch.as_tensor(z, dtype=torch.float32, device=dev).clamp(min=0.2)
+    cols_t = torch.as_tensor(cols, dtype=torch.float32, device=dev).clamp(0.0, 1.0)
+
+    keep = (
+        (ops_t >= 0.08)
+        & (px_t >= -4.0)
+        & (px_t <= float(res + 3))
+        & (py_t >= -4.0)
+        & (py_t <= float(res + 3))
+    )
+    if not keep.any():
+        img_empty = bg_t.view(1, 1, 3).expand(res, res, 3).cpu().numpy().astype(np.float32)
+        mask_empty = np.zeros((res, res), dtype=np.float32)
+        return img_empty, mask_empty
+
+    px_k = px_t[keep]
+    py_k = py_t[keep]
+    z_k = z_t[keep]
+    cols_k = cols_t[keep]
+    ops_k = ops_t[keep]
+
+    if scales is not None and len(scales) == len(px):
+        sc_t = torch.as_tensor(scales, dtype=torch.float32, device=dev)[keep]
+        if sc_t.ndim == 2:
+            sc_mean = sc_t.mean(dim=-1)
+        else:
+            sc_mean = sc_t
+        world_r = (sc_mean * float(norm_scale)).clamp(min=1e-5, max=0.5)
+        r_proj = (world_r * 0.5 * float(focal) * float(res - 1) / z_k).clamp(min=0.85, max=4.0)
+        r_int = torch.round(r_proj).long().clamp(1, 4)
+        sigma_k = (r_proj * 0.6).clamp(min=0.6)
+    else:
+        r_int = torch.full((px_k.numel(),), max(1, min(4, int(rad))), dtype=torch.long, device=dev)
+        sigma_k = torch.full((px_k.numel(),), max(0.65, 0.65 * float(rad)), dtype=torch.float32, device=dev)
+
+    # Sort front-to-back on GPU (nearest splats first)
+    order = torch.argsort(z_k, descending=False)
+    ix = torch.round(px_k[order]).long()
+    iy = torch.round(py_k[order]).long()
+    s_cols = cols_k[order]
+    s_ops = ops_k[order]
+    s_r = r_int[order]
+    s_sigma = sigma_k[order]
+
+    rgb_flat = torch.zeros((res * res, 3), dtype=torch.float32, device=dev)
+    T_flat = torch.ones((res * res,), dtype=torch.float32, device=dev)
+
+    offset_tensors: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+    for r_val in (1, 2, 3, 4):
+        offs = _DISK_OFFSETS[r_val]
+        dx_t = torch.tensor([o[0] for o in offs], dtype=torch.long, device=dev)
+        dy_t = torch.tensor([o[1] for o in offs], dtype=torch.long, device=dev)
+        d2_t = (dx_t * dx_t + dy_t * dy_t).float()
+        offset_tensors[r_val] = (dx_t, dy_t, d2_t)
+
+    n_splats = int(ix.numel())
+    chunk_size = 32768
+    max_layers = 32
+
+    for start in range(0, n_splats, chunk_size):
+        end = min(n_splats, start + chunk_size)
+        c_ix = ix[start:end]
+        c_iy = iy[start:end]
+        c_cols = s_cols[start:end]
+        c_ops = s_ops[start:end]
+        c_r = s_r[start:end]
+        c_sig = s_sigma[start:end]
+        c_ranks = torch.arange(end - start, dtype=torch.long, device=dev)
+
+        fp_parts: list[torch.Tensor] = []
+        rank_parts: list[torch.Tensor] = []
+        col_parts: list[torch.Tensor] = []
+        alpha_parts: list[torch.Tensor] = []
+
+        for r_val in (1, 2, 3, 4):
+            sel = torch.nonzero(c_r == r_val, as_tuple=False).squeeze(-1)
+            if sel.numel() == 0:
+                continue
+            dx_t, dy_t, d2_t = offset_tensors[r_val]
+            n_off = dx_t.numel()
+            nx = c_ix[sel, None] + dx_t[None, :]
+            ny = c_iy[sel, None] + dy_t[None, :]
+            in_bounds = (nx >= 0) & (nx < res) & (ny >= 0) & (ny < res)
+            if not in_bounds.any():
+                continue
+
+            sig_b = c_sig[sel, None]
+            falloff = torch.exp(-0.5 * d2_t[None, :] / (sig_b * sig_b))
+            a_b = (c_ops[sel, None] * falloff).clamp(0.0, 1.0)
+            col_b = c_cols[sel, None, :].expand(-1, n_off, -1)
+            rk_b = c_ranks[sel, None].expand(-1, n_off)
+            fp_b = ny.clamp(0, res - 1) * res + nx.clamp(0, res - 1)
+
+            fp_parts.append(fp_b[in_bounds])
+            rank_parts.append(rk_b[in_bounds])
+            col_parts.append(col_b[in_bounds])
+            alpha_parts.append(a_b[in_bounds])
+
+        if not fp_parts:
+            continue
+
+        fp_all = torch.cat(fp_parts, dim=0)
+        rk_all = torch.cat(rank_parts, dim=0)
+        col_all = torch.cat(col_parts, dim=0)
+        alpha_all = torch.cat(alpha_parts, dim=0)
+
+        keys = (fp_all << 20) | rk_all
+        p_order = torch.argsort(keys)
+        fp_s = fp_all[p_order]
+        col_s = col_all[p_order]
+        alpha_s = alpha_all[p_order]
+
+        is_new = torch.ones_like(fp_s, dtype=torch.bool)
+        if fp_s.numel() > 1:
+            is_new[1:] = fp_s[1:] != fp_s[:-1]
+        group_starts = torch.nonzero(is_new, as_tuple=False).squeeze(-1)
+        group_ends = torch.empty_like(group_starts)
+        if group_starts.numel() > 1:
+            group_ends[:-1] = group_starts[1:]
+        group_ends[-1] = fp_s.numel()
+        counts = (group_ends - group_starts).clamp(max=max_layers)
+
+        active_starts = group_starts
+        active_rem = counts
+        while active_starts.numel() > 0:
+            pix = fp_s[active_starts]
+            c = col_s[active_starts]
+            a = alpha_s[active_starts]
+            t_cur = T_flat[pix]
+            rgb_flat[pix] += (t_cur * a).unsqueeze(-1) * c
+            T_flat[pix] = t_cur * (1.0 - a)
+
+            active_rem = active_rem - 1
+            keep_a = active_rem > 0
+            if not keep_a.any():
+                break
+            active_starts = active_starts[keep_a] + 1
+            active_rem = active_rem[keep_a]
+
+    rgb_flat += T_flat.unsqueeze(-1) * bg_t.view(1, 3)
+    mask_flat = 1.0 - T_flat
+    rgb_np = np.clip(rgb_flat.view(res, res, 3).detach().cpu().numpy().astype(np.float32), 0.0, 1.0)
+    mask_np = np.clip(mask_flat.view(res, res).detach().cpu().numpy().astype(np.float32), 0.0, 1.0)
+    return rgb_np, mask_np
+
+
+def _render_gaussians_numpy_fallback(
+    *,
+    px: np.ndarray,
+    py: np.ndarray,
+    z: np.ndarray,
+    cols: np.ndarray,
+    raw_ops: np.ndarray,
+    res: int,
+    img: np.ndarray,
+    mask: np.ndarray,
+    offsets: tuple[tuple[int, int], ...],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Pure NumPy fallback Gaussian compositor when PyTorch is unavailable."""
+    keep = raw_ops >= 0.08
+    sample_px = px[keep]
+    sample_py = py[keep]
+    sample_z = z[keep]
+    sample_col = cols[keep]
+    sample_op = raw_ops[keep]
+    if len(sample_z) == 0:
+        return img, mask
+
+    order = np.argsort(-sample_z)
+    ix = np.round(sample_px[order]).astype(np.int32)
+    iy = np.round(sample_py[order]).astype(np.int32)
+    scol = sample_col[order]
+    sop = sample_op[order]
+
+    valid = (ix >= 0) & (ix < res) & (iy >= 0) & (iy < res)
+    ix, iy, scol, sop = ix[valid], iy[valid], scol[valid], sop[valid]
+    if len(ix) == 0:
+        return img, mask
+
+    n_off = len(offsets)
+    dx_arr = np.asarray([o[0] for o in offsets], dtype=np.int32)
+    dy_arr = np.asarray([o[1] for o in offsets], dtype=np.int32)
+    nx_all = np.clip(ix[:, None] + dx_arr[None, :], 0, res - 1).reshape(-1)
+    ny_all = np.clip(iy[:, None] + dy_arr[None, :], 0, res - 1).reshape(-1)
+    fp_all = (ny_all * res + nx_all).astype(np.int32)
+    col_all = np.repeat(scol, n_off, axis=0)
+    op_all = np.repeat(sop, n_off)
+
+    p_order = np.argsort(fp_all, kind="stable")
+    fp_s = fp_all[p_order]
+    col_s = col_all[p_order]
+    op_s = op_all[p_order]
+
+    is_new = np.empty(len(fp_s), dtype=bool)
+    is_new[0] = True
+    is_new[1:] = fp_s[1:] != fp_s[:-1]
+    group_starts = np.flatnonzero(is_new)
+    group_ends = np.empty_like(group_starts)
+    group_ends[:-1] = group_starts[1:]
+    group_ends[-1] = len(fp_s)
+    counts = group_ends - group_starts
+
+    max_layers = 48
+    over = counts > max_layers
+    if np.any(over):
+        group_starts[over] += counts[over] - max_layers
+        counts[over] = max_layers
+
+    img_flat = img.reshape(-1, 3)
+    mask_flat = mask.reshape(-1)
+    active_starts = group_starts
+    active_rem = counts
+    while len(active_starts) > 0:
+        pix = fp_s[active_starts]
+        c = col_s[active_starts]
+        a = op_s[active_starts, None]
+        img_flat[pix] = c * a + img_flat[pix] * (1.0 - a)
+        mask_flat[pix] = a[:, 0] + mask_flat[pix] * (1.0 - a[:, 0])
+        active_rem = active_rem - 1
+        keep_a = active_rem > 0
+        if not np.any(keep_a):
+            break
+        active_starts = active_starts[keep_a] + 1
+        active_rem = active_rem[keep_a]
+
+    return np.clip(img, 0.0, 1.0), np.clip(mask, 0.0, 1.0)
+
+
 def render_3d_view(
     *,
     positions: np.ndarray,
@@ -1377,6 +2019,8 @@ def render_3d_view(
     faces: np.ndarray | None = None,
     normals: np.ndarray | None = None,
     opacities: np.ndarray | None = None,
+    scales: np.ndarray | None = None,
+    rotations: np.ndarray | None = None,
     azimuth_deg: float = 30.0,
     elevation_deg: float = 20.0,
     resolution: int = 512,
@@ -1398,12 +2042,13 @@ def render_3d_view(
 
     cols = np.clip(np.asarray(colors, dtype=np.float32)[:, :3], 0.0, 1.0)
 
-    # Center and normalize coordinates into [-0.82, 0.82]
+    # Center and normalize coordinates into [-0.80, 0.80]
     center = 0.5 * (pts.min(axis=0) + pts.max(axis=0))
     centered = pts - center
     max_extent = float(np.max(np.linalg.norm(centered, axis=-1)))
+    norm_scale = (0.80 / max_extent) if max_extent > 1e-6 else 1.0
     if max_extent > 1e-6:
-        centered = centered / max_extent * 0.80
+        centered = centered * norm_scale
 
     az = math.radians(float(azimuth_deg))
     el = math.radians(float(elevation_deg))
@@ -1436,6 +2081,8 @@ def render_3d_view(
     focal = 1.65
     px = ((cam_pts[:, 0] * focal / z) * 0.5 + 0.5) * (res - 1)
     py = ((-cam_pts[:, 1] * focal / z) * 0.5 + 0.5) * (res - 1)
+    rad = max(1, min(4, int(point_radius)))
+    offsets = _DISK_OFFSETS[rad]
 
     if faces is not None and len(faces) > 0:
         tris = np.asarray(faces, dtype=np.int32)
@@ -1451,7 +2098,23 @@ def render_3d_view(
             shade = 0.32 + 0.68 * ndotl[:, None]
             shaded_cols = np.clip(cols * shade, 0.0, 1.0)
 
-        # Sample face centroids + vertices + edge midpoints for fast dense rasterization
+        if torch is not None and torch.cuda.is_available():
+            try:
+                return _gpu_rasterize_mesh_view(
+                    cam_pts=cam_pts,
+                    px=px,
+                    py=py,
+                    z=z,
+                    tris=tris,
+                    shaded_cols=shaded_cols,
+                    res=res,
+                    bg_color=bg_color,
+                    focal=focal,
+                )
+            except Exception as exc:
+                logger.debug("GPU mesh rasterizer failed, falling back to CPU: %s", exc)
+
+        # CPU fallback: sample vertices, centroids, and edge midpoints
         v0, v1, v2 = tris[:, 0], tris[:, 1], tris[:, 2]
         sample_px = np.concatenate(
             [
@@ -1490,53 +2153,82 @@ def render_3d_view(
                 0.5 * (shaded_cols[v2] + shaded_cols[v0]),
             ]
         )
-        sample_op = np.ones(len(sample_z), dtype=np.float32)
-    else:
-        sample_px = px
-        sample_py = py
-        sample_z = z
-        sample_col = cols
-        sample_op = (
-            np.clip(np.asarray(opacities, dtype=np.float32), 0.0, 1.0)
-            if opacities is not None
-            else np.ones(len(z), dtype=np.float32)
-        )
 
-    keep = sample_op >= 0.08
-    sample_px = sample_px[keep]
-    sample_py = sample_py[keep]
-    sample_z = sample_z[keep]
-    sample_col = sample_col[keep]
-    sample_op = sample_op[keep]
+        # Single back-to-front sort + direct z-buffer disk stamping (no 9x concatenation / double argsort)
+        order = np.argsort(-sample_z)
+        ix = np.round(sample_px[order]).astype(np.int32)
+        iy = np.round(sample_py[order]).astype(np.int32)
+        scol = sample_col[order]
+        sz = sample_z[order]
 
-    # Sort back-to-front (painter's order)
-    order = np.argsort(-sample_z)
-    ix = np.round(sample_px[order]).astype(np.int32)
-    iy = np.round(sample_py[order]).astype(np.int32)
-    scol = sample_col[order]
-    sop = sample_op[order]
+        valid = (ix >= 0) & (ix < res) & (iy >= 0) & (iy < res)
+        ix, iy, scol, sz = ix[valid], iy[valid], scol[valid], sz[valid]
 
-    valid = (ix >= 0) & (ix < res) & (iy >= 0) & (iy < res)
-    ix, iy, scol, sop = ix[valid], iy[valid], scol[valid], sop[valid]
+        zbuf = np.full((res, res), np.inf, dtype=np.float32)
+        for dx, dy in offsets:
+            nx = np.clip(ix + dx, 0, res - 1)
+            ny = np.clip(iy + dy, 0, res - 1)
+            closer = sz <= zbuf[ny, nx]
+            if np.any(closer):
+                cy, cx = ny[closer], nx[closer]
+                zbuf[cy, cx] = sz[closer]
+                img[cy, cx] = scol[closer]
+                mask[cy, cx] = 1.0
 
-    rad = max(1, int(point_radius))
-    offsets = [(0, 0)]
-    if rad >= 2:
-        offsets = [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1), (0, 0)]
-    if len(offsets) == 1:
-        img[iy, ix] = scol
-        mask[iy, ix] = np.maximum(mask[iy, ix], sop)
-    else:
-        all_nx = np.concatenate([np.clip(ix + dx, 0, res - 1) for dx, _ in offsets])
-        all_ny = np.concatenate([np.clip(iy + dy, 0, res - 1) for _, dy in offsets])
-        all_col = np.tile(scol, (len(offsets), 1))
-        all_op = np.tile(sop, len(offsets))
-        all_z = np.tile(sample_z[order][valid], len(offsets))
-        z_order = np.argsort(-all_z, kind="stable")
-        img[all_ny[z_order], all_nx[z_order]] = all_col[z_order]
-        mask[all_ny[z_order], all_nx[z_order]] = np.maximum(mask[all_ny[z_order], all_nx[z_order]], all_op[z_order])
+        return np.clip(img, 0.0, 1.0), np.clip(mask, 0.0, 1.0)
 
-    return np.clip(img, 0.0, 1.0), np.clip(mask, 0.0, 1.0)
+    # Gaussian splat / point cloud path (faces is None)
+    raw_ops = (
+        np.clip(np.asarray(opacities, dtype=np.float32), 0.0, 1.0)
+        if opacities is not None
+        else np.ones(len(z), dtype=np.float32)
+    )
+    gsplat_out = _gsplat_rasterize_view(
+        centered=centered,
+        cols=cols,
+        opacities=raw_ops,
+        rot_mat=rot_mat,
+        res=res,
+        bg_color=bg_color,
+        rad=rad,
+        scales=scales,
+        rotations=rotations,
+        norm_scale=norm_scale,
+        cam_dist=cam_dist,
+        focal=focal,
+    )
+    if gsplat_out is not None:
+        return gsplat_out
+
+    if torch is not None:
+        try:
+            return _render_gaussians_gpu(
+                px=px,
+                py=py,
+                z=z,
+                cols=cols,
+                opacities=raw_ops,
+                res=res,
+                bg_color=bg_color,
+                rad=rad,
+                scales=scales,
+                norm_scale=norm_scale,
+                focal=focal,
+            )
+        except Exception as exc:
+            logger.debug("PyTorch Gaussian splat renderer failed, falling back to NumPy: %s", exc)
+
+    return _render_gaussians_numpy_fallback(
+        px=px,
+        py=py,
+        z=z,
+        cols=cols,
+        raw_ops=raw_ops,
+        res=res,
+        img=img,
+        mask=mask,
+        offsets=offsets,
+    )
 
 
 def render_4view_contact_sheet(
@@ -1546,6 +2238,8 @@ def render_4view_contact_sheet(
     faces: np.ndarray | None = None,
     normals: np.ndarray | None = None,
     opacities: np.ndarray | None = None,
+    scales: np.ndarray | None = None,
+    rotations: np.ndarray | None = None,
     tile_resolution: int = 256,
 ) -> Any:
     """Render a 2x2 multi-angle preview contact sheet (Front, Right, Back, Iso) as a ComfyUI IMAGE tensor."""
@@ -1558,6 +2252,8 @@ def render_4view_contact_sheet(
             faces=faces,
             normals=normals,
             opacities=opacities,
+            scales=scales,
+            rotations=rotations,
             azimuth_deg=az,
             elevation_deg=el,
             resolution=tile_resolution,
@@ -1569,12 +2265,70 @@ def render_4view_contact_sheet(
     return numpy_batch_to_tensor(grid)
 
 
+def load_mesh_file(mesh_path: str | Path) -> dict[str, Any]:
+    """
+    Load a 3D mesh file (.glb, .obj, .ply, or .vrm) into a canonical ZIGGART_MESH dict.
+    Uses `avatar_nodes.load_vrm_or_glb_avatar` for `.vrm` (and as a fallback for `.glb`),
+    and `trimesh.load` + `_extract_trimesh_arrays` for general meshes.
+    """
+    resolved = Path(os.path.expandvars(os.path.expanduser(str(mesh_path).strip()))).resolve()
+    if not resolved.is_file():
+        raise FileNotFoundError(f"Mesh file not found: {resolved}")
+
+    suffix = resolved.suffix.lower()
+    if suffix == ".vrm":
+        try:
+            from . import avatar_nodes as _avatar_nodes  # type: ignore[import-not-found]
+        except ImportError:
+            import avatar_nodes as _avatar_nodes  # type: ignore[import-not-found]
+        loaded_vrm = _avatar_nodes.load_vrm_or_glb_avatar(resolved)
+        if isinstance(loaded_vrm, dict) and len(loaded_vrm.get("vertices", [])) > 0:
+            return {
+                "vertices": loaded_vrm["vertices"],
+                "faces": loaded_vrm["faces"],
+                "vertex_colors": loaded_vrm["vertex_colors"],
+                "normals": loaded_vrm["normals"],
+                "path": str(resolved),
+            }
+
+    try:
+        import trimesh
+
+        load_kwargs: dict[str, Any] = {"file_type": "glb"} if suffix == ".vrm" else {}
+        loaded_mesh = trimesh.load(str(resolved), **load_kwargs)
+        arrs = _extract_trimesh_arrays(loaded_mesh)
+        if len(arrs.get("vertices", [])) > 0:
+            arrs["path"] = str(resolved)
+            return arrs
+    except Exception as exc:
+        if suffix not in (".vrm", ".glb"):
+            raise Ziggart3DError(f"Failed to load mesh '{resolved}': {exc}") from exc
+
+    if suffix in (".vrm", ".glb"):
+        try:
+            from . import avatar_nodes as _avatar_nodes  # type: ignore[import-not-found]
+        except ImportError:
+            import avatar_nodes as _avatar_nodes  # type: ignore[import-not-found]
+        loaded_vrm = _avatar_nodes.load_vrm_or_glb_avatar(resolved)
+        if isinstance(loaded_vrm, dict) and len(loaded_vrm.get("vertices", [])) > 0:
+            return {
+                "vertices": loaded_vrm["vertices"],
+                "faces": loaded_vrm["faces"],
+                "vertex_colors": loaded_vrm["vertex_colors"],
+                "normals": loaded_vrm["normals"],
+                "path": str(resolved),
+            }
+
+    raise Ziggart3DError(f"Failed to load mesh '{resolved}': no geometry found.")
+
+
 def _extract_trimesh_arrays(mesh_obj: Any) -> dict[str, Any]:
     """Extract vertices, faces, vertex_colors, and normals from a trimesh.Trimesh or Scene object."""
-    if hasattr(mesh_obj, "dump"):
-        # trimesh.Scene -> concatenate geometries
-        geoms = mesh_obj.dump(concatenate=True)
-        mesh_obj = geoms
+    if hasattr(mesh_obj, "to_geometry"):
+        # trimesh.Scene -> collapse into a single Trimesh geometry
+        mesh_obj = mesh_obj.to_geometry()
+    elif hasattr(mesh_obj, "dump"):
+        mesh_obj = mesh_obj.dump(concatenate=True)
 
     verts = np.asarray(getattr(mesh_obj, "vertices", np.zeros((0, 3))), dtype=np.float32)
     faces = np.asarray(getattr(mesh_obj, "faces", np.zeros((0, 3))), dtype=np.int32)
@@ -1964,8 +2718,14 @@ def _pure_torch_custom_rasterize(
     if num_faces == 0:
         return findices, barycentric
 
-    tv = v_clip[f_idx].float()  # (Nf, 3, 4)
-    tw = tv[..., 3].clamp(min=1e-6)
+    tv_all = v_clip[f_idx].float()  # (Nf, 3, 4)
+    valid_w = torch.isfinite(tv_all).all(dim=(1, 2)) & (tv_all[..., 3] > 1e-6).all(dim=1)
+    if not valid_w.any():
+        return findices, barycentric
+
+    orig_tri_ids = torch.nonzero(valid_w, as_tuple=False).squeeze(-1)
+    tv = tv_all[orig_tri_ids]
+    tw = tv[..., 3]
     sx = (tv[..., 0] / tw * 0.5 + 0.5) * (width - 1) + 0.5
     sy = (tv[..., 1] / tw * 0.5 + 0.5) * (height - 1) + 0.5
     sz = tv[..., 2] / tw * 0.49999 + 0.5
@@ -1978,9 +2738,13 @@ def _pure_torch_custom_rasterize(
     dh = (r_max - r_min + 1).clamp(min=1)
     dw = (c_max - c_min + 1).clamp(min=1)
     span = torch.maximum(dh, dw)
-    all_tri_ids = torch.arange(num_faces, device=dev, dtype=torch.long)
+    all_tri_ids = torch.arange(int(tv.shape[0]), device=dev, dtype=torch.long)
 
-    zbuf = torch.full((height, width), 1e10, dtype=torch.float32, device=dev)
+    max_i64 = torch.iinfo(torch.int64).max
+    zbuf_flat = torch.full((height * width,), max_i64, dtype=torch.int64, device=dev)
+    chunk_best = torch.empty((height * width,), dtype=torch.int64, device=dev)
+    findices_flat = findices.view(-1)
+    bary_flat = barycentric.view(-1, 3)
 
     buckets = [
         (1, 16, 4096),
@@ -1991,10 +2755,7 @@ def _pure_torch_custom_rasterize(
         b_tris = all_tri_ids[(span >= lo) & (span <= hi)]
         if b_tris.numel() == 0:
             continue
-        for start in range(0, int(b_tris.numel()), chunk_size):
-            t_ids = b_tris[start : start + chunk_size]
-            bh = int(dh[t_ids].max().item())
-            bw = int(dw[t_ids].max().item())
+        for t_ids, bh, bw in _iter_area_bounded_chunks(b_tris, dh, dw, chunk_size):
             dr = torch.arange(bh, device=dev, dtype=torch.long)[None, :, None]
             dc = torch.arange(bw, device=dev, dtype=torch.long)[None, None, :]
             rows = (r_min[t_ids, None, None] + dr).expand(-1, bh, bw)
@@ -2033,20 +2794,34 @@ def _pure_torch_custom_rasterize(
             r_hit = rows[inside]
             c_hit = cols[inside]
             d_hit = depth[inside]
-            t_hit = (t_ids[:, None, None].expand_as(rows)[inside] + 1).to(torch.int32)
+            t_hit = (orig_tri_ids[t_ids][:, None, None].expand_as(rows)[inside] + 1).to(torch.int32)
             b_hit = torch.stack([pb0[inside], pb1[inside], pb2[inside]], dim=-1)
 
-            # Sort descending by depth so closest triangle overwrites last
-            order = torch.argsort(d_hit, descending=True)
-            r_ord = r_hit[order]
-            c_ord = c_hit[order]
-            d_ord = d_hit[order]
-            closer = d_ord <= zbuf[r_ord, c_ord]
-            r_win = r_ord[closer]
-            c_win = c_ord[closer]
-            zbuf[r_win, c_win] = d_ord[closer]
-            findices[r_win, c_win] = t_hit[order][closer]
-            barycentric[r_win, c_win] = b_hit[order][closer]
+            # Deterministic z-buffer resolve via packed int64 (depth_u32 << 32) | local_idx scatter_reduce("amin")
+            flat_pix = r_hit * width + c_hit
+            # Shift by +10.0 so positive IEEE-754 float32 bits preserve monotonic order with sign bit == 0
+            d_bits = (d_hit + 10.0).clamp(min=0.0).view(torch.int32).to(torch.int64)
+            closer = d_bits < zbuf_flat[flat_pix]
+            if not closer.any():
+                continue
+
+            fp_c = flat_pix[closer]
+            db_c = d_bits[closer]
+            t_c = t_hit[closer]
+            b_c = b_hit[closer]
+            local_idx = torch.arange(fp_c.numel(), device=dev, dtype=torch.int64)
+            keys = (db_c << 32) | local_idx
+            chunk_best.fill_(max_i64)
+            chunk_best.scatter_reduce_(0, fp_c, keys, reduce="amin", include_self=True)
+
+            won = chunk_best < max_i64
+            if won.any():
+                win_pix = torch.nonzero(won, as_tuple=False).squeeze(-1)
+                win_keys = chunk_best[win_pix]
+                win_idx = win_keys & 0xFFFFFFFF
+                zbuf_flat[win_pix] = win_keys >> 32
+                findices_flat[win_pix] = t_c[win_idx]
+                bary_flat[win_pix] = b_c[win_idx]
 
     return findices, barycentric
 
@@ -2073,7 +2848,7 @@ def _install_zero_build_3d_shims(vendor_root: Path, auto_install: bool = True) -
     for mod_name, repo_url, folder_name in extra_git_deps:
         repo_dir = vendor_root / folder_name
         if repo_dir.is_dir() and str(repo_dir) not in sys.path:
-            sys.path.insert(0, str(repo_dir))
+            sys.path.append(str(repo_dir))
         if importlib.util.find_spec(mod_name) is None and auto_install:
             if not (repo_dir / ".git").exists():
                 if allow_runtime_install:
@@ -2091,7 +2866,7 @@ def _install_zero_build_3d_shims(vendor_root: Path, auto_install: bool = True) -
                 else:
                     missing_git_deps.append((mod_name, repo_url, repo_dir))
             if repo_dir.is_dir() and str(repo_dir) not in sys.path:
-                sys.path.insert(0, str(repo_dir))
+                sys.path.append(str(repo_dir))
 
     if missing_git_deps:
         cmds = "; ".join(f"git clone --depth 1 {url} \"{dst}\"" for _, url, dst in missing_git_deps)
@@ -2373,7 +3148,7 @@ def _ensure_backend_installed(package_name: str, auto_install: bool = True) -> b
         _, folder_name = _BACKEND_REPOS[package_name]
         local_repo = vendor_root / folder_name
         if local_repo.is_dir() and str(local_repo) not in sys.path:
-            sys.path.insert(0, str(local_repo))
+            sys.path.append(str(local_repo))
 
     try:
         import importlib.util
@@ -2407,12 +3182,12 @@ def _ensure_backend_installed(package_name: str, auto_install: bool = True) -> b
         clone_cmd = ["git", "clone", "--depth", "1", repo_url, str(target_dir)]
         try:
             subprocess.run(clone_cmd, check=False, capture_output=True, text=True, timeout=180, env=git_env)
-        except subprocess.TimeoutExpired:
+        except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
             pass
 
     if target_dir.is_dir():
         if str(target_dir) not in sys.path:
-            sys.path.insert(0, str(target_dir))
+            sys.path.append(str(target_dir))
         if (target_dir / "setup.py").is_file() or (target_dir / "pyproject.toml").is_file():
             pip_cmd = [sys.executable, "-m", "pip", "install", "--no-build-isolation", "-e", str(target_dir)]
             try:
@@ -2441,6 +3216,22 @@ def _ensure_backend_installed(package_name: str, auto_install: bool = True) -> b
 
 
 
+def _normalize_idol_camera(raw_cam: Any) -> dict[str, float]:
+    if isinstance(raw_cam, str):
+        try:
+            raw_cam = json.loads(raw_cam)
+        except Exception:
+            raw_cam = None
+    if not isinstance(raw_cam, dict) or not raw_cam:
+        return dict(DEFAULT_IDOL_CAMERA)
+    return {
+        "azimuth": float(raw_cam.get("azimuth", raw_cam.get("yaw", DEFAULT_IDOL_CAMERA["azimuth"]))),
+        "elevation": float(raw_cam.get("elevation", raw_cam.get("pitch", DEFAULT_IDOL_CAMERA["elevation"]))),
+        "fov": float(raw_cam.get("fov", DEFAULT_IDOL_CAMERA["fov"])),
+        "distance": float(raw_cam.get("distance", raw_cam.get("radius", DEFAULT_IDOL_CAMERA["distance"]))),
+    }
+
+
 class Ziggart3DModelManager:
     """
     Manages in-process 3D generation pipelines (Idol, SPAR3D, Hunyuan3D-2mini)
@@ -2453,6 +3244,7 @@ class Ziggart3DModelManager:
         self._active_kind: str | None = None
         self._active_key: tuple[Any, ...] | None = None
         self._pipeline: Any = None
+        self._last_idol_camera: dict[str, float] = dict(DEFAULT_IDOL_CAMERA)
 
     def unload(self) -> None:
         with self._lock:
@@ -2480,7 +3272,7 @@ class Ziggart3DModelManager:
 
     def _prepare_vram(self, kind: str, key: tuple[Any, ...], unload_comfy_models: bool) -> bool:
         """Returns True if the requested pipeline is already loaded."""
-        if self._pipeline is not None and self._active_kind == kind and self._active_key == key:
+        if self._pipeline is not None and self._active_key == key and self._active_kind in (kind, None):
             return True
         self.unload()
         _release_other_ziggart_vram()
@@ -2503,15 +3295,11 @@ class Ziggart3DModelManager:
         output_ply_path: Path,
         auto_download_weights: bool = True,
         prune_opacity_threshold: float = 0.05,
-    ) -> tuple[Path, Image.Image]:
+    ) -> tuple[Path, Image.Image, dict[str, float]]:
         with self._lock:
-            _release_other_ziggart_vram()
-            if unload_comfy_models:
-                release_comfy_vram()
-
+            self._last_idol_camera = dict(DEFAULT_IDOL_CAMERA)
             key = ("idol", model_id_or_path, precision)
-            if self._active_kind != "idol" or self._active_key != key:
-                self.unload()
+            self._prepare_vram("idol", key, unload_comfy_models)
 
             # Guard against broken/stub flash_attn packages on Windows where
             # importlib.util.find_spec("flash_attn") is not None but flash_attn_func is None
@@ -2533,17 +3321,48 @@ class Ziggart3DModelManager:
             if not has_working_flash_attn:
                 env_updates["ATTN_BACKEND"] = "sdpa"
 
-            with _temporary_env(**env_updates):
-                if auto_download_weights:
-                    try:
-                        ensure_all_idol_models_cached(
-                            precision=precision,
-                            auto_download=True,
-                            hf_token=hf_token,
-                        )
-                    except Exception:
-                        pass
+            cached_manifest: dict[str, Any] | None = None
+            try:
+                cached_manifest = ensure_all_idol_models_cached(
+                    precision=precision,
+                    auto_download=bool(auto_download_weights),
+                    hf_token=hf_token,
+                )
+            except Exception:
+                cached_manifest = None
 
+            local_weight_paths: dict[str, str] = {}
+            if isinstance(cached_manifest, dict):
+                for wk, winfo in (cached_manifest.get("weights") or {}).items():
+                    if isinstance(winfo, dict) and winfo.get("status") == "ready" and winfo.get("path"):
+                        local_weight_paths[wk] = str(winfo["path"])
+            else:
+                prec_key = "fp32" if str(precision).lower() == "fp32" else "fp16"
+                for wk in (f"idol_denoiser_{prec_key}", f"idol_vae_{prec_key}", "triposplat_dino", "triposplat_flux2_vae"):
+                    p = find_or_download_idol_weight(wk, auto_download=False, hf_token=hf_token)
+                    if p is not None and p.is_file():
+                        local_weight_paths[wk] = str(p)
+
+            local_weights_root = ""
+            if local_weight_paths:
+                try:
+                    local_weights_root = os.path.commonpath(
+                        [str(Path(p).parent) for p in local_weight_paths.values()]
+                    )
+                except Exception:
+                    local_weights_root = str(get_3d_models_root() / "idol")
+                env_updates["IDOL_LOCAL_WEIGHTS_DIR"] = local_weights_root
+                for wk, wp in local_weight_paths.items():
+                    if wk.startswith("idol_denoiser_"):
+                        env_updates["IDOL_DENOISER_PATH"] = wp
+                    elif wk.startswith("idol_vae_"):
+                        env_updates["IDOL_VAE_PATH"] = wp
+                    elif wk == "triposplat_dino":
+                        env_updates["IDOL_DINO_PATH"] = wp
+                    elif wk == "triposplat_flux2_vae":
+                        env_updates["IDOL_FLUX2_VAE_PATH"] = wp
+
+            with _temporary_env(**env_updates):
                 _ensure_backend_installed("idol", auto_install=_runtime_pip_allowed())
 
                 # Strategy 1: Direct Python SDK (`idol` package from `speridlabs/idol-sdk`)
@@ -2565,12 +3384,28 @@ class Ziggart3DModelManager:
                             or getattr(idol, "Idol", None)
                         )
                         if loader_fn is not None:
-                            dinov3_dtype = "bf16" if precision in ("bf16", "fp16") else "fp32"
+                            prec_norm = str(precision).lower().strip()
+                            if prec_norm == "fp16":
+                                dinov3_dtype = "fp16"
+                            elif prec_norm == "bf16":
+                                dinov3_dtype = "bf16"
+                            else:
+                                dinov3_dtype = "fp32"
                             if hasattr(loader_fn, "from_pretrained"):
+                                fp_kwargs: dict[str, Any] = {"dinov3_dtype": dinov3_dtype}
+                                if local_weights_root:
+                                    try:
+                                        sig = inspect.signature(loader_fn.from_pretrained)
+                                        if "local_weights_dir" in sig.parameters:
+                                            fp_kwargs["local_weights_dir"] = local_weights_root
+                                        elif "weights_dir" in sig.parameters:
+                                            fp_kwargs["weights_dir"] = local_weights_root
+                                    except (TypeError, ValueError):
+                                        pass
                                 try:
                                     self._pipeline = loader_fn.from_pretrained(
                                         model_id_or_path,
-                                        dinov3_dtype=dinov3_dtype,
+                                        **fp_kwargs,
                                     )
                                 except TypeError:
                                     self._pipeline = loader_fn.from_pretrained(model_id_or_path)
@@ -2597,15 +3432,24 @@ class Ziggart3DModelManager:
 
                         if isinstance(result, dict):
                             preprocessed = result.get("preprocessed_image") or result.get("input_image") or pil_image
+                            raw_cam = result.get("camera") or result.get("camera_params")
                         else:
                             preprocessed = (
                                 getattr(result, "preprocessed_image", None)
                                 or getattr(result, "input_image", None)
                                 or pil_image
                             )
+                            raw_cam = getattr(result, "camera", None) or getattr(result, "camera_params", None)
+                        cam_dict = _normalize_idol_camera(raw_cam)
+                        self._last_idol_camera = dict(cam_dict)
+
                         if free_vram_after:
                             self.unload()
-                        if output_ply_path.is_file() and float(prune_opacity_threshold) > 0.0:
+                        if not output_ply_path.is_file():
+                            raise Ziggart3DError(
+                                f"Idol Python pipeline completed without producing output PLY: {output_ply_path}"
+                            )
+                        if float(prune_opacity_threshold) > 0.0:
                             try:
                                 s = load_gaussian_ply(output_ply_path)
                                 pr = prune_gaussian_splat(s, opacity_threshold=float(prune_opacity_threshold))
@@ -2619,7 +3463,7 @@ class Ziggart3DModelManager:
                                 )
                             except Exception:
                                 pass
-                        return output_ply_path, preprocessed
+                        return output_ply_path, preprocessed, cam_dict
                 except ImportError:
                     pass
                 except Exception as exc:
@@ -2665,7 +3509,10 @@ class Ziggart3DModelManager:
                         str(out_dir),
                     ]
                     env = os.environ.copy()
-                    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+                    try:
+                        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False, timeout=600)
+                    except subprocess.TimeoutExpired as exc:
+                        raise Ziggart3DError("idol.sample timed out after 600s.") from exc
                     if proc.returncode != 0:
                         err_msg = (proc.stderr or proc.stdout or "Unknown error").strip()
                         raise Ziggart3DError(f"idol.sample failed (exit {proc.returncode}): {err_msg}")
@@ -2677,13 +3524,25 @@ class Ziggart3DModelManager:
                         raise Ziggart3DError("idol.sample finished but did not produce a .ply file.")
 
                     shutil.copyfile(ply_candidates[0], output_ply_path)
+                    if not output_ply_path.is_file():
+                        raise Ziggart3DError(f"Failed to copy Idol output PLY to {output_ply_path}.")
+                    cam_dict = dict(DEFAULT_IDOL_CAMERA)
+                    cam_jsons = sorted(out_dir.rglob("*camera*.json"))
+                    if cam_jsons:
+                        try:
+                            cam_dict = _normalize_idol_camera(
+                                json.loads(cam_jsons[0].read_text(encoding="utf-8"))
+                            )
+                        except Exception:
+                            cam_dict = dict(DEFAULT_IDOL_CAMERA)
+                    self._last_idol_camera = dict(cam_dict)
                     input_pngs = sorted(out_dir.rglob("*_input.png"))
                     if input_pngs:
                         with Image.open(input_pngs[0]) as in_pil:
                             preprocessed = in_pil.convert("RGBA")
                     else:
                         preprocessed = pil_image
-                    if output_ply_path.is_file() and float(prune_opacity_threshold) > 0.0:
+                    if float(prune_opacity_threshold) > 0.0:
                         try:
                             s = load_gaussian_ply(output_ply_path)
                             pr = prune_gaussian_splat(s, opacity_threshold=float(prune_opacity_threshold))
@@ -2697,7 +3556,7 @@ class Ziggart3DModelManager:
                             )
                         except Exception:
                             pass
-                    return output_ply_path, preprocessed
+                    return output_ply_path, preprocessed, cam_dict
 
     def run_spar3d(
         self,
@@ -2930,7 +3789,7 @@ class Ziggart3DModelManager:
 
                 gen = None
                 if torch is not None and seed >= 0:
-                    gen = torch.manual_seed(int(seed))
+                    gen = torch.Generator(device=device).manual_seed(int(seed))
 
                 shape_out = self._pipeline(
                     image=rgba_image,
@@ -3109,13 +3968,14 @@ class ZiggartIdolImageToGaussian:
     CATEGORY = "Ziggart/3D"
     FUNCTION = "generate_gaussian"
     OUTPUT_NODE = True
-    RETURN_TYPES = ("STRING", "ZIGGART_GSPLAT", "IMAGE", "IMAGE")
-    RETURN_NAMES = ("ply_path", "gsplat_data", "preprocessed_image", "preview_image")
+    RETURN_TYPES = ("STRING", "ZIGGART_GSPLAT", "IMAGE", "IMAGE", "STRING")
+    RETURN_NAMES = ("ply_path", "gsplat_data", "preprocessed_image", "preview_image", "camera_json")
     OUTPUT_TOOLTIPS = (
         "Absolute path to the generated 3D Gaussian Splat (.ply) file.",
         "In-memory Gaussian Splat data for ZiggartGaussianToMesh or Ziggart3DTurntableRenderer.",
         "Preprocessed / background-stripped input image.",
         "2x2 multi-angle preview contact sheet of the 3D Gaussian Splat.",
+        "Predicted input camera parameters JSON for ZiggartIdolInputCamera.",
     )
 
     @classmethod
@@ -3209,7 +4069,7 @@ class ZiggartIdolImageToGaussian:
         hf_token: str = "",
         auto_download_weights: bool = True,
         prune_opacity_threshold: float = 0.05,
-    ) -> tuple[str, dict[str, Any], Any, Any]:
+    ) -> tuple[str, dict[str, Any], Any, Any, str]:
         pil_img = tensor_to_pil(image, mask=mask)
         clean_prefix = str(filename_prefix).strip()
         if not clean_prefix or clean_prefix.lower() in ("true", "false"):
@@ -3220,7 +4080,7 @@ class ZiggartIdolImageToGaussian:
         if not clean_model_id or clean_model_id.lower() in ("true", "false"):
             clean_model_id = "speridlabs/idol"
 
-        ply_path, preprocessed_pil = THREED_MANAGER.run_idol(
+        run_res = THREED_MANAGER.run_idol(
             pil_image=pil_img,
             mode=mode,
             num_gaussians=int(num_gaussians),
@@ -3234,17 +4094,32 @@ class ZiggartIdolImageToGaussian:
             auto_download_weights=bool(auto_download_weights),
             prune_opacity_threshold=float(prune_opacity_threshold),
         )
+        if isinstance(run_res, tuple) and len(run_res) >= 3:
+            ply_path, preprocessed_pil, cam_meta = run_res[0], run_res[1], run_res[2]
+        else:
+            ply_path, preprocessed_pil = run_res[0], run_res[1]
+            cam_meta = getattr(THREED_MANAGER, "_last_idol_camera", None)
 
         gsplat_data = load_gaussian_ply(ply_path)
         if float(prune_opacity_threshold) > 0.0:
             gsplat_data = prune_gaussian_splat(gsplat_data, opacity_threshold=float(prune_opacity_threshold))
+        cam_dict = _normalize_idol_camera(cam_meta)
+        gsplat_data["camera"] = dict(cam_dict)
+        camera_json = json.dumps(cam_dict, indent=2)
         preview_tensor = render_4view_contact_sheet(
             positions=gsplat_data["positions"],
             colors=gsplat_data["colors"],
             opacities=gsplat_data["opacities"],
+            scales=gsplat_data.get("scales"),
+            rotations=gsplat_data.get("rotations"),
         )
         preprocessed_tensor = pil_to_tensor(preprocessed_pil)
-        return (str(ply_path), gsplat_data, preprocessed_tensor, preview_tensor)
+        _record_3d_manifest(
+            "ZiggartIdolImageToGaussian",
+            artifacts=[{"kind": "gaussian_splat", "path": str(ply_path)}],
+            metrics={"num_gaussians": int(gsplat_data.get("num_gaussians", len(gsplat_data["positions"])))},
+        )
+        return (str(ply_path), gsplat_data, preprocessed_tensor, preview_tensor, camera_json)
 
 
 class ZiggartGaussianToMesh:
@@ -3372,6 +4247,11 @@ class ZiggartGaussianToMesh:
             mesh_data["normals"],
         )
         mesh_data["path"] = str(out_path)
+        _record_3d_manifest(
+            "ZiggartGaussianToMesh",
+            artifacts=[{"kind": "mesh", "path": str(out_path)}],
+            metrics={"vertices": int(len(mesh_data["vertices"])), "faces": int(len(mesh_data["faces"]))},
+        )
 
         preview_tensor = render_4view_contact_sheet(
             positions=mesh_data["vertices"],
@@ -3498,6 +4378,14 @@ class ZiggartSPAR3DImageToMesh:
             colors=mesh_data["vertex_colors"],
             faces=mesh_data["faces"],
             normals=mesh_data["normals"],
+        )
+        _record_3d_manifest(
+            "ZiggartSPAR3DImageToMesh",
+            artifacts=[
+                {"kind": "mesh", "path": str(glb_path)},
+                {"kind": "point_cloud", "path": str(ply_path)},
+            ],
+            metrics={"vertices": int(len(mesh_data["vertices"])), "faces": int(len(mesh_data["faces"]))},
         )
         return (str(glb_path), mesh_data, str(ply_path), preview_tensor)
 
@@ -3647,6 +4535,11 @@ class ZiggartHunyuan3DImageToMesh:
             faces=mesh_data["faces"],
             normals=mesh_data["normals"],
         )
+        _record_3d_manifest(
+            "ZiggartHunyuan3DImageToMesh",
+            artifacts=[{"kind": "mesh", "path": str(glb_path)}],
+            metrics={"vertices": int(len(mesh_data["vertices"])), "faces": int(len(mesh_data["faces"]))},
+        )
         return (str(glb_path), mesh_data, preprocessed_tensor, preview_tensor)
 
 
@@ -3683,6 +4576,7 @@ class Ziggart3DTurntableRenderer:
                 "mesh_data": ("ZIGGART_MESH",),
                 "ply_path": ("STRING", {"default": ""}),
                 "mesh_path": ("STRING", {"default": "", "tooltip": "Optional path to a .glb, .obj, or mesh file to render directly."}),
+                "vrm_path": ("STRING", {"forceInput": True, "tooltip": "Optional .vrm/.glb path from ZiggartVRMAssembler or ZiggartAutoRigger."}),
                 "invert_y": ("BOOLEAN", {"default": False, "tooltip": "Invert Y-axis if model is upside down."}),
             },
         }
@@ -3699,16 +4593,14 @@ class Ziggart3DTurntableRenderer:
         mesh_data: dict[str, Any] | None = None,
         ply_path: str = "",
         mesh_path: str = "",
+        vrm_path: str = "",
         invert_y: bool = False,
     ) -> tuple[Any, Any]:
-        if mesh_data is None and mesh_path and str(mesh_path).strip():
-            resolved_mesh = Path(os.path.expandvars(os.path.expanduser(str(mesh_path).strip()))).resolve()
-            if not resolved_mesh.is_file():
-                raise FileNotFoundError(f"Mesh file not found: {resolved_mesh}")
-            import trimesh
-
-            loaded_mesh = trimesh.load(str(resolved_mesh))
-            mesh_data = _extract_trimesh_arrays(loaded_mesh)
+        if mesh_data is None:
+            if vrm_path and str(vrm_path).strip():
+                mesh_data = load_mesh_file(vrm_path)
+            elif mesh_path and str(mesh_path).strip():
+                mesh_data = load_mesh_file(mesh_path)
 
         if mesh_data is not None:
             positions = mesh_data["vertices"]
@@ -3716,15 +4608,21 @@ class Ziggart3DTurntableRenderer:
             faces = mesh_data.get("faces")
             normals = mesh_data.get("normals")
             opacities = None
+            scales = None
+            rotations = None
             if invert_y:
                 positions = np.asarray(positions).copy()
                 positions[:, 1] = -positions[:, 1]
                 positions[:, 2] = -positions[:, 2]
+                if normals is not None:
+                    normals = np.asarray(normals).copy()
+                    normals[:, 1] = -normals[:, 1]
+                    normals[:, 2] = -normals[:, 2]
         else:
             if gsplat_data is None:
                 if not ply_path or not str(ply_path).strip():
                     raise ValueError(
-                        "Connect 'gsplat_data', 'mesh_data', or provide a 'ply_path' or 'mesh_path' to render."
+                        "Connect 'gsplat_data', 'mesh_data', or provide a 'ply_path', 'mesh_path', or 'vrm_path' to render."
                     )
                 gsplat_data = load_gaussian_ply(ply_path.strip(), invert_y=invert_y)
             elif invert_y:
@@ -3733,11 +4631,15 @@ class Ziggart3DTurntableRenderer:
                 pos[:, 1] = -pos[:, 1]
                 pos[:, 2] = -pos[:, 2]
                 gsplat_data["positions"] = pos
+                if gsplat_data.get("rotations") is not None:
+                    gsplat_data["rotations"] = _invert_y_rotations(gsplat_data["rotations"])
             positions = gsplat_data["positions"]
             colors = gsplat_data["colors"]
             faces = None
             normals = None
             opacities = gsplat_data.get("opacities")
+            scales = gsplat_data.get("scales")
+            rotations = gsplat_data.get("rotations")
 
         frames_count = max(1, int(num_frames))
         frames_rgb = []
@@ -3750,6 +4652,8 @@ class Ziggart3DTurntableRenderer:
                 faces=faces,
                 normals=normals,
                 opacities=opacities,
+                scales=scales,
+                rotations=rotations,
                 azimuth_deg=step_angle,
                 elevation_deg=float(elevation),
                 resolution=int(resolution),
@@ -3822,8 +4726,13 @@ class ZiggartIdolPreprocess:
         mask: Any = None,
     ) -> tuple[Any, Any]:
         pil_img = tensor_to_pil(image, mask=mask)
-        if remove_background and pil_img.mode != "RGBA":
-            pil_img = remove_background_fallback(pil_img)
+        if remove_background:
+            needs_bg_removal = (
+                pil_img.mode != "RGBA"
+                or int(np.min(np.asarray(pil_img.split()[-1]))) >= 250
+            )
+            if needs_bg_removal:
+                pil_img = remove_background_fallback(pil_img)
 
         if pil_img.mode == "RGBA":
             alpha_np = np.asarray(pil_img.split()[-1])
@@ -3859,6 +4768,7 @@ class ZiggartIdolPreprocess:
             bg_tuple = (0, 0, 0, 255)
 
         square_canvas = Image.new("RGBA", (box_side, box_side), bg_tuple)
+        mask_canvas = Image.new("L", (box_side, box_side), 0)
         paste_x = max(0, -src_x0)
         paste_y = max(0, -src_y0)
         crop_src_x0 = max(0, src_x0)
@@ -3869,9 +4779,14 @@ class ZiggartIdolPreprocess:
         if crop_src_x1 > crop_src_x0 and crop_src_y1 > crop_src_y0:
             region = pil_img.crop((crop_src_x0, crop_src_y0, crop_src_x1, crop_src_y1))
             square_canvas.paste(region, (paste_x, paste_y), mask=region if region.mode == "RGBA" else None)
+            if region.mode == "RGBA":
+                mask_canvas.paste(region.split()[-1], (paste_x, paste_y))
+            else:
+                mask_canvas.paste(Image.new("L", region.size, 255), (paste_x, paste_y))
 
         final_img = square_canvas.resize((target_size, target_size), Image.Resampling.LANCZOS)
-        final_alpha = np.asarray(final_img.split()[-1], dtype=np.float32) / 255.0
+        final_mask_img = mask_canvas.resize((target_size, target_size), Image.Resampling.LANCZOS)
+        final_alpha = np.asarray(final_mask_img, dtype=np.float32) / 255.0
         if background_color != "transparent":
             final_img = final_img.convert("RGB")
 
@@ -3913,6 +4828,7 @@ class ZiggartIdolInputCamera:
             },
             "optional": {
                 "camera_json": ("STRING", {"default": "", "tooltip": "Optional raw JSON camera dict from Idol pipeline output."}),
+                "gsplat_data": ("ZIGGART_GSPLAT", {"tooltip": "Optional Gaussian Splat output from ZiggartIdolImageToGaussian carrying predicted camera metadata."}),
             },
         }
 
@@ -3923,6 +4839,7 @@ class ZiggartIdolInputCamera:
         fov: float = 40.0,
         distance: float = 2.0,
         camera_json: str = "",
+        gsplat_data: dict[str, Any] | None = None,
     ) -> tuple[float, float, float, float, str]:
         az, el, f_val, dist = float(azimuth), float(elevation), float(fov), float(distance)
         if camera_json and camera_json.strip():
@@ -3935,6 +4852,13 @@ class ZiggartIdolInputCamera:
                     dist = float(parsed.get("distance", parsed.get("radius", dist)))
             except Exception:
                 pass
+        elif isinstance(gsplat_data, dict):
+            cam = gsplat_data.get("camera")
+            if isinstance(cam, dict) and cam:
+                az = float(cam.get("azimuth", cam.get("yaw", az)))
+                el = float(cam.get("elevation", cam.get("pitch", el)))
+                f_val = float(cam.get("fov", f_val))
+                dist = float(cam.get("distance", cam.get("radius", dist)))
 
         info_dict = {
             "azimuth": az,
@@ -4016,7 +4940,15 @@ class ZiggartIdolPruneSplat:
             positions=cleaned["positions"],
             colors=cleaned["colors"],
             opacities=cleaned.get("opacities"),
+            scales=cleaned.get("scales"),
+            rotations=cleaned.get("rotations"),
         )
+        if out_ply_str:
+            _record_3d_manifest(
+                "ZiggartIdolPruneSplat",
+                artifacts=[{"kind": "gaussian_splat", "path": out_ply_str}],
+                metrics={"num_gaussians": int(cleaned.get("num_gaussians", len(cleaned["positions"])))},
+            )
         return (out_ply_str, cleaned, preview)
 
 
@@ -4029,6 +4961,7 @@ class Ziggart3DModelDownloader:
     )
     CATEGORY = "Ziggart/3D"
     FUNCTION = "download_models"
+    OUTPUT_NODE = True
     RETURN_TYPES = ("STRING",)
     RETURN_NAMES = ("manifest_json",)
 
@@ -4189,6 +5122,12 @@ class Ziggart3DTurntableGifSaver:
 
         if arr.ndim == 3:
             arr = arr[None, ...]
+        arr = np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=0.0)
+        if arr.ndim == 4:
+            if arr.shape[-1] == 1:
+                arr = np.repeat(arr, 3, axis=-1)
+            elif arr.shape[-1] >= 4:
+                arr = arr[..., :3]
         n_frames = arr.shape[0]
 
         mask_arr = None
@@ -4197,6 +5136,7 @@ class Ziggart3DTurntableGifSaver:
                 mask_arr = mask.detach().cpu().float().numpy()
             else:
                 mask_arr = np.asarray(mask, dtype=np.float32)
+            mask_arr = np.nan_to_num(mask_arr, nan=0.0, posinf=1.0, neginf=0.0)
             while mask_arr.ndim < 3:
                 mask_arr = mask_arr[None, ...]
             if mask_arr.ndim == 4:
@@ -4209,7 +5149,7 @@ class Ziggart3DTurntableGifSaver:
 
         pil_frames: list[Image.Image] = []
         for idx in range(n_frames):
-            frame_rgb = np.clip(arr[idx], 0.0, 1.0)
+            frame_rgb = np.clip(np.nan_to_num(arr[idx], nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
             if mask_arr is not None and idx < len(mask_arr):
                 frame_m = np.clip(mask_arr[idx], 0.0, 1.0)
                 if frame_m.shape != frame_rgb.shape[:2]:
@@ -4269,6 +5209,11 @@ class Ziggart3DTurntableGifSaver:
                 }
             ]
         }
+        _record_3d_manifest(
+            "Ziggart3DTurntableGifSaver",
+            artifacts=[{"kind": "gif", "path": str(saved_path)}],
+            metrics={"frames": int(len(final_pil_frames)), "fps": int(fps)},
+        )
         return {"ui": ui_info, "result": (output_tensor, str(saved_path), relative_filename)}
 
 
@@ -4284,6 +5229,8 @@ def _load_coarse_mesh_arrays(
         cols_arr = np.asarray(cols, dtype=np.float32) if cols is not None else None
         if len(verts) == 0 or len(faces) == 0:
             raise ValueError("Connected 'mesh_data' has no vertices or faces.")
+        if not np.isfinite(verts).all():
+            raise ValueError("Connected 'mesh_data' contains non-finite vertices.")
         return verts, faces, cols_arr
 
     clean_path = str(mesh_path or "").strip()
@@ -4298,9 +5245,17 @@ def _load_coarse_mesh_arrays(
 
         loaded = _tm.load(str(p), force="mesh", process=False)
         arrs = _extract_trimesh_arrays(loaded)
-        return arrs["vertices"], arrs["faces"], arrs.get("vertex_colors")
     except Exception as exc:
         raise Ziggart3DError(f"Failed to load coarse mesh '{p}': {exc}") from exc
+
+    verts = np.asarray(arrs["vertices"], dtype=np.float32)
+    faces = np.asarray(arrs["faces"], dtype=np.int32)
+    cols_arr = arrs.get("vertex_colors")
+    if len(verts) == 0 or len(faces) == 0:
+        raise ValueError(f"Coarse mesh '{p}' has no vertices or faces.")
+    if not np.isfinite(verts).all():
+        raise ValueError(f"Coarse mesh '{p}' contains non-finite vertices.")
+    return verts, faces, cols_arr
 
 
 class ZiggartDirect3DV3Refine:
@@ -4460,6 +5415,11 @@ class ZiggartDirect3DV3Refine:
             faces=out_mesh["faces"],
             normals=out_mesh["normals"],
         )
+        _record_3d_manifest(
+            "ZiggartDirect3DV3Refine",
+            artifacts=[{"kind": "mesh", "path": str(saved_path)}],
+            metrics={"vertices": int(len(out_mesh["vertices"])), "faces": int(len(out_mesh["faces"]))},
+        )
         return (str(saved_path), out_mesh, preview, info_json)
 
 
@@ -4589,6 +5549,11 @@ class ZiggartDirect3DV3RefineMultiview:
             colors=out_mesh["vertex_colors"],
             faces=out_mesh["faces"],
             normals=out_mesh["normals"],
+        )
+        _record_3d_manifest(
+            "ZiggartDirect3DV3RefineMultiview",
+            artifacts=[{"kind": "mesh", "path": str(saved_path)}],
+            metrics={"vertices": int(len(out_mesh["vertices"])), "faces": int(len(out_mesh["faces"]))},
         )
         return (str(saved_path), out_mesh, preview, info_json)
 

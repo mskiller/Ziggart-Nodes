@@ -208,8 +208,10 @@ class CriticAndInpaintPrompterTests(unittest.TestCase):
         self.assertEqual(preview.shape, (1, 200, 200, 3))
         self.assertEqual(mask.shape, (1, 200, 200))
         report = json.loads(report_json)
-        self.assertEqual(report[0]["score"], 4)
-        self.assertEqual(report[0]["defect_count"], 1)
+        self.assertEqual(report["frames"][0]["score"], 4)
+        self.assertEqual(report["frames"][0]["defect_count"], 1)
+        self.assertEqual(report["failing_frame_indices"], [0])
+        self.assertEqual(report["passing_frame_indices"], [])
 
     @mock.patch.object(addon_nodes, "_resolve_gguf", return_value="dummy.gguf")
     def test_vlm_inpaint_prompter_extracts_mask_bbox(self, mock_resolve):
@@ -438,6 +440,339 @@ class UpgradeBSelfHealingAndMattingTests(unittest.TestCase):
         )
         self.assertEqual(crops_t.shape[0], 1)
         self.assertEqual(masks_t.shape[0], 1)
+
+
+class BugfixRegressionTests(unittest.TestCase):
+    def test_c4_color_matcher_preserves_ref_resolution_and_blends_unmasked_with_original(self):
+        # Original image is 64x64 black (0.0); refined is 128x128 mid-gray; style_ref is 32x32 bright (0.9)
+        orig_img = torch.zeros((1, 64, 64, 3), dtype=torch.float32)
+        refined_img = torch.full((1, 128, 128, 3), 0.4, dtype=torch.float32)
+        style_tensor = torch.full((1, 32, 32, 3), 0.9, dtype=torch.float32)
+
+        # 4D mask [1, 128, 128, 1]: left half masked (1.0), right half unmasked (0.0)
+        mask_4d = torch.zeros((1, 128, 128, 1), dtype=torch.float32)
+        mask_4d[:, :, :64, :] = 1.0
+
+        matcher = addon_nodes.ZiggartColorAndFrequencyMatcher()
+        matched, heatmap = matcher.match_color(
+            original_image=orig_img,
+            refined_image=refined_img,
+            color_match_mode="rgb_mean_std",
+            color_match_strength=1.0,
+            high_freq_detail_preserve=1.0,
+            low_freq_blur_radius=5,
+            mask=mask_4d,
+            style_ref={"reference_image": style_tensor, "color_lock_strength": 1.0},
+        )
+        # Must keep refined_img's 128x128 resolution (never resize ref to orig!)
+        self.assertEqual(matched.shape, (1, 128, 128, 3))
+        self.assertEqual(heatmap.shape, (1, 128, 128, 3))
+        # Masked left half takes bright color stats (~0.9) from style_ref
+        self.assertGreater(matched[0, :, :64, :].mean().item(), 0.75)
+        # Unmasked right half blends with original_image (0.0), NOT style_ref (0.9)
+        self.assertLess(matched[0, :, 64:, :].mean().item(), 0.05)
+
+        # Also verify 1-channel grayscale inputs + 2D mask work cleanly
+        gray_orig = torch.full((1, 32, 32, 1), 0.2, dtype=torch.float32)
+        gray_ref = torch.full((1, 64, 64, 1), 0.7, dtype=torch.float32)
+        mask_2d = torch.ones((64, 64), dtype=torch.float32)
+        out_gray = addon_nodes.match_color_and_frequency_tensor(
+            gray_orig, gray_ref, weight_mask=mask_2d
+        )
+        self.assertEqual(out_gray.shape, (1, 64, 64, 3))
+
+    def test_h15_gaussian_blur_small_crop_with_large_radius(self):
+        tiny = torch.rand((1, 4, 4, 3), dtype=torch.float32)
+        blurred = addon_nodes._gaussian_blur_nhwc(tiny, radius=64)
+        self.assertEqual(blurred.shape, (1, 4, 4, 3))
+        self.assertTrue(torch.isfinite(blurred).all())
+
+    def test_h16_sanitize_bbox_item_and_json_payload_guards_malformed_and_clamps(self):
+        payload = json.dumps(
+            [
+                None,
+                "not_a_dict",
+                [10, 20],
+                {"frame_index": None, "detections": None},
+                {
+                    "frame_index": 99,
+                    "detections": [
+                        None,
+                        {"box": None},
+                        {"box": [10, 20]},
+                        {"box": [200, 200, 300, 300], "padded_crop": [200, 200, 100, 100]},  # degenerate padded_crop
+                        {"box": [300, 300, 400, 400]},  # completely out of bounds -> degenerate after clamp
+                        {"box": [10, 10, 50, 50], "padded_crop": [-20, -10, 150, 160]},
+                    ],
+                },
+            ]
+        )
+        records = addon_nodes._parse_bboxes_json_payload(payload, batch_size=2, img_w=100, img_h=100)
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["frame_index"], 1)  # clamped to batch_size - 1
+        self.assertEqual(records[0]["padded_crop"], (0, 0, 100, 100))  # clamped to image bounds
+
+        # Stitch with out-of-bounds / degenerate meta safely skips without crashing
+        stitch_node = addon_nodes.ZiggartStitchByBBox()
+        pipe = {
+            "base_image": torch.zeros((1, 64, 64, 1), dtype=torch.float32),
+            "crops": [
+                {"frame_index": 5, "cx0": 100, "cy0": 100, "cx1": 150, "cy1": 150},
+                {"frame_index": 0, "cx0": 0, "cy0": 0, "cx1": 32, "cy1": 32},
+            ],
+        }
+        stitched, comp_mask = stitch_node.stitch(
+            stitch_pipe=pipe,
+            refined_crops=torch.ones((2, 32, 32, 1), dtype=torch.float32),
+            feather_mask=0,
+            blend_opacity=1.0,
+        )
+        self.assertEqual(stitched.shape, (1, 64, 64, 3))
+        self.assertGreater(stitched[0, 16, 16, 0].item(), 0.9)
+
+    def test_h17_self_heal_overlapping_regions_do_not_overwrite_with_stale_crop_orig(self):
+        node = addon_nodes.ZiggartClosedLoopSelfHealingDetailer()
+        mock_model = mock.MagicMock()
+        mock_clip = mock.MagicMock()
+        mock_clip.tokenize.return_value = ["tok"]
+        mock_clip.encode_from_tokens.return_value = (torch.zeros((1, 8, 64)), torch.zeros((1, 64)))
+        mock_vae = mock.MagicMock()
+        mock_vae.encode.side_effect = lambda pixels: torch.zeros(
+            (pixels.shape[0], 16, pixels.shape[1] // 8, pixels.shape[2] // 8)
+        )
+
+        # First region paints 0.8 with alpha=1.0; second overlapping region has alpha=0.0,
+        # so its (1 - blend_4d) * current_rgb must preserve 0.8 instead of reverting to stale crop_orig (0.0).
+        mock_vae.decode.side_effect = lambda samples: torch.full(
+            (samples.shape[0], samples.shape[2] * 8, samples.shape[3] * 8, 3), 0.8, dtype=torch.float32
+        )
+        img = torch.zeros((1, 128, 128, 3), dtype=torch.float32)  # initial black image (0.0, score=1.0)
+        boxes = [
+            {
+                "frame_index": 0,
+                "box": (16, 16, 112, 112),
+                "padded_crop": (16, 16, 112, 112),
+                "contour_mask": torch.ones((96, 96), dtype=torch.float32),
+            },
+            {
+                "frame_index": 0,
+                "box": (16, 16, 112, 112),
+                "padded_crop": (16, 16, 112, 112),
+                "contour_mask": torch.zeros((96, 96), dtype=torch.float32),
+            },
+        ]
+        healed, _, _, _, _ = node.self_heal(
+            image=img,
+            model=mock_model,
+            clip=mock_clip,
+            vae=mock_vae,
+            detail_positive_prompt="sharp",
+            detail_negative_prompt="blurry",
+            target_score=9.9,
+            max_iterations=1,
+            target_detail_resolution=96,
+            lock_color_and_lighting=False,
+            bboxes=boxes,
+        )
+        self.assertAlmostEqual(healed[0, 64, 64, :].mean().item(), 0.8, places=4)
+
+    def test_h18_and_m21_grayscale_and_tile_outer_border_weights(self):
+        # 1-channel grayscale in contour refiner
+        gray = torch.zeros((1, 64, 64, 1), dtype=torch.float32)
+        gray[:, 16:48, 16:48, :] = 0.8
+        refiner = addon_nodes.ZiggartContourMaskRefiner()
+        comb, crop_m, preview, _ = refiner.refine_contours(image=gray, bboxes=[(8, 8, 56, 56)])
+        self.assertEqual(comb.shape, (1, 64, 64))
+        self.assertEqual(preview.shape, (1, 64, 64, 3))
+
+        # Tile feather mask keeps outer canvas border at 1.0 and feathers interior edge
+        m_tl = addon_nodes._create_tile_feather_mask(
+            tw=64, th=64, feather_radius=16, tx0=0, ty0=0, tx1=64, ty1=64, canvas_w=128, canvas_h=128
+        )
+        self.assertEqual(m_tl[0, 0].item(), 1.0)  # outer corner stays 1.0
+        self.assertLess(m_tl[32, 63].item(), 0.2)  # interior right edge tapers
+
+        # SmartTileUpscaler with 1-channel grayscale mixed active/skipped frames
+        upscaler = addon_nodes.ZiggartSmartTileUpscaler()
+        mock_model = mock.MagicMock()
+        mock_clip = mock.MagicMock()
+        mock_clip.tokenize.return_value = ["tok"]
+        mock_clip.encode_from_tokens.return_value = (torch.zeros((1, 8, 64)), torch.zeros((1, 64)))
+        mock_vae = mock.MagicMock()
+        mock_vae.encode.side_effect = lambda px: torch.zeros((px.shape[0], 16, px.shape[1] // 8, px.shape[2] // 8))
+        mock_vae.decode.side_effect = lambda sm: torch.ones((sm.shape[0], sm.shape[2] * 8, sm.shape[3] * 8, 3)) * 0.5
+        gray_batch = torch.zeros((2, 64, 64, 1), dtype=torch.float32)
+        up_out, tiles_out, _ = upscaler.upscale(
+            image=gray_batch,
+            model=mock_model,
+            clip=mock_clip,
+            vae=mock_vae,
+            upscale_by=2.0,
+            tile_size=128,
+            tile_overlap=16,
+            enable_vlm_tile_prompts=False,
+            base_positive_prompt="sharp",
+            negative_prompt="blurry",
+            steps=4,
+            cfg=1.5,
+            denoise=0.3,
+            sampler_name="euler",
+            scheduler="simple",
+            seed=1,
+            free_vram_after=False,
+            only_frame_indices="1",
+        )
+        self.assertEqual(up_out.shape, (2, 128, 128, 3))
+        self.assertEqual(tiles_out.shape[-1], 3)
+
+    def test_h19_empty_batch_and_inpaint_prompter_mask_guards(self):
+        empty_img = torch.zeros((0, 64, 64, 3), dtype=torch.float32)
+        crop_node = addon_nodes.ZiggartCropByBBox()
+        c_img, c_mask, _ = crop_node.crop(image=empty_img)
+        self.assertEqual(c_img.shape[0], 0)
+        self.assertEqual(c_mask.shape[0], 0)
+
+        refiner = addon_nodes.ZiggartContourMaskRefiner()
+        r_comb, r_crops, r_prev, r_boxes = refiner.refine_contours(image=empty_img)
+        self.assertEqual(r_comb.shape[0], 0)
+        self.assertEqual(r_crops.shape[0], 0)
+        self.assertEqual(r_prev.shape[0], 0)
+        self.assertEqual(r_boxes, [])
+
+        prompter = addon_nodes.ZiggartVLMInpaintPrompter()
+        pos, neg, prev, b_json = prompter.generate_inpaint_prompt(
+            image=empty_img,
+            mask=torch.zeros((0, 64, 64), dtype=torch.float32),
+            model="m.gguf",
+            mmproj="p.gguf",
+            edit_instruction="add hat",
+        )
+        self.assertEqual(pos, "")
+        self.assertEqual(prev.shape[0], 0)
+        self.assertEqual(b_json, "[]")
+
+        # Empty mask + non-empty image + integer mask resizing via .float()
+        class FakeMgr:
+            def load(self, *a, **kw):
+                pass
+
+            def chat(self, *a, **kw):
+                return "hat"
+
+            def unload(self):
+                pass
+
+        with mock.patch.object(addon_nodes, "_resolve_gguf", return_value="dummy.gguf"), \
+            mock.patch.object(addon_nodes, "MODEL_MANAGER", FakeMgr()):
+            pos2, _, prev2, _ = prompter.generate_inpaint_prompt(
+                image=torch.ones((1, 64, 64, 3), dtype=torch.float32),
+                mask=torch.zeros((0, 64, 64), dtype=torch.float32),
+                model="m.gguf",
+                mmproj="p.gguf",
+                edit_instruction="add hat",
+            )
+            self.assertEqual(pos2, "hat")
+            self.assertEqual(prev2.shape, (1, 64, 64, 3))
+
+            int_mask = torch.ones((1, 32, 32), dtype=torch.uint8)
+            pos3, _, _, _ = prompter.generate_inpaint_prompt(
+                image=torch.ones((1, 64, 64, 3), dtype=torch.float32),
+                mask=int_mask,
+                model="m.gguf",
+                mmproj="p.gguf",
+                edit_instruction="add hat",
+            )
+            self.assertEqual(pos3, "hat")
+
+    def test_m20_critic_handles_none_strings_and_non_numeric_boxes(self):
+        class FakeMgr:
+            def load(self, *a, **kw):
+                pass
+
+            def chat(self, *a, **kw):
+                return json.dumps(
+                    {
+                        "items": [
+                            {
+                                "index": 0,
+                                "score": 4,
+                                "issues": None,
+                                "fix_prompt": None,
+                                "boxes": [[10, 10, 100, 100]],
+                            },
+                            {
+                                "index": 1,
+                                "score": 8,
+                                "issues": None,
+                                "fix_prompt": None,
+                                "boxes": [[None, "bad", 200, 300]],
+                            },
+                        ]
+                    }
+                )
+
+            def unload(self):
+                pass
+
+        critic = addon_nodes.ZiggartVLMImageCritic()
+        img = torch.ones((2, 64, 64, 3), dtype=torch.float32)
+        with mock.patch.object(addon_nodes, "_resolve_gguf", return_value="dummy.gguf"), \
+            mock.patch.object(addon_nodes, "MODEL_MANAGER", FakeMgr()):
+            _, _, _, fix_prompt, report_json, _ = critic.critique(
+                image=img,
+                model="m.gguf",
+                mmproj="p.gguf",
+                inspection_focus="all_defects",
+                crop_factor=1.5,
+                max_detections=4,
+                feather_mask=8,
+                free_vram_after=True,
+                batch_mode="contact_sheet_single_pass",
+            )
+        report = json.loads(report_json)
+        self.assertNotEqual(report["frames"][0]["issues"], "None")
+        self.assertNotEqual(fix_prompt, "None")
+
+    def test_m21_self_heal_does_not_unload_when_vlm_unconfigured_and_normalizes_1px_contour_mask(self):
+        node = addon_nodes.ZiggartClosedLoopSelfHealingDetailer()
+        mock_model = mock.MagicMock()
+        mock_clip = mock.MagicMock()
+        mock_clip.tokenize.return_value = ["tok"]
+        mock_clip.encode_from_tokens.return_value = (torch.zeros((1, 8, 64)), torch.zeros((1, 64)))
+        mock_vae = mock.MagicMock()
+        mock_vae.encode.side_effect = lambda pixels: torch.zeros(
+            (pixels.shape[0], 16, pixels.shape[1] // 8, pixels.shape[2] // 8)
+        )
+        mock_vae.decode.side_effect = lambda samples: torch.ones(
+            (samples.shape[0], samples.shape[2] * 8, samples.shape[3] * 8, 3)
+        )
+
+        img = torch.full((1, 64, 64, 3), 0.5, dtype=torch.float32)
+        # 3D contour_mask with height=1 (bare .squeeze() would collapse to 1D!)
+        one_px_mask = torch.ones((1, 1, 32), dtype=torch.float32)
+        with mock.patch.object(addon_nodes.MODEL_MANAGER, "is_loaded", return_value=True), \
+            mock.patch.object(addon_nodes.MODEL_MANAGER, "unload") as mock_unload:
+            healed, _, _, _, _ = node.self_heal(
+                image=img,
+                model=mock_model,
+                clip=mock_clip,
+                vae=mock_vae,
+                detail_positive_prompt="sharp",
+                detail_negative_prompt="blurry",
+                target_score=9.5,
+                max_iterations=1,
+                vlm_config=None,
+                bboxes=[
+                    {
+                        "frame_index": 0,
+                        "box": (8, 8, 40, 40),
+                        "padded_crop": (8, 8, 40, 40),
+                        "contour_mask": one_px_mask,
+                    }
+                ],
+            )
+        mock_unload.assert_not_called()
+        self.assertEqual(healed.shape, (1, 64, 64, 3))
 
 
 if __name__ == "__main__":

@@ -20,7 +20,7 @@
       "mode": 0,
       "inputs": [],
       "outputs": [],
-      "title": "Guide \u2014 Workflow 16 : Vision Prompt -> Generate -> Compare & Revise Loop (2-3 Passes)",
+      "title": "Guide — Workflow 16 : Vision Prompt -> Generate -> Compare & Revise Loop (2-3 Passes)",
       "properties": {
         "Node name for S&R": "Note"
       },
@@ -219,7 +219,8 @@
         -1.0,
         -1.0,
         -1.0,
-        false
+        false,
+        ""
       ]
     },
     {

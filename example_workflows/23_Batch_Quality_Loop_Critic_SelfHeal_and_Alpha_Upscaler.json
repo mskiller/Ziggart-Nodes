@@ -1,0 +1,601 @@
+{
+  "id": "a7b8c9d0-1500-4a1b-9c2d-e3f4a5b60023",
+  "revision": 0,
+  "last_node_id": 9,
+  "last_link_id": 17,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "Note",
+      "pos": [
+        -420.0,
+        -220.0
+      ],
+      "size": [
+        1900.0,
+        130.0
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "title": "Guide — Phase 4 Batch Quality Loop (Contact-Sheet Critic -> Selective Self-Heal -> Alpha-Aware Upscale)",
+      "properties": {
+        "Node name for S&R": "Note"
+      },
+      "widgets_values": [
+        "WORKFLOW 23 : BATCH QUALITY LOOP (DECK FACTORY / COMIC BATCHES)\n1. ZiggartVLMImageCritic runs in contact_sheet_single_pass mode to score an entire batch with zero repeated VLM reloads and outputs critique_report (passing_frame_indices & failing_frame_indices).\n2. ZiggartClosedLoopSelfHealingDetailer receives critic_report_json with batch_skip_passing=True, skipping passing frames completely and healing only failing frames in 1 Krea2 batch.\n3. ZiggartAlphaMatteAndCutout creates crisp defringed RGBA cutouts, then ZiggartSmartTileUpscaler (alpha_aware=True, only_frame_indices wired from critique_report) tile-diffuses only failing frames while bicubic-preserving passing cutouts."
+      ],
+      "color": "#234",
+      "bgcolor": "#356"
+    },
+    {
+      "id": 2,
+      "type": "LoadImage",
+      "pos": [
+        -420.0,
+        20.0
+      ],
+      "size": [
+        300.0,
+        300.0
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "slot_index": 0,
+          "links": [
+            1,
+            2
+          ]
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "slot_index": 1,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadImage"
+      },
+      "widgets_values": [
+        "example.png",
+        "image"
+      ]
+    },
+    {
+      "id": 3,
+      "type": "CheckpointLoaderSimple",
+      "pos": [
+        -420.0,
+        380.0
+      ],
+      "size": [
+        300.0,
+        100.0
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "slot_index": 0,
+          "links": [
+            3,
+            4
+          ]
+        },
+        {
+          "name": "CLIP",
+          "type": "CLIP",
+          "slot_index": 1,
+          "links": [
+            5,
+            6
+          ]
+        },
+        {
+          "name": "VAE",
+          "type": "VAE",
+          "slot_index": 2,
+          "links": [
+            7,
+            8
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "CheckpointLoaderSimple"
+      },
+      "widgets_values": [
+        "krea2_turbo.safetensors"
+      ]
+    },
+    {
+      "id": 4,
+      "type": "ZiggartGGUFVLMLoader",
+      "pos": [
+        -60.0,
+        -40.0
+      ],
+      "size": [
+        360.0,
+        420.0
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "vlm_config",
+          "type": "GGUF_VL_MODEL",
+          "slot_index": 0,
+          "links": [
+            9,
+            10,
+            11
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "ZiggartGGUFVLMLoader"
+      },
+      "widgets_values": [
+        "[No model GGUF found]",
+        "[No mmproj GGUF found]",
+        8192,
+        -1,
+        14,
+        true,
+        true,
+        "",
+        "",
+        "f16",
+        512,
+        true,
+        256,
+        "auto",
+        "",
+        true,
+        -1,
+        false,
+        300.0
+      ]
+    },
+    {
+      "id": 5,
+      "type": "ZiggartVLMImageCritic",
+      "pos": [
+        360.0,
+        -40.0
+      ],
+      "size": [
+        360.0,
+        360.0
+      ],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "image",
+          "type": "IMAGE",
+          "link": 1
+        },
+        {
+          "name": "vlm_config",
+          "type": "GGUF_VL_MODEL",
+          "link": 9,
+          "shape": 7
+        }
+      ],
+      "outputs": [
+        {
+          "name": "preview_image",
+          "type": "IMAGE",
+          "slot_index": 0,
+          "links": []
+        },
+        {
+          "name": "defect_mask",
+          "type": "MASK",
+          "slot_index": 1,
+          "links": []
+        },
+        {
+          "name": "bboxes_json",
+          "type": "STRING",
+          "slot_index": 2,
+          "links": [
+            12
+          ]
+        },
+        {
+          "name": "fix_positive_prompt",
+          "type": "STRING",
+          "slot_index": 3,
+          "links": []
+        },
+        {
+          "name": "critique_report",
+          "type": "STRING",
+          "slot_index": 4,
+          "links": [
+            13,
+            14
+          ]
+        },
+        {
+          "name": "needs_refinement",
+          "type": "BOOLEAN",
+          "slot_index": 5,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "ZiggartVLMImageCritic"
+      },
+      "widgets_values": [
+        "[No model GGUF found]",
+        "[No mmproj GGUF found]",
+        "all_defects",
+        1.5,
+        4,
+        16,
+        true,
+        "",
+        "",
+        "",
+        "",
+        -1,
+        4096,
+        7.0,
+        "contact_sheet_single_pass"
+      ]
+    },
+    {
+      "id": 6,
+      "type": "ZiggartClosedLoopSelfHealingDetailer",
+      "pos": [
+        780.0,
+        -40.0
+      ],
+      "size": [
+        400.0,
+        520.0
+      ],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "image",
+          "type": "IMAGE",
+          "link": 2
+        },
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 3
+        },
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 5
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 7
+        },
+        {
+          "name": "bboxes_json",
+          "type": "STRING",
+          "widget": {
+            "name": "bboxes_json"
+          },
+          "link": 12
+        },
+        {
+          "name": "vlm_config",
+          "type": "GGUF_VL_MODEL",
+          "link": 10,
+          "shape": 7
+        },
+        {
+          "name": "critic_report_json",
+          "type": "STRING",
+          "link": 13,
+          "shape": 7
+        }
+      ],
+      "outputs": [
+        {
+          "name": "healed_image",
+          "type": "IMAGE",
+          "slot_index": 0,
+          "links": [
+            15
+          ]
+        },
+        {
+          "name": "final_best_score",
+          "type": "FLOAT",
+          "slot_index": 1,
+          "links": []
+        },
+        {
+          "name": "iterations_run",
+          "type": "INT",
+          "slot_index": 2,
+          "links": []
+        },
+        {
+          "name": "healed_mask",
+          "type": "MASK",
+          "slot_index": 3,
+          "links": []
+        },
+        {
+          "name": "healing_audit_json",
+          "type": "STRING",
+          "slot_index": 4,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "ZiggartClosedLoopSelfHealingDetailer"
+      },
+      "widgets_values": [
+        "masterpiece, ultra-detailed, anatomically perfect, sharp focus",
+        "blurry, deformed, malformed hands, extra fingers, bad anatomy, artifacts",
+        7.8,
+        2,
+        1.4,
+        1024,
+        8,
+        1.5,
+        0.42,
+        0.08,
+        "euler",
+        "simple",
+        42,
+        "fixed",
+        16,
+        true,
+        true,
+        true,
+        "[]",
+        true
+      ]
+    },
+    {
+      "id": 7,
+      "type": "ZiggartAlphaMatteAndCutout",
+      "pos": [
+        1240.0,
+        -40.0
+      ],
+      "size": [
+        340.0,
+        280.0
+      ],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "image",
+          "type": "IMAGE",
+          "link": 15
+        }
+      ],
+      "outputs": [
+        {
+          "name": "rgba_image",
+          "type": "IMAGE",
+          "slot_index": 0,
+          "links": [
+            16
+          ]
+        },
+        {
+          "name": "rgb_defringed",
+          "type": "IMAGE",
+          "slot_index": 1,
+          "links": []
+        },
+        {
+          "name": "alpha_mask",
+          "type": "MASK",
+          "slot_index": 2,
+          "links": []
+        },
+        {
+          "name": "subject_bbox_json",
+          "type": "STRING",
+          "slot_index": 3,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "ZiggartAlphaMatteAndCutout"
+      },
+      "widgets_values": [
+        "auto (BiRefNet / Fast Fallback)",
+        0.75,
+        0,
+        1.0,
+        false,
+        0.08,
+        true,
+        false,
+        ""
+      ]
+    },
+    {
+      "id": 8,
+      "type": "ZiggartSmartTileUpscaler",
+      "pos": [
+        1640.0,
+        -40.0
+      ],
+      "size": [
+        380.0,
+        520.0
+      ],
+      "flags": {},
+      "order": 7,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "image",
+          "type": "IMAGE",
+          "link": 16
+        },
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 4
+        },
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 6
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 8
+        },
+        {
+          "name": "vlm_config",
+          "type": "GGUF_VL_MODEL",
+          "link": 11,
+          "shape": 7
+        },
+        {
+          "name": "only_frame_indices",
+          "type": "STRING",
+          "widget": {
+            "name": "only_frame_indices"
+          },
+          "link": 14
+        }
+      ],
+      "outputs": [
+        {
+          "name": "upscaled_image",
+          "type": "IMAGE",
+          "slot_index": 0,
+          "links": [
+            17
+          ]
+        },
+        {
+          "name": "tile_batch",
+          "type": "IMAGE",
+          "slot_index": 1,
+          "links": []
+        },
+        {
+          "name": "tile_prompts",
+          "type": "STRING",
+          "slot_index": 2,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "ZiggartSmartTileUpscaler"
+      },
+      "widgets_values": [
+        2.0,
+        768,
+        128,
+        true,
+        "ultra-detailed, sharp focus, high resolution, natural texture, 8k",
+        "blurry, pixelated, artifacts, seams, oversharpened, noise, low quality",
+        8,
+        1.5,
+        0.35,
+        "euler",
+        "simple",
+        0,
+        "fixed",
+        true,
+        "[No model GGUF found]",
+        "[No mmproj GGUF found]",
+        "",
+        "",
+        -1,
+        4096,
+        true,
+        true,
+        ""
+      ]
+    },
+    {
+      "id": 9,
+      "type": "SaveImage",
+      "pos": [
+        2080.0,
+        -40.0
+      ],
+      "size": [
+        300.0,
+        280.0
+      ],
+      "flags": {},
+      "order": 8,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 17
+        }
+      ],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "SaveImage"
+      },
+      "widgets_values": [
+        "ziggart_batch_quality_loop"
+      ]
+    }
+  ],
+  "links": [
+    [1, 2, 0, 5, 0, "IMAGE"],
+    [2, 2, 0, 6, 0, "IMAGE"],
+    [3, 3, 0, 6, 1, "MODEL"],
+    [4, 3, 0, 8, 1, "MODEL"],
+    [5, 3, 1, 6, 2, "CLIP"],
+    [6, 3, 1, 8, 2, "CLIP"],
+    [7, 3, 2, 6, 3, "VAE"],
+    [8, 3, 2, 8, 3, "VAE"],
+    [9, 4, 0, 5, 1, "GGUF_VL_MODEL"],
+    [10, 4, 0, 6, 5, "GGUF_VL_MODEL"],
+    [11, 4, 0, 8, 4, "GGUF_VL_MODEL"],
+    [12, 5, 2, 6, 4, "STRING"],
+    [13, 5, 4, 6, 6, "STRING"],
+    [14, 5, 4, 8, 5, "STRING"],
+    [15, 6, 0, 7, 0, "IMAGE"],
+    [16, 7, 0, 8, 0, "IMAGE"],
+    [17, 8, 0, 9, 0, "IMAGE"]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {},
+  "version": 0.4
+}

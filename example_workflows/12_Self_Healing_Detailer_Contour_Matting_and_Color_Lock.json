@@ -20,7 +20,7 @@
       "mode": 0,
       "inputs": [],
       "outputs": [],
-      "title": "Guide — Autonomous Closed-Loop Self-Healing Detailer, Contour Mask Refiner & Color/Frequency Matcher",
+      "title": "Guide \u2014 Autonomous Closed-Loop Self-Healing Detailer, Contour Mask Refiner & Color/Frequency Matcher",
       "properties": {
         "Node name for S&R": "Note"
       },
@@ -354,7 +354,8 @@
         true,
         true,
         true,
-        "[]"
+        "[]",
+        true
       ]
     },
     {

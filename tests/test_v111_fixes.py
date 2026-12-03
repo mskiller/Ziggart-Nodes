@@ -165,8 +165,8 @@ class V111EmbeddedModelFixesTests(unittest.TestCase):
         mgr._model = object()
         mgr._config = base_local
 
-        # Changing threads or request_timeout reuses the loaded local model cleanly
-        self.assertTrue(
+        # Changing threads triggers reload (L3), while changing request_timeout reuses the loaded local model cleanly
+        self.assertFalse(
             mgr._is_compatible_loaded_config(
                 embedded_model.ModelConfig(
                     model_path="model.gguf",
@@ -180,20 +180,34 @@ class V111EmbeddedModelFixesTests(unittest.TestCase):
                 )
             )
         )
-        # load() updates self._config with the new request_timeout/threads on reuse
+        self.assertTrue(
+            mgr._is_compatible_loaded_config(
+                embedded_model.ModelConfig(
+                    model_path="model.gguf",
+                    mmproj_path="mmproj.gguf",
+                    context_size=8192,
+                    gpu_layers=-1,
+                    threads=4,
+                    request_timeout=600.0,
+                    kv_cache_type="f16",
+                    backend="in_process_gguf",
+                )
+            )
+        )
+        # load() updates self._config with the new request_timeout on reuse
         reused_cfg = embedded_model.ModelConfig(
             model_path="model.gguf",
             mmproj_path="mmproj.gguf",
             context_size=8192,
             gpu_layers=-1,
-            threads=8,
+            threads=4,
             request_timeout=600.0,
             kv_cache_type="f16",
             backend="in_process_gguf",
         )
         mgr.load(reused_cfg, unload_comfy_models=False)
         self.assertEqual(mgr._config.request_timeout, 600.0)
-        self.assertEqual(mgr._config.threads, 8)
+        self.assertEqual(mgr._config.threads, 4)
         self.assertEqual(mgr.reuse_count, 1)
 
         # Changing context_size or kv_cache_type triggers reload
@@ -291,12 +305,80 @@ class V111EmbeddedModelFixesTests(unittest.TestCase):
                 embedded_model._safe_extract_tar_gz(evil_tar, dest_bad)
             self.assertFalse((dest_parent / "escape.txt").exists())
 
+    def test_invoke_local_completion_syncs_enable_thinking_to_model_chat_handler_when_handler_is_none(self):
+        class FakeChatHandler:
+            def __init__(self):
+                self.enable_thinking = True
+                self.extra_template_arguments = {"enable_thinking": True}
+
+        class FakeModel:
+            def __init__(self):
+                self.chat_handler = FakeChatHandler()
+                self.observed_states: list[tuple[bool, bool]] = []
+
+            def create_chat_completion(self, **kwargs):
+                self.observed_states.append(
+                    (
+                        bool(self.chat_handler.enable_thinking),
+                        bool(self.chat_handler.extra_template_arguments.get("enable_thinking")),
+                    )
+                )
+                return {"choices": [{"message": {"content": "ok"}}]}
+
+        mgr = embedded_model.EmbeddedModelManager()
+        fake_model = FakeModel()
+        mgr._model = fake_model
+        mgr._handler = None
+
+        res = mgr._invoke_local_completion(
+            [{"role": "user", "content": "hello"}],
+            max_tokens=32,
+            temperature=0.2,
+            top_p=0.9,
+            top_k=40,
+            seed=-1,
+            enable_thinking=False,
+            response_format=None,
+            stream=False,
+        )
+        self.assertEqual(res["choices"][0]["message"]["content"], "ok")
+        self.assertIs(fake_model.chat_handler.enable_thinking, False)
+        self.assertIs(fake_model.chat_handler.extra_template_arguments["enable_thinking"], False)
+        self.assertEqual(fake_model.observed_states, [(False, False)])
+
+    def test_load_auto_text_only_thinking_arch_routes_to_llama_server_when_binary_available(self):
+        cfg = embedded_model.ModelConfig(
+            model_path="C:/models/qwen35-text.gguf",
+            mmproj_path="",
+            backend="auto",
+            llama_server_path="C:/fake/llama-server.exe",
+            auto_download_llama_server=False,
+        )
+        mgr = embedded_model.EmbeddedModelManager()
+
+        with (
+            mock.patch.object(embedded_model, "release_ziggart_vram"),
+            mock.patch.object(
+                embedded_model,
+                "read_gguf_metadata",
+                return_value={"general.architecture": "qwen35", "has_chat_template": True},
+            ),
+            mock.patch.object(
+                embedded_model,
+                "find_llama_server_binary",
+                return_value="C:/fake/llama-server.exe",
+            ),
+            mock.patch.object(mgr, "_start_llama_server") as m_start_srv,
+        ):
+            mgr.load(cfg, unload_comfy_models=False)
+
+        m_start_srv.assert_called_once_with(cfg, "qwen35")
+
 
 class V111NodesAndSecurityFixesTests(unittest.TestCase):
     def test_gguf_vision_prompt_bundle_json_schema_validation_and_thinking_override(self):
         opt = nodes.GGUFVisionPrompt.INPUT_TYPES()["optional"]
-        self.assertNotIn("json_schema", opt)
-        self.assertEqual(list(opt.keys())[-1], "verbose_cli")
+        self.assertEqual(list(opt.keys())[-2:], ["verbose_cli", "json_schema"])
 
         api_cfg = embedded_model.ModelConfig(
             backend="openai_compatible",
@@ -482,36 +564,50 @@ class V111NodesAndSecurityFixesTests(unittest.TestCase):
             self.assertIsNotNone(route_nodes)
 
             class FakeRequest:
-                def __init__(self, payload: dict, remote: str):
+                def __init__(self, payload: dict, remote: str, headers: dict | None = None):
                     self._payload = payload
                     self.remote = remote
-                    self.headers = {}
+                    self.headers = headers or {}
+                    self.method = "POST"
 
                 async def json(self):
                     return self._payload
 
-            async def _invoke(folder: Path, remote_ip: str):
-                req = FakeRequest({"folder_path": str(folder)}, remote=remote_ip)
+            async def _invoke(folder: Path, remote_ip: str, headers: dict | None = None):
+                req = FakeRequest({"folder_path": str(folder)}, remote=remote_ip, headers=headers)
                 return await scan_handler(req)
 
             with mock.patch.dict(os.environ, {}, clear=False):
                 os.environ.pop("ZIGGART_ALLOWED_PATH_ROOTS", None)
                 os.environ.pop("ZIGGART_ALLOW_EXTERNAL_PATHS", None)
                 os.environ.pop("ZIGGART_STRICT_LOCAL_PATHS", None)
+                os.environ.pop("ZIGGART_API_KEY", None)
 
                 # Loopback allowed
                 resp_local = asyncio.run(_invoke(outside_dir, "127.0.0.1"))
                 self.assertEqual(resp_local.status, 200)
                 self.assertTrue(json.loads(resp_local.text)["ok"])
 
-                # Remote rejected with 403 for out-of-root directory
-                resp_remote_denied = asyncio.run(_invoke(outside_dir, "192.168.1.50"))
-                self.assertEqual(resp_remote_denied.status, 403)
-                self.assertFalse(json.loads(resp_remote_denied.text)["ok"])
+                # Unauthenticated remote rejected with 403 by require_local_or_token (H3)
+                resp_remote_unauth = asyncio.run(_invoke(allowed_dir, "192.168.1.50"))
+                self.assertEqual(resp_remote_unauth.status, 403)
 
-            # Remote allowed when folder is inside ZIGGART_ALLOWED_PATH_ROOTS
-            with mock.patch.dict(os.environ, {"ZIGGART_ALLOWED_PATH_ROOTS": str(allowed_dir)}):
-                resp_remote_ok = asyncio.run(_invoke(allowed_dir, "192.168.1.50"))
+                # Authenticated remote still rejected with 403 for out-of-root directory
+                with mock.patch.dict(os.environ, {"ZIGGART_API_KEY": "test-scan-token"}):
+                    resp_remote_denied = asyncio.run(
+                        _invoke(outside_dir, "192.168.1.50", headers={"Authorization": "Bearer test-scan-token"})
+                    )
+                    self.assertEqual(resp_remote_denied.status, 403)
+                    self.assertFalse(json.loads(resp_remote_denied.text)["ok"])
+
+            # Authenticated remote allowed when folder is inside ZIGGART_ALLOWED_PATH_ROOTS
+            with mock.patch.dict(
+                os.environ,
+                {"ZIGGART_ALLOWED_PATH_ROOTS": str(allowed_dir), "ZIGGART_API_KEY": "test-scan-token"},
+            ):
+                resp_remote_ok = asyncio.run(
+                    _invoke(allowed_dir, "192.168.1.50", headers={"Authorization": "Bearer test-scan-token"})
+                )
                 self.assertEqual(resp_remote_ok.status, 200)
                 body_ok = json.loads(resp_remote_ok.text)
                 self.assertTrue(body_ok["ok"])

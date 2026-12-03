@@ -290,5 +290,231 @@ class DatasetCaptionCuratorTests(unittest.TestCase):
             self.assertIn("ohwx_char", (root / "02.txt").read_text(encoding="utf-8"))
 
 
+class FolderAndTxtHardeningTests(unittest.TestCase):
+    def _save_image(self, path: Path, color=(10, 20, 30), size=(12, 12)):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", size, color=color).save(path)
+
+    def test_h3_and_m34_scan_folder_api_auth_and_seed_zero(self):
+        import asyncio
+        import json
+        import os
+        from unittest import mock
+
+        registered_post_routes = {}
+
+        class FakeRoutes:
+            def post(self, path):
+                def _dec(fn):
+                    registered_post_routes[path] = fn
+                    return fn
+                return _dec
+
+            def get(self, path):
+                return lambda fn: fn
+
+        fake_server_mod = types.ModuleType("server")
+        fake_server_mod.PromptServer = types.SimpleNamespace(
+            instance=types.SimpleNamespace(routes=FakeRoutes())
+        )
+        try:
+            with mock.patch.dict(sys.modules, {"server": fake_server_mod}):
+                route_nodes = load_module("nodes_h3_m34_test", "nodes.py")
+        finally:
+            sys.modules.pop(f"{PACKAGE}.nodes_h3_m34_test", None)
+
+        scan_handler = registered_post_routes["/ziggart/folder_queue/scan"]
+
+        class FakeRequest:
+            def __init__(self, payload, remote="127.0.0.1", headers=None):
+                self._payload = payload
+                self.remote = remote
+                self.headers = headers or {}
+                self.method = "POST"
+
+            async def json(self):
+                return self._payload
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._save_image(root / "a.png")
+            self._save_image(root / "b.png")
+            self._save_image(root / "c.png")
+
+            # H3: unauthenticated remote request is denied with 403
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("ZIGGART_API_KEY", None)
+                resp_denied = asyncio.run(
+                    scan_handler(FakeRequest({"folder_path": str(root)}, remote="192.168.1.50"))
+                )
+                self.assertEqual(resp_denied.status, 403)
+
+            # M34: seed=0 and image_index=0 are NOT coerced to 42 / 0-via-falsy
+            seen_args = {}
+            orig_scan = route_nodes.scan_image_folder
+
+            def spy_scan(**kwargs):
+                seen_args.update(kwargs)
+                return orig_scan(**kwargs)
+
+            with mock.patch.object(route_nodes, "scan_image_folder", side_effect=spy_scan):
+                resp_ok = asyncio.run(
+                    scan_handler(
+                        FakeRequest(
+                            {
+                                "folder_path": str(root),
+                                "sort_method": "random_seeded",
+                                "seed": 0,
+                                "image_index": 0,
+                            },
+                            remote="127.0.0.1",
+                        )
+                    )
+                )
+            self.assertEqual(resp_ok.status, 200)
+            self.assertEqual(seen_args["seed"], 0)
+            self.assertTrue(json.loads(resp_ok.text)["ok"])
+
+    def test_h4_scan_image_folder_skips_symlink_escapes(self):
+        import os
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            scan_dir = base / "scan"
+            outside_dir = base / "outside"
+            self._save_image(scan_dir / "inside.png")
+            outside_img = outside_dir / "secret.png"
+            self._save_image(outside_img)
+
+            escape_link = scan_dir / "escape.png"
+            try:
+                os.symlink(outside_img, escape_link)
+                res = nodes.scan_image_folder(str(scan_dir))
+            except (OSError, NotImplementedError):
+                # Non-elevated Windows cannot create OS symlinks; simulate a symlink escape via Path.resolve
+                self._save_image(escape_link)
+                orig_resolve = Path.resolve
+
+                def fake_resolve(path_self, *args, **kwargs):
+                    if path_self.name == "escape.png":
+                        return outside_img.resolve()
+                    return orig_resolve(path_self, *args, **kwargs)
+
+                with mock.patch.object(Path, "resolve", fake_resolve):
+                    res = nodes.scan_image_folder(str(scan_dir))
+
+            names = [p.name for p in res["files"]]
+            self.assertEqual(names, ["inside.png"])
+
+    def test_h5_sidecar_traversal_and_output_folder_guard_before_mkdir(self):
+        import os
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            dest = base / "dest"
+            outside = base / "outside"
+            dest.mkdir()
+            outside.mkdir()
+            (outside / "img.png").write_bytes(b"PNG")
+
+            # Relative traversal with existing parent directory and image extension must be rejected
+            with self.assertRaises(ValueError):
+                nodes._resolve_sidecar_txt_path(
+                    dest_dir=dest,
+                    source_image_path="../outside/img.png",
+                    master_stem="master",
+                    line_number=1,
+                )
+
+            # _resolve_output_folder must validate before mkdir when strict local paths is enabled
+            disallowed_new = base / "blocked_new_dir" / "img.png"
+            with mock.patch.dict(os.environ, {"ZIGGART_STRICT_LOCAL_PATHS": "1"}):
+                with self.assertRaises(PermissionError):
+                    nodes._resolve_output_folder("", source_image_path=str(disallowed_new))
+            self.assertFalse((base / "blocked_new_dir").exists())
+
+    def test_m17_batch_captioner_multiline_and_negative_seed_is_changed(self):
+        import math
+        from unittest import mock
+
+        self.assertTrue(math.isnan(nodes.ZiggartBatchFolderVisionCaptioner.IS_CHANGED(seed=-1)))
+
+        class FakeMgr:
+            def load(self, cfg, unload_before):
+                pass
+
+            def chat_batch(self, messages_batch, **kwargs):
+                return ["In this image, line one.\n\nline two."]
+
+            def unload(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._save_image(root / "01.png")
+            orig_mgr = nodes.MODEL_MANAGER
+            nodes.MODEL_MANAGER = FakeMgr()
+            try:
+                _, joined, processed, _, _ = nodes.ZiggartBatchFolderVisionCaptioner().caption_folder(
+                    folder_path=str(root),
+                    model="m",
+                    mmproj="mm",
+                    flatten_to_single_line=False,
+                    clean_markdown=True,
+                    strip_vlm_boilerplate=True,
+                    trigger_word_prefix="ohwx",
+                    trigger_word_suffix="style_tag",
+                    save_sidecar_txt=True,
+                    save_master_txt=False,
+                    free_vram_after=False,
+                    vlm_config=embedded_model.ModelConfig(model_path="m.gguf", mmproj_path="mm.gguf"),
+                )
+            finally:
+                nodes.MODEL_MANAGER = orig_mgr
+
+            self.assertEqual(processed, 1)
+            sidecar_txt = (root / "01.txt").read_text(encoding="utf-8").strip()
+            self.assertIn("\n", sidecar_txt)
+            self.assertNotIn("in this image", sidecar_txt.lower())
+            self.assertTrue(sidecar_txt.startswith("ohwx, "))
+            self.assertTrue(sidecar_txt.endswith(", style_tag"))
+
+    def test_m18_txt_saver_multiline_duplicate_uses_block_boundaries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            saver = nodes.ZiggartVisionPromptTxtSaver()
+            saver.save_prompt(
+                prompt_text="prefix line one\nline two suffix",
+                output_folder=tmp,
+                master_filename="multi.txt",
+                write_mode="append_new_line",
+                flatten_to_single_line=False,
+                skip_duplicate_lines=True,
+            )
+            res = saver.save_prompt(
+                prompt_text="line one\nline two",
+                output_folder=tmp,
+                master_filename="multi.txt",
+                write_mode="append_new_line",
+                flatten_to_single_line=False,
+                skip_duplicate_lines=True,
+            )["result"]
+            self.assertEqual(res[2], 4)
+
+    def test_l4_trigger_word_boundary_matching(self):
+        curated_pref, _ = nodes.curate_single_caption_text(
+            "caterpillar on grass",
+            trigger_word_prefix="cat",
+        )
+        self.assertTrue(curated_pref.startswith("cat, caterpillar"))
+
+        curated_suff, _ = nodes.curate_single_caption_text(
+            "digital heart",
+            trigger_word_suffix="art",
+        )
+        self.assertEqual(curated_suff, "digital heart, art")
+
+
 if __name__ == "__main__":
     unittest.main()

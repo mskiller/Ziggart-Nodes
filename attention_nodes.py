@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import inspect
+import threading
 from typing import Any, Callable
 
 import torch
@@ -17,9 +19,20 @@ except Exception:
 # Startup Detection & Registry of Available Attention Backends
 # ---------------------------------------------------------------------------
 
+_STATE_LOCK = threading.Lock()
 _DETECTION_CACHE: dict[str, Any] | None = None
 _ORIGINAL_GLOBAL_ATTN: dict[str, Callable[..., Any]] = {}
 _WARNED_FALLBACKS: set[str] = set()
+_GLOBAL_OVERRIDE_OWNER: int | None = None
+_GLOBAL_OVERRIDE_ACTIVE: bool = False
+
+try:
+    _SDPA_SUPPORTS_GQA = (
+        hasattr(F, "scaled_dot_product_attention")
+        and "enable_gqa" in inspect.signature(F.scaled_dot_product_attention).parameters
+    )
+except (TypeError, ValueError):
+    _SDPA_SUPPORTS_GQA = False
 
 
 def _probe_sage_attention() -> dict[str, Any]:
@@ -157,47 +170,48 @@ def detect_available_attentions(force_refresh: bool = False) -> dict[str, Any]:
     Cached at ComfyUI startup unless force_refresh=True.
     """
     global _DETECTION_CACHE
-    if _DETECTION_CACHE is not None and not force_refresh:
+    with _STATE_LOCK:
+        if _DETECTION_CACHE is not None and not force_refresh:
+            return _DETECTION_CACHE
+
+        sage_info = _probe_sage_attention()
+        flash_info = _probe_flash_attention()
+        xformers_info = _probe_xformers()
+        pytorch_info = _probe_pytorch_sdpa()
+
+        backends: list[str] = ["auto"]
+        if sage_info["available"]:
+            backends.append("sage")
+        if flash_info["available"]:
+            backends.append("flash")
+        if xformers_info["available"]:
+            backends.append("xformers")
+        if pytorch_info["available"]:
+            backends.append("pytorch")
+
+        # Built-in ComfyUI / fallback attentions are always available
+        backends.extend(["sub_quad", "split", "basic"])
+
+        sub_kernels: list[str] = ["auto"]
+        for sk in sage_info["sub_kernels"]:
+            if sk not in sub_kernels:
+                sub_kernels.append(sk)
+        for sk in flash_info["sub_kernels"]:
+            if sk not in sub_kernels:
+                sub_kernels.append(sk)
+        for sk in pytorch_info["sub_kernels"]:
+            if sk not in sub_kernels:
+                sub_kernels.append(sk)
+
+        _DETECTION_CACHE = {
+            "backends": backends,
+            "sub_kernels": sub_kernels,
+            "sage": sage_info,
+            "flash": flash_info,
+            "xformers": xformers_info,
+            "pytorch": pytorch_info,
+        }
         return _DETECTION_CACHE
-
-    sage_info = _probe_sage_attention()
-    flash_info = _probe_flash_attention()
-    xformers_info = _probe_xformers()
-    pytorch_info = _probe_pytorch_sdpa()
-
-    backends: list[str] = ["auto"]
-    if sage_info["available"]:
-        backends.append("sage")
-    if flash_info["available"]:
-        backends.append("flash")
-    if xformers_info["available"]:
-        backends.append("xformers")
-    if pytorch_info["available"]:
-        backends.append("pytorch")
-
-    # Built-in ComfyUI / fallback attentions are always available
-    backends.extend(["sub_quad", "split", "basic"])
-
-    sub_kernels: list[str] = ["auto"]
-    for sk in sage_info["sub_kernels"]:
-        if sk not in sub_kernels:
-            sub_kernels.append(sk)
-    for sk in flash_info["sub_kernels"]:
-        if sk not in sub_kernels:
-            sub_kernels.append(sk)
-    for sk in pytorch_info["sub_kernels"]:
-        if sk not in sub_kernels:
-            sub_kernels.append(sk)
-
-    _DETECTION_CACHE = {
-        "backends": backends,
-        "sub_kernels": sub_kernels,
-        "sage": sage_info,
-        "flash": flash_info,
-        "xformers": xformers_info,
-        "pytorch": pytorch_info,
-    }
-    return _DETECTION_CACHE
 
 
 def get_available_attention_list() -> list[str]:
@@ -221,6 +235,18 @@ def _unwrap_comfy_attn(fn: Callable[..., Any] | None) -> Callable[..., Any] | No
     return getattr(fn, "__wrapped__", fn)
 
 
+@functools.lru_cache(maxsize=64)
+def _get_accepted_kwargs(target_fn: Callable[..., Any]) -> frozenset[str] | None:
+    """Return accepted keyword parameter names for target_fn, or None if it accepts **kwargs."""
+    try:
+        sig = inspect.signature(target_fn)
+    except (TypeError, ValueError):
+        return None
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+        return None
+    return frozenset(sig.parameters.keys())
+
+
 def _strip_override_from_kwargs(
     kwargs: dict[str, Any],
     target_fn: Callable[..., Any] | None = None,
@@ -235,13 +261,11 @@ def _strip_override_from_kwargs(
             clean_kwargs["transformer_options"] = clean_t_opts
     if target_fn is not None and clean_kwargs:
         try:
-            sig = inspect.signature(target_fn)
-            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-            if not has_varkw:
-                accepted = set(sig.parameters.keys())
-                clean_kwargs = {k: v for k, v in clean_kwargs.items() if k in accepted}
-        except (TypeError, ValueError):
-            pass
+            accepted = _get_accepted_kwargs(target_fn)
+        except TypeError:
+            accepted = None
+        if accepted is not None:
+            clean_kwargs = {k: v for k, v in clean_kwargs.items() if k in accepted}
     return clean_kwargs
 
 
@@ -252,16 +276,34 @@ def _to_b_h_n_d(
     heads: int,
     skip_reshape: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int]:
-    """Normalize (q, k, v) into 4D (B, H, N, D) layout."""
+    """Normalize (q, k, v) into 4D (B, H, N, D) layout, supporting GQA K/V head counts."""
     if skip_reshape:
         b, _, _, dim_head = q.shape
         return q, k, v, b, dim_head
     b, _, dim_total = q.shape
     dim_head = dim_total // heads
+    k_heads = heads if (dim_head <= 0 or k.shape[-1] == dim_total or k.shape[-1] % dim_head != 0) else k.shape[-1] // dim_head
+    v_heads = heads if (dim_head <= 0 or v.shape[-1] == dim_total or v.shape[-1] % dim_head != 0) else v.shape[-1] // dim_head
     q_4d = q.reshape(b, -1, heads, dim_head).transpose(1, 2)
-    k_4d = k.reshape(b, -1, heads, dim_head).transpose(1, 2)
-    v_4d = v.reshape(b, -1, heads, dim_head).transpose(1, 2)
+    k_4d = k.reshape(b, -1, k_heads, dim_head).transpose(1, 2)
+    v_4d = v.reshape(b, -1, v_heads, dim_head).transpose(1, 2)
     return q_4d, k_4d, v_4d, b, dim_head
+
+
+def _expand_kv_for_gqa(
+    q_4d: torch.Tensor,
+    k_4d: torch.Tensor,
+    v_4d: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Repeat K/V heads along dim=1 when q_4d uses Grouped-Query Attention (H_q % H_kv == 0)."""
+    q_heads = q_4d.shape[1]
+    k_heads = k_4d.shape[1]
+    v_heads = v_4d.shape[1]
+    if q_heads != k_heads and k_heads > 0 and q_heads % k_heads == 0:
+        k_4d = k_4d.repeat_interleave(q_heads // k_heads, dim=1)
+    if q_heads != v_heads and v_heads > 0 and q_heads % v_heads == 0:
+        v_4d = v_4d.repeat_interleave(q_heads // v_heads, dim=1)
+    return k_4d, v_4d
 
 
 def _from_b_h_n_d(
@@ -296,9 +338,7 @@ def _prepare_mask_for_sdpa(
     if mask.ndim == 3:
         if mask.shape[0] == b * heads:
             return mask.reshape(b, heads, mask.shape[-2], mask.shape[-1])
-        if mask.shape[0] == b or mask.shape[0] == 1:
-            return mask.unsqueeze(1)
-        return mask.reshape(b, -1, mask.shape[-2], mask.shape[-1])
+        return mask.unsqueeze(1)
     return mask
 
 
@@ -321,7 +361,12 @@ def _sdpa_kernel_context(sub_kernel: str):
         except Exception:
             cm = None
 
-    if cm is None and hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "sdp_kernel"):
+    if (
+        cm is None
+        and sub_kernel in ("sdpa_flash", "sdpa_mem_efficient", "sdpa_math")
+        and hasattr(torch.backends, "cuda")
+        and hasattr(torch.backends.cuda, "sdp_kernel")
+    ):
         kwargs = {
             "enable_flash": sub_kernel == "sdpa_flash",
             "enable_mem_efficient": sub_kernel == "sdpa_mem_efficient",
@@ -369,6 +414,7 @@ def _attention_basic_impl(
             )
 
     q_4d, k_4d, v_4d, b, dim_head = _to_b_h_n_d(q, k, v, heads, skip_reshape)
+    k_4d, v_4d = _expand_kv_for_gqa(q_4d, k_4d, v_4d)
     scale = dim_head**-0.5
     scores = torch.matmul(q_4d.float(), k_4d.float().transpose(-2, -1)) * scale
     if mask is not None:
@@ -395,20 +441,41 @@ def _attention_pytorch_impl(
     sub_kernel: str = "auto",
     **kwargs: Any,
 ) -> torch.Tensor:
-    """PyTorch scaled_dot_product_attention with optional SDPA kernel selection."""
+    """PyTorch scaled_dot_product_attention with optional SDPA kernel selection and GQA support."""
     q_4d, k_4d, v_4d, b, dim_head = _to_b_h_n_d(q, k, v, heads, skip_reshape)
     sdpa_mask = _prepare_mask_for_sdpa(mask, b, heads, q_4d.dtype, q_4d.device)
 
+    is_gqa = (
+        q_4d.shape[1] != k_4d.shape[1]
+        and k_4d.shape[1] > 0
+        and q_4d.shape[1] % k_4d.shape[1] == 0
+        and v_4d.shape[1] == k_4d.shape[1]
+    )
+    sdpa_kwargs: dict[str, Any] = {
+        "attn_mask": sdpa_mask,
+        "dropout_p": 0.0,
+        "is_causal": False,
+    }
+    if is_gqa:
+        if _SDPA_SUPPORTS_GQA:
+            sdpa_kwargs["enable_gqa"] = True
+        else:
+            k_4d, v_4d = _expand_kv_for_gqa(q_4d, k_4d, v_4d)
+    elif q_4d.shape[1] != k_4d.shape[1] or q_4d.shape[1] != v_4d.shape[1]:
+        k_4d, v_4d = _expand_kv_for_gqa(q_4d, k_4d, v_4d)
+
     with _sdpa_kernel_context(sub_kernel):
-        out = F.scaled_dot_product_attention(
-            q_4d,
-            k_4d,
-            v_4d,
-            attn_mask=sdpa_mask,
-            dropout_p=0.0,
-            is_causal=False,
-        )
+        out = F.scaled_dot_product_attention(q_4d, k_4d, v_4d, **sdpa_kwargs)
     return _from_b_h_n_d(out, b, heads, dim_head, skip_output_reshape)
+
+
+def _select_low_precision_dtype(q: torch.Tensor) -> torch.dtype:
+    """Keep fp16/bf16 unchanged; cast fp32 preferring CUDA bf16 when supported."""
+    if q.dtype in (torch.float16, torch.bfloat16):
+        return q.dtype
+    if q.is_cuda and torch.cuda.is_bf16_supported():
+        return torch.bfloat16
+    return torch.float16
 
 
 def _attention_sage_impl(
@@ -448,7 +515,7 @@ def _attention_sage_impl(
         sage_fn = sage_funcs.get("sage_auto") or next(iter(sage_funcs.values()))
 
     in_dtype = v.dtype
-    target_dtype = q.dtype if q.dtype in (torch.float16, torch.bfloat16) else torch.float16
+    target_dtype = _select_low_precision_dtype(q)
     if q.dtype != target_dtype or k.dtype != target_dtype or v.dtype != target_dtype:
         q = q.to(target_dtype)
         k = k.to(target_dtype)
@@ -504,7 +571,7 @@ def _attention_flash_impl(
     flash_fn = flash_funcs[selected_name]
 
     in_dtype = v.dtype
-    target_dtype = q.dtype if q.dtype in (torch.float16, torch.bfloat16) else torch.float16
+    target_dtype = _select_low_precision_dtype(q)
     if q.dtype != target_dtype or k.dtype != target_dtype or v.dtype != target_dtype:
         q = q.to(target_dtype)
         k = k.to(target_dtype)
@@ -574,9 +641,11 @@ def _attention_xformers_impl(
                 float_bias = torch.zeros(attn_bias.shape, dtype=q_nhd.dtype, device=q_nhd.device)
                 float_bias.masked_fill_(~attn_bias, float("-inf"))
                 attn_bias = float_bias
-            if attn_bias.shape[0] == 1 and b > 1 or attn_bias.shape[1] == 1 and heads > 1:
-                attn_bias = attn_bias.expand(b, heads, attn_bias.shape[-2], attn_bias.shape[-1]).contiguous()
+            q_len = q_nhd.shape[1]
             k_len = k_nhd.shape[1]
+            target_shape = (b, heads, q_len, k_len)
+            if attn_bias.shape != target_shape:
+                attn_bias = attn_bias.expand(target_shape).contiguous()
             rem = k_len % 8
             if rem != 0:
                 pad_k = 8 - rem
@@ -788,8 +857,12 @@ def make_attention_override(
             if not fallback_on_error:
                 raise
             warn_key = f"{attention}:{sub_kernel}:{type(exc).__name__}"
-            if warn_key not in _WARNED_FALLBACKS:
-                _WARNED_FALLBACKS.add(warn_key)
+            should_warn = False
+            with _STATE_LOCK:
+                if warn_key not in _WARNED_FALLBACKS:
+                    _WARNED_FALLBACKS.add(warn_key)
+                    should_warn = True
+            if should_warn:
                 print(
                     f"[Ziggart Attention] Backend '{attention}' (sub_kernel='{sub_kernel}') "
                     f"raised {type(exc).__name__}: {exc}. Falling back to PyTorch SDPA."
@@ -822,26 +895,61 @@ def make_attention_override(
     return _override
 
 
+def _wrap_global_override(
+    override_fn: Callable[..., torch.Tensor],
+    orig_fn: Callable[..., Any] | None,
+) -> Callable[..., torch.Tensor]:
+    """Wrap global override so per-model transformer_options['optimized_attention_override'] runs first."""
+
+    def _global_wrapper(*args: Any, **kwargs: Any) -> torch.Tensor:
+        t_opts = kwargs.get("transformer_options")
+        if isinstance(t_opts, dict):
+            model_override = t_opts.get("optimized_attention_override")
+            if (
+                callable(model_override)
+                and model_override is not override_fn
+                and model_override is not _global_wrapper
+                and getattr(model_override, "_ziggart_override_fn", None) is not override_fn
+            ):
+                if args and callable(args[0]) and not isinstance(args[0], torch.Tensor):
+                    return model_override(*args, **kwargs)
+                fallback_orig = orig_fn if callable(orig_fn) else override_fn
+                return model_override(fallback_orig, *args, **kwargs)
+        return override_fn(*args, **kwargs)
+
+    _global_wrapper._ziggart_override_fn = override_fn  # type: ignore[attr-defined]
+    return _global_wrapper
+
+
 def _apply_or_restore_global_override(
     override_fn: Callable[..., torch.Tensor] | None,
+    *,
+    owner_id: int | None = None,
 ) -> bool:
     """Apply or restore global override on comfy.ldm.modules.attention."""
+    global _GLOBAL_OVERRIDE_OWNER, _GLOBAL_OVERRIDE_ACTIVE
     if comfy_attention is None:
         return False
 
-    for attr in ("optimized_attention", "optimized_attention_masked"):
-        if attr not in _ORIGINAL_GLOBAL_ATTN and hasattr(comfy_attention, attr):
-            _ORIGINAL_GLOBAL_ATTN[attr] = getattr(comfy_attention, attr)
+    with _STATE_LOCK:
+        for attr in ("optimized_attention", "optimized_attention_masked"):
+            if attr not in _ORIGINAL_GLOBAL_ATTN and hasattr(comfy_attention, attr):
+                _ORIGINAL_GLOBAL_ATTN[attr] = getattr(comfy_attention, attr)
 
-    if override_fn is None:
-        for attr, orig_fn in _ORIGINAL_GLOBAL_ATTN.items():
-            setattr(comfy_attention, attr, orig_fn)
-        return False
+        if override_fn is None:
+            for attr, orig_fn in _ORIGINAL_GLOBAL_ATTN.items():
+                setattr(comfy_attention, attr, orig_fn)
+            _GLOBAL_OVERRIDE_OWNER = None
+            _GLOBAL_OVERRIDE_ACTIVE = False
+            return False
 
-    for attr in ("optimized_attention", "optimized_attention_masked"):
-        if hasattr(comfy_attention, attr):
-            setattr(comfy_attention, attr, override_fn)
-    return True
+        for attr in ("optimized_attention", "optimized_attention_masked"):
+            if hasattr(comfy_attention, attr):
+                orig_fn = _ORIGINAL_GLOBAL_ATTN.get(attr)
+                setattr(comfy_attention, attr, _wrap_global_override(override_fn, orig_fn))
+        _GLOBAL_OVERRIDE_OWNER = owner_id
+        _GLOBAL_OVERRIDE_ACTIVE = True
+        return True
 
 
 def _resolve_effective_sub_kernel(attention: str, sub_kernel: str) -> str:
@@ -960,7 +1068,7 @@ class ZiggartAttentionSelector:
         # Ensure model_options and transformer_options dictionaries exist and are isolated
         if hasattr(cloned_model, "model_options") and isinstance(cloned_model.model_options, dict):
             cloned_model.model_options = dict(cloned_model.model_options)
-            t_opts = dict(cloned_model.model_options.get("transformer_options", {}))
+            t_opts = dict(cloned_model.model_options.get("transformer_options") or {})
             cloned_model.model_options["transformer_options"] = t_opts
         else:
             t_opts = None
@@ -968,8 +1076,13 @@ class ZiggartAttentionSelector:
         if attention == "auto":
             if t_opts is not None:
                 t_opts.pop("optimized_attention_override", None)
-            _apply_or_restore_global_override(None)
-            global_state = "restored to ComfyUI default"
+            with _STATE_LOCK:
+                global_active = _GLOBAL_OVERRIDE_OWNER is not None or _GLOBAL_OVERRIDE_ACTIVE
+            if global_override or global_active:
+                _apply_or_restore_global_override(None)
+                global_state = "restored to ComfyUI default"
+            else:
+                global_state = "disabled (per-model patch cleared; global override untouched)"
         else:
             override_fn = make_attention_override(
                 attention=attention,
@@ -979,7 +1092,7 @@ class ZiggartAttentionSelector:
             if t_opts is not None:
                 t_opts["optimized_attention_override"] = override_fn
             if global_override:
-                _apply_or_restore_global_override(override_fn)
+                _apply_or_restore_global_override(override_fn, owner_id=id(self))
                 global_state = "enabled (global + model)"
             else:
                 global_state = "disabled (per-model patch only)" if t_opts is not None else "no-op (model lacks model_options)"

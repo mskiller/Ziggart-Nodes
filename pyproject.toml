@@ -1,7 +1,11 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "ziggart-nodes"
 description = "High-speed 700MB+ YAML/TXT Wildcard & Canonical Theme suite, Krea2 (Qwen3VL-4B) Trio/Duo Prompt Director with Spatial Layout Designer & Regional Conditioning Composer, Local GGUF & OpenAI-Compatible API VLM Loader (with JSON schema outputs, KV-cache quantization & text-only GGUF mode), Streaming Interactive Vision Prompt Chat Gate (Stop/Reset/Diff/Region-Pinning), Batch Folder Vision Captioner with resume manifest, Folder Image Queue Loader, Vision Single-Line TXT Saver & Dataset Caption Curator, Closed-Loop Self-Healing Detailer, Contour Mask Refiner, WeVisOne-VL detection, RTX 3070 Ti 3D Gaussian/Mesh generation, Direct3D-V3 latent-free voxel mesh refinement (INT8 Triton, Multiview, Sparse Dual Contouring), 3D VRM Avatar/HairDeck/Mocap Studio, and FlowHMR 3D Video & Webcam Mocap Pipeline."
-version = "1.11.1"
+version = "1.15.1"
 authors = [
     { name = "mskiller", email = "mskiller51@gmail.com" }
 ]
@@ -23,9 +27,35 @@ readme = "README.md"
     "scipy>=1.11.0",
 ]
 dev = ["pytest>=7.0.0"]
+all = [
+    "trimesh>=4.0.0",
+    "pygltflib>=1.16.0",
+    "omegaconf>=2.3.0",
+    "safetensors>=0.4.0",
+    "scipy>=1.11.0",
+    "pytest>=7.0.0",
+]
 
 [project.urls]
 Repository = "https://github.com/mskiller/Ziggart-Nodes"
+
+[tool.setuptools]
+packages = ["ziggart", "ziggart.api", "ziggart.core"]
+py-modules = [
+    "__init__",
+    "addon_nodes",
+    "attention_nodes",
+    "avatar_nodes",
+    "detailer_nodes",
+    "direct3d_v3_backend",
+    "embedded_model",
+    "krea2_compiler",
+    "mocap_nodes",
+    "nodes",
+    "three_d_nodes",
+    "vlm_prompt_templates",
+    "wildcard_nodes",
+]
 
 [tool.comfy]
 PublisherId = "mskiller"

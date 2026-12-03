@@ -16,6 +16,7 @@ from pathlib import Path
 import re
 import shutil
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -25,9 +26,22 @@ import threading
 import time
 from typing import Any, Callable
 import urllib.error
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 import urllib.request
 import zipfile
+
+if __package__:
+    from .ziggart.core.vram import (
+        release_aux_vram,
+        should_keep_aux_warm,
+        should_unload_comfy_for_vlm,
+    )
+else:
+    from ziggart.core.vram import (
+        release_aux_vram,
+        should_keep_aux_warm,
+        should_unload_comfy_for_vlm,
+    )
 
 
 class EmbeddedLlamaError(RuntimeError):
@@ -183,6 +197,37 @@ def _is_openai_backend(backend: str | None) -> bool:
     return (backend or "in_process_gguf").strip().lower() in ("openai_compatible", "openai_api")
 
 
+_BLOCKED_METADATA_HOSTS = frozenset(
+    {
+        "169.254.169.254",
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata",
+        "100.100.100.200",
+        "fd00:ec2::254",
+    }
+)
+
+
+def _assert_ip_allowed(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    cleaned: str,
+    host: str,
+    error_cls: type[Exception],
+) -> None:
+    mapped = getattr(ip_obj, "ipv4_mapped", None)
+    if ip_obj.is_link_local or (mapped is not None and mapped.is_link_local):
+        raise error_cls(
+            f"Blocked OpenAI-compatible api_base_url '{cleaned}': link-local host '{host}' is not allowed."
+        )
+    if str(ip_obj) in ("169.254.169.254", "100.100.100.200", "fd00:ec2::254") or (
+        mapped is not None and str(mapped) in ("169.254.169.254", "100.100.100.200")
+    ):
+        raise error_cls(
+            f"Blocked OpenAI-compatible api_base_url '{cleaned}': cloud metadata host '{host}' is not allowed."
+        )
+
+
 def _validate_openai_base_url(base_url: str, *, error_cls: type[Exception] = EmbeddedLlamaError) -> str:
     cleaned = (base_url or "").strip().rstrip("/")
     if not cleaned.startswith(("http://", "https://")):
@@ -193,19 +238,60 @@ def _validate_openai_base_url(base_url: str, *, error_cls: type[Exception] = Emb
     host = (parsed.hostname or "").strip().lower()
     if not host:
         raise error_cls(f"Invalid OpenAI-compatible api_base_url: '{cleaned}'. Hostname is missing.")
-    if host == "169.254.169.254":
+    host_clean = host.rstrip(".")
+    host_no_zone = host_clean.split("%", 1)[0]
+    if (
+        host_clean in _BLOCKED_METADATA_HOSTS
+        or host_no_zone in _BLOCKED_METADATA_HOSTS
+        or host_clean.startswith("metadata.")
+        or host_clean.endswith(".metadata.internal")
+    ):
         raise error_cls(
-            f"Blocked OpenAI-compatible api_base_url '{cleaned}': link-local cloud metadata host is not allowed."
+            f"Blocked OpenAI-compatible api_base_url '{cleaned}': cloud metadata host '{host}' is not allowed."
         )
     try:
-        ip_obj = ipaddress.ip_address(host)
-        if ip_obj.is_link_local:
-            raise error_cls(
-                f"Blocked OpenAI-compatible api_base_url '{cleaned}': link-local host '{host}' is not allowed."
-            )
+        ip_obj = ipaddress.ip_address(host_no_zone)
     except ValueError:
-        pass
+        ip_obj = None
+
+    if ip_obj is not None:
+        _assert_ip_allowed(ip_obj, cleaned, host, error_cls)
+    else:
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        try:
+            addr_infos = socket.getaddrinfo(host_clean, port, type=socket.SOCK_STREAM)
+        except OSError:
+            addr_infos = []
+        for _fam, _socktype, _proto, _canon, sockaddr in addr_infos:
+            if not sockaddr:
+                continue
+            resolved_host = str(sockaddr[0]).split("%", 1)[0]
+            try:
+                resolved_ip = ipaddress.ip_address(resolved_host)
+            except ValueError:
+                continue
+            _assert_ip_allowed(resolved_ip, cleaned, host, error_cls)
     return cleaned
+
+
+class _ValidatingRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Re-validates 3xx redirect targets to prevent SSRF via OpenAI-compatible endpoints."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target_url = urljoin(req.full_url, newurl)
+        _validate_openai_base_url(target_url, error_cls=EmbeddedLlamaError)
+        return super().redirect_request(req, fp, code, msg, headers, target_url)
+
+
+_STDLIB_URLOPEN = urllib.request.urlopen
+_OPENAI_URL_OPENER = urllib.request.build_opener(_ValidatingRedirectHandler())
+
+
+def _urlopen_validated(req: urllib.request.Request, *, timeout: float) -> Any:
+    _validate_openai_base_url(req.full_url, error_cls=EmbeddedLlamaError)
+    if urllib.request.urlopen is _STDLIB_URLOPEN:
+        return _OPENAI_URL_OPENER.open(req, timeout=timeout)
+    return urllib.request.urlopen(req, timeout=timeout)
 
 
 @dataclass(frozen=True)
@@ -342,12 +428,18 @@ def register_vram_evictor(name: str, fn: Callable[[], None]) -> None:
         _VRAM_EVICTORS[key] = fn
 
 
-def release_ziggart_vram(exclude: str | None = None) -> None:
-    """Invoke all registered Ziggart VRAM evictors except `exclude`."""
+def release_ziggart_vram(
+    exclude: str | None = None,
+    *,
+    skip_prefixes: tuple[str, ...] = (),
+) -> None:
+    """Invoke all registered Ziggart VRAM evictors except `exclude` and `skip_prefixes`."""
     with _VRAM_EVICTORS_LOCK:
         snapshot = list(_VRAM_EVICTORS.items())
     for name, fn in snapshot:
         if exclude is not None and name == exclude:
+            continue
+        if skip_prefixes and name.startswith(skip_prefixes):
             continue
         try:
             fn()
@@ -606,12 +698,41 @@ def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> None:
         for member in zf.infolist():
             if member.is_dir():
                 continue
-            target_path = (dest_resolved / member.filename).resolve()
+            parts = _validate_archive_relpath(member.filename)
+            if not parts:
+                continue
+            target_path = (dest_resolved / Path(*parts)).resolve()
             if not target_path.is_relative_to(dest_resolved):
                 raise EmbeddedLlamaError(f"Blocked unsafe zip entry path: {member.filename}")
+            posix_attr = (member.external_attr >> 16) & 0xFFFF
+            if stat.S_ISLNK(posix_attr):
+                with zf.open(member, "r") as src:
+                    linkname = src.read().decode("utf-8", errors="replace").strip()
+                link_parts = _validate_archive_relpath(linkname)
+                if not link_parts:
+                    raise EmbeddedLlamaError(
+                        f"Blocked unsafe zip symlink entry '{member.filename}' -> '{linkname}'"
+                    )
+                link_target = (target_path.parent / Path(*link_parts)).resolve()
+                if not link_target.is_relative_to(dest_resolved):
+                    raise EmbeddedLlamaError(
+                        f"Blocked zip symlink escaping destination '{member.filename}' -> '{linkname}'"
+                    )
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                if target_path.exists() or target_path.is_symlink():
+                    target_path.unlink()
+                os.symlink(linkname, target_path)
+                continue
             target_path.parent.mkdir(parents=True, exist_ok=True)
             with zf.open(member, "r") as src, open(target_path, "wb") as dst:
                 shutil.copyfileobj(src, dst)
+            if os.name != "nt":
+                unix_mode = posix_attr & 0o777
+                if unix_mode:
+                    try:
+                        os.chmod(target_path, unix_mode)
+                    except OSError:
+                        pass
 
 
 def _validate_archive_relpath(raw_name: str) -> list[str]:
@@ -821,7 +942,7 @@ def download_official_llama_server(
             if parent != dest_path:
                 for item in parent.iterdir():
                     target = dest_path / item.name
-                    if item.is_file() and not target.exists():
+                    if (item.is_file() or item.is_symlink()) and not (target.exists() or target.is_symlink()):
                         shutil.move(str(item), str(target))
             break
 
@@ -830,6 +951,11 @@ def download_official_llama_server(
         raise EmbeddedLlamaError(
             f"Downloaded llama.cpp archive into {dest_path}, but '{exe_name}' was not found."
         )
+    if os.name != "nt":
+        try:
+            os.chmod(final_exe, 0o755)
+        except OSError:
+            pass
     return final_exe
 
 
@@ -947,6 +1073,7 @@ class EmbeddedModelManager:
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
+        self._stderr_lock = threading.Lock()
         self._model: Any = None
         self._handler: Any = None
         self._cache: Any = None
@@ -963,6 +1090,114 @@ class EmbeddedModelManager:
         self.load_count: int = 0
         self.reuse_count: int = 0
         self.batch_calls_count: int = 0
+        self._active_requests: int = 0
+        self._idle_timer: threading.Timer | None = None
+        self._idle_unload_deadline: float | None = None
+
+    def _read_stderr_tail(self, limit: int = 12) -> str:
+        with self._stderr_lock:
+            if not self._server_stderr_tail:
+                return ""
+            return "\n".join(list(self._server_stderr_tail)[-limit:])
+
+    def acquire_request(self) -> int:
+        """Increment active request refcount and cancel any pending idle-unload timer."""
+        with self._lock:
+            self.cancel_idle_unload()
+            self._active_requests += 1
+            return self._active_requests
+
+    def release_request(
+        self,
+        keep_alive_seconds: float | None = None,
+        *,
+        apply_keep_alive: bool = True,
+    ) -> int:
+        """Decrement active request refcount and apply keep-alive policy when idle."""
+        with self._lock:
+            self._active_requests = max(0, self._active_requests - 1)
+            if apply_keep_alive and self._active_requests == 0 and keep_alive_seconds is not None:
+                delay = float(keep_alive_seconds)
+                if delay <= 0.0:
+                    self.unload()
+                else:
+                    self.schedule_idle_unload(delay)
+            return self._active_requests
+
+    def get_active_config(self) -> ModelConfig | None:
+        """Return a thread-safe reference to the currently loaded ModelConfig, if any."""
+        with self._lock:
+            return self._config
+
+    def _run_chat_impl(
+        self,
+        cfg: ModelConfig | None,
+        messages: list[dict[str, Any]],
+        *,
+        stream: bool,
+        unload_comfy_models: bool = True,
+        keep_alive_seconds: float | None = None,
+        **chat_kwargs: Any,
+    ) -> tuple[str, dict[str, Any]]:
+        self.acquire_request()
+        loaded_or_used = False
+        try:
+            with self._lock:
+                if cfg is not None:
+                    self.load(cfg, unload_comfy_models)
+                elif not self.is_loaded():
+                    raise EmbeddedLlamaError("No active VLM model is currently loaded.")
+                loaded_or_used = True
+                is_remote_openai = self._server_proc is None and bool(self._active_openai_url())
+                if not is_remote_openai:
+                    fn = self.chat_stream if stream else self.chat
+                    text = fn(messages, **chat_kwargs)
+                    return text, dict(self.last_stats)
+
+            fn = self.chat_stream if stream else self.chat
+            text = fn(messages, **chat_kwargs)
+            with self._lock:
+                return text, dict(self.last_stats)
+        finally:
+            self.release_request(keep_alive_seconds, apply_keep_alive=loaded_or_used)
+
+    def run_chat(
+        self,
+        cfg: ModelConfig | None,
+        messages: list[dict[str, Any]],
+        *,
+        unload_comfy_models: bool = True,
+        keep_alive_seconds: float | None = None,
+        **chat_kwargs: Any,
+    ) -> tuple[str, dict[str, Any]]:
+        """Atomically load (if needed), run `chat()`, snapshot `last_stats`, and manage keep-alive."""
+        return self._run_chat_impl(
+            cfg,
+            messages,
+            stream=False,
+            unload_comfy_models=unload_comfy_models,
+            keep_alive_seconds=keep_alive_seconds,
+            **chat_kwargs,
+        )
+
+    def run_chat_stream(
+        self,
+        cfg: ModelConfig | None,
+        messages: list[dict[str, Any]],
+        *,
+        unload_comfy_models: bool = True,
+        keep_alive_seconds: float | None = None,
+        **chat_kwargs: Any,
+    ) -> tuple[str, dict[str, Any]]:
+        """Atomically load (if needed), run `chat_stream()`, snapshot `last_stats`, and manage keep-alive."""
+        return self._run_chat_impl(
+            cfg,
+            messages,
+            stream=True,
+            unload_comfy_models=unload_comfy_models,
+            keep_alive_seconds=keep_alive_seconds,
+            **chat_kwargs,
+        )
 
     def _is_verbose(self) -> bool:
         return bool(self._verbose_cli or getattr(self._config, "verbose_cli", False))
@@ -992,6 +1227,73 @@ class EmbeddedModelManager:
         if self._config is not None and _is_openai_backend(getattr(self._config, "backend", "in_process_gguf")):
             return self._config.api_base_url.rstrip("/")
         return ""
+
+    def cancel_idle_unload(self) -> None:
+        """Cancel any pending idle-unload timer in a thread-safe manner."""
+        with self._lock:
+            timer = self._idle_timer
+            self._idle_timer = None
+            self._idle_unload_deadline = None
+            if timer is not None:
+                try:
+                    timer.cancel()
+                except Exception:
+                    pass
+
+    def schedule_idle_unload(self, seconds: float) -> None:
+        """Schedule an automatic `unload()` after `seconds`, or unload immediately if `<= 0`."""
+        delay = float(seconds)
+        self.cancel_idle_unload()
+        if delay <= 0.0:
+            with self._lock:
+                if self._active_requests == 0:
+                    self.unload()
+            return
+
+        with self._lock:
+            def _on_idle_timeout() -> None:
+                with self._lock:
+                    if self._idle_timer is not timer:
+                        return
+                    self._idle_timer = None
+                    self._idle_unload_deadline = None
+                    if self._active_requests > 0:
+                        return
+                    self.unload()
+
+            timer = threading.Timer(delay, _on_idle_timeout)
+            timer.daemon = True
+            self._idle_timer = timer
+            self._idle_unload_deadline = time.time() + delay
+            timer.start()
+
+    def get_status(self) -> dict[str, Any]:
+        """Return a thread-safe snapshot of the current VLM manager state."""
+        with self._lock:
+            cfg = self._config
+            loaded = self.is_loaded()
+            idle_remaining: float | None = None
+            if self._idle_unload_deadline is not None:
+                idle_remaining = max(0.0, self._idle_unload_deadline - time.time())
+            return {
+                "loaded": loaded,
+                "backend": getattr(cfg, "backend", "") if cfg is not None else "",
+                "model": self._model_display_name(cfg) if cfg is not None else "",
+                "model_path": getattr(cfg, "model_path", "") if cfg is not None else "",
+                "mmproj_path": getattr(cfg, "mmproj_path", "") if cfg is not None else "",
+                "context_size": int(getattr(cfg, "context_size", 0)) if cfg is not None else 0,
+                "arch": self._arch,
+                "handler": self._handler_name,
+                "uses_local_vram": bool(getattr(cfg, "uses_local_vram", False)) if cfg is not None else False,
+                "server_running": self._server_proc is not None and self._server_proc.poll() is None,
+                "active_requests": self._active_requests,
+                "idle_unload_scheduled": self._idle_timer is not None,
+                "idle_unload_in_seconds": round(idle_remaining, 2) if idle_remaining is not None else None,
+                "load_count": self.load_count,
+                "reuse_count": self.reuse_count,
+                "batch_calls_count": self.batch_calls_count,
+                "last_stats": dict(self.last_stats),
+            }
 
     def is_loaded(self) -> bool:
         with self._lock:
@@ -1031,6 +1333,7 @@ class EmbeddedModelManager:
             and _norm_path_for_compare(cur.mmproj_path) == _norm_path_for_compare(config.mmproj_path)
             and cur.context_size == config.context_size
             and cur.gpu_layers == config.gpu_layers
+            and int(getattr(cur, "threads", 4)) == int(getattr(config, "threads", 4))
             and cur.flash_attention == config.flash_attention
             and cur.mmproj_on_gpu == config.mmproj_on_gpu
             and getattr(cur, "enable_prefix_cache", True) == getattr(config, "enable_prefix_cache", True)
@@ -1057,6 +1360,10 @@ class EmbeddedModelManager:
             port = int(sock.getsockname()[1])
 
         n_batch = max(1, int(getattr(config, "n_batch", 512)))
+        eff_ubatch: int | None = None
+        if arch == "gemma4":
+            eff_ubatch = min(max(n_batch, 2048), int(config.context_size))
+            n_batch = max(n_batch, eff_ubatch)
         ngl = 999 if int(config.gpu_layers) < 0 else int(config.gpu_layers)
         cmd: list[str] = [
             exe_path,
@@ -1086,9 +1393,8 @@ class EmbeddedModelManager:
             cmd.extend(["--mmproj", config.mmproj_path])
             if not config.mmproj_on_gpu:
                 cmd.append("--no-mmproj-offload")
-        if arch == "gemma4":
-            ubatch = min(max(n_batch, 2048), int(config.context_size))
-            cmd.extend(["--ubatch-size", str(ubatch)])
+        if eff_ubatch is not None:
+            cmd.extend(["--ubatch-size", str(eff_ubatch)])
 
         kv_type = str(getattr(config, "kv_cache_type", "f16") or "f16").lower()
         if kv_type in ("q8_0", "q4_0"):
@@ -1106,7 +1412,8 @@ class EmbeddedModelManager:
         if os.name == "nt":
             popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
-        self._server_stderr_tail.clear()
+        with self._stderr_lock:
+            self._server_stderr_tail.clear()
         mmproj_name = os.path.basename(config.mmproj_path) if (config.mmproj_path or "").strip() else "none"
         self._vlm_log(
             f"Launching managed llama-server on 127.0.0.1:{port} for '{os.path.basename(config.model_path)}' "
@@ -1126,7 +1433,8 @@ class EmbeddedModelManager:
                 for raw in iter(pipe.readline, b""):
                     line = raw.decode("utf-8", errors="replace").rstrip()
                     if line:
-                        self._server_stderr_tail.append(line)
+                        with self._stderr_lock:
+                            self._server_stderr_tail.append(line)
             except Exception:
                 pass
 
@@ -1141,7 +1449,7 @@ class EmbeddedModelManager:
             exit_code = proc.poll()
             if exit_code is not None:
                 time.sleep(0.05)
-                tail = "\n".join(list(self._server_stderr_tail)[-12:])
+                tail = self._read_stderr_tail(12)
                 self._stop_server_process()
                 legacy_hint = ""
                 if arch == "inkling2" and ("check_tensor_dims" in tail or "not found" in tail):
@@ -1173,7 +1481,7 @@ class EmbeddedModelManager:
                 last_err = str(exc)
             time.sleep(0.25)
 
-        tail = "\n".join(list(self._server_stderr_tail)[-12:])
+        tail = self._read_stderr_tail(12)
         self._stop_server_process()
         raise EmbeddedLlamaError(
             f"Timed out waiting for managed llama-server readiness ({last_err}).\n{tail}"
@@ -1181,28 +1489,35 @@ class EmbeddedModelManager:
 
     def _stop_server_process(self) -> None:
         proc = self._server_proc
+        stderr_thread = self._server_stderr_thread
         self._server_proc = None
         self._server_base_url = ""
-        if proc is None:
-            return
-        try:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=5.0)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=2.0)
-        except Exception:
-            pass
-        if proc.stderr is not None:
+        self._server_stderr_thread = None
+        if proc is not None:
             try:
-                proc.stderr.close()
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5.0)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=2.0)
+            except Exception:
+                pass
+            if proc.stderr is not None:
+                try:
+                    proc.stderr.close()
+                except Exception:
+                    pass
+        if stderr_thread is not None and stderr_thread.is_alive():
+            try:
+                stderr_thread.join(timeout=1.0)
             except Exception:
                 pass
 
     def load(self, config: ModelConfig, unload_comfy_models: bool, *, force_reload: bool = False) -> None:
         with self._lock:
+            self.cancel_idle_unload()
             self._verbose_cli = bool(getattr(config, "verbose_cli", False))
             if not force_reload and self._is_compatible_loaded_config(config):
                 self._config = config
@@ -1232,19 +1547,47 @@ class EmbeddedModelManager:
                 return
 
             if getattr(config, "uses_local_vram", True):
-                release_ziggart_vram(exclude="vlm")
+                if should_keep_aux_warm():
+                    release_ziggart_vram(exclude="vlm", skip_prefixes=("aux_",))
+                else:
+                    release_ziggart_vram(exclude="vlm")
+                    release_aux_vram()
 
             meta = read_gguf_metadata(config.model_path)
             arch = str(meta.get("general.architecture") or "").lower()
             has_chat_template = bool(meta.get("has_chat_template", False))
 
-            if unload_comfy_models:
+            if should_unload_comfy_for_vlm(explicit_flag=bool(unload_comfy_models)):
                 self._vlm_log("Evicting ComfyUI models from VRAM before VLM load...")
                 release_comfy_vram()
 
             if backend == "llama_server":
                 self._start_llama_server(config, arch)
                 return
+
+            has_mmproj = bool((config.mmproj_path or "").strip())
+            if (
+                backend == "auto"
+                and not has_mmproj
+                and arch in ("qwen35", "qwen3_5", "qwen35moe", "qwen3", "qwen3moe", "gemma4")
+                and (
+                    find_llama_server_binary(getattr(config, "llama_server_path", ""))
+                    or getattr(config, "auto_download_llama_server", False)
+                )
+            ):
+                self._vlm_log(
+                    f"Text-only thinking model (arch='{arch}') with backend='auto'; "
+                    "preferring managed llama-server so chat_template_kwargs/enable_thinking is honored..."
+                )
+                try:
+                    self._start_llama_server(config, arch)
+                    return
+                except Exception as srv_exc:
+                    self._stop_server_process()
+                    self._vlm_log(
+                        f"Managed llama-server start failed for text-only arch='{arch}' ({srv_exc}); "
+                        "falling back to in_process_gguf..."
+                    )
 
             llama_cpp_ver = "unknown"
             try:
@@ -1270,8 +1613,11 @@ class EmbeddedModelManager:
 
             handler: Any = None
             handler_name = "text-only"
-            has_mmproj = bool((config.mmproj_path or "").strip())
             n_batch = max(1, int(getattr(config, "n_batch", 512)))
+            eff_ubatch: int | None = None
+            if arch == "gemma4":
+                eff_ubatch = min(max(n_batch, 2048), int(config.context_size))
+                n_batch = max(n_batch, eff_ubatch)
             kv_type = str(getattr(config, "kv_cache_type", "f16") or "f16").lower()
             mmproj_name = os.path.basename(config.mmproj_path) if has_mmproj else "none"
             self._vlm_log(
@@ -1302,8 +1648,8 @@ class EmbeddedModelManager:
                     "flash_attn": config.flash_attention,
                     "verbose": False,
                 }
-                if arch == "gemma4":
-                    llama_kwargs["n_ubatch"] = min(max(n_batch, 2048), int(config.context_size))
+                if eff_ubatch is not None:
+                    llama_kwargs["n_ubatch"] = eff_ubatch
                 if handler is not None:
                     llama_kwargs["chat_handler"] = handler
 
@@ -1317,18 +1663,34 @@ class EmbeddedModelManager:
                         llama_kwargs["type_k"] = ggml_const
                         llama_kwargs["type_v"] = ggml_const
 
-                try:
-                    model = Llama(**llama_kwargs)
-                except TypeError as type_exc:
-                    exc_str = str(type_exc)
-                    stripped = False
-                    for opt_key in ("type_k", "type_v", "n_batch", "n_ubatch"):
-                        if opt_key in exc_str and opt_key in llama_kwargs:
-                            llama_kwargs.pop(opt_key, None)
-                            stripped = True
-                    if not stripped:
-                        for opt_key in ("type_k", "type_v", "n_batch", "n_ubatch"):
-                            llama_kwargs.pop(opt_key, None)
+                model = None
+                for _ in range(8):
+                    try:
+                        model = Llama(**llama_kwargs)
+                        break
+                    except TypeError as type_exc:
+                        exc_str = str(type_exc)
+                        removed = False
+                        for opt_key in (
+                            "type_k",
+                            "type_v",
+                            "n_ubatch",
+                            "n_batch",
+                            "n_threads_batch",
+                            "flash_attn",
+                        ):
+                            if opt_key in exc_str and opt_key in llama_kwargs:
+                                llama_kwargs.pop(opt_key, None)
+                                removed = True
+                        if not removed:
+                            for opt_key in ("type_k", "type_v", "n_ubatch", "n_batch"):
+                                if opt_key in llama_kwargs:
+                                    llama_kwargs.pop(opt_key, None)
+                                    removed = True
+                                    break
+                        if not removed:
+                            raise
+                if model is None:
                     model = Llama(**llama_kwargs)
 
                 ram_cache = None
@@ -1435,6 +1797,16 @@ class EmbeddedModelManager:
                     "Image input requires an mmproj GGUF (or an OpenAI-compatible vision server). "
                     "Select a matching mmproj or use text-only prompts."
                 )
+            fallback_handler = getattr(self._model, "chat_handler", None)
+            if fallback_handler is not None:
+                if hasattr(fallback_handler, "enable_thinking"):
+                    try:
+                        fallback_handler.enable_thinking = bool(enable_thinking)
+                    except Exception:
+                        pass
+                extra_args = getattr(fallback_handler, "extra_template_arguments", None)
+                if isinstance(extra_args, dict):
+                    extra_args["enable_thinking"] = bool(enable_thinking)
             call_kwargs = {
                 "messages": messages,
                 "max_tokens": max_tokens,
@@ -1461,6 +1833,7 @@ class EmbeddedModelManager:
             except TypeError as type_exc:
                 err_msg = str(type_exc)
                 removed = False
+                popped_rf = False
                 for opt_key in (
                     "enable_thinking",
                     "response_format",
@@ -1472,10 +1845,22 @@ class EmbeddedModelManager:
                 ):
                     if opt_key in err_msg and opt_key in call_kwargs:
                         call_kwargs.pop(opt_key, None)
+                        if opt_key == "response_format":
+                            popped_rf = True
                         removed = True
                 if not removed and "response_format" in call_kwargs:
                     call_kwargs.pop("response_format", None)
+                    popped_rf = True
                     removed = True
+                if popped_rf:
+                    self.last_schema_fallback = True
+                    logging.warning(
+                        "[Ziggart VLM] Local completion handler rejected response_format; falling back to unconstrained output."
+                    )
+                    self._vlm_log(
+                        "Warning: local completion handler rejected response_format; falling back to unconstrained output.",
+                        force=True,
+                    )
                 if not removed:
                     raise
         return target(**call_kwargs)
@@ -1519,8 +1904,10 @@ class EmbeddedModelManager:
             )
             timeout_s = float(getattr(cfg, "request_timeout", 300.0))
             stderr_suffix = ""
-            if is_managed_server and self._server_stderr_tail:
-                stderr_suffix = "\nllama-server stderr:\n" + "\n".join(list(self._server_stderr_tail)[-10:])
+            if is_managed_server:
+                tail_txt = self._read_stderr_tail(10)
+                if tail_txt:
+                    stderr_suffix = "\nllama-server stderr:\n" + tail_txt
             self.last_schema_fallback = False
 
         base_payload: dict[str, Any] = {
@@ -1606,7 +1993,7 @@ class EmbeddedModelManager:
                 )
                 try:
                     t_req_start = time.perf_counter()
-                    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                    with _urlopen_validated(req, timeout=timeout_s) as resp:
 
                         def _parse_non_stream_json(raw_body: str) -> str:
                             parsed = json.loads(raw_body)
@@ -1714,31 +2101,30 @@ class EmbeddedModelManager:
                         err_body = http_exc.read().decode("utf-8", errors="replace")
                     except Exception:
                         pass
-                    if is_managed_server:
-                        with self._lock:
-                            cur_stderr = (
-                                "\nllama-server stderr:\n" + "\n".join(list(self._server_stderr_tail)[-10:])
-                                if self._server_stderr_tail
-                                else stderr_suffix
-                            )
-                    else:
-                        cur_stderr = stderr_suffix
+                    tail_txt = self._read_stderr_tail(10) if is_managed_server else ""
+                    cur_stderr = ("\nllama-server stderr:\n" + tail_txt) if tail_txt else stderr_suffix
                     last_exc = EmbeddedLlamaError(
                         f"OpenAI-compatible endpoint returned HTTP {http_exc.code}: {err_body or http_exc.reason}{cur_stderr}"
                     )
                     if http_exc.code in (400, 422) and payload is not attempts[-1][0]:
+                        err_low = err_body.lower()
+                        if any(
+                            marker in err_low
+                            for marker in (
+                                "exceeds the available context",
+                                "n_ctx",
+                                "context length",
+                                "invalid image",
+                            )
+                        ):
+                            raise last_exc from http_exc
                         continue
                     raise last_exc from http_exc
+                except EmbeddedLlamaError:
+                    raise
                 except Exception as exc:
-                    if is_managed_server:
-                        with self._lock:
-                            cur_stderr = (
-                                "\nllama-server stderr:\n" + "\n".join(list(self._server_stderr_tail)[-10:])
-                                if self._server_stderr_tail
-                                else stderr_suffix
-                            )
-                    else:
-                        cur_stderr = stderr_suffix
+                    tail_txt = self._read_stderr_tail(10) if is_managed_server else ""
+                    cur_stderr = ("\nllama-server stderr:\n" + tail_txt) if tail_txt else stderr_suffix
                     is_timeout = isinstance(exc, (TimeoutError, socket.timeout)) or ("timed out" in str(exc).lower())
                     timeout_hint = (
                         f" (idle timeout={timeout_s:.0f}s; raise request_timeout on GGUF VLM Loader or reduce max_image_dimension/max_tokens)"
@@ -1919,7 +2305,7 @@ class EmbeddedModelManager:
                         choice0 = (result.get("choices") or [{}])[0] if isinstance(result, dict) else {}
                         msg_obj = choice0.get("message") or {}
                         content = msg_obj.get("content")
-                        raw_text = content if isinstance(content, str) else str(content)
+                        raw_text = str(content or "")
                         self.last_stats = {
                             "backend": "in_process_gguf",
                             "usage": result.get("usage") if isinstance(result, dict) and isinstance(result.get("usage"), dict) else {},
@@ -2057,24 +2443,48 @@ class EmbeddedModelManager:
 
                     eff_max_tokens = self._guard_local_kv_budget(messages, max_tokens)
                     try:
-                        result = self._invoke_local_completion(
-                            messages,
-                            max_tokens=eff_max_tokens,
-                            temperature=temperature,
-                            top_p=top_p,
-                            top_k=top_k,
-                            seed=seed,
-                            enable_thinking=enable_thinking,
-                            response_format=response_format,
-                            stream=True,
-                            min_p=min_p,
-                            repeat_penalty=repeat_penalty,
-                            presence_penalty=presence_penalty,
-                        )
-                        if isinstance(result, dict):
+                        stream_unsupported = False
+                        try:
+                            result = self._invoke_local_completion(
+                                messages,
+                                max_tokens=eff_max_tokens,
+                                temperature=temperature,
+                                top_p=top_p,
+                                top_k=top_k,
+                                seed=seed,
+                                enable_thinking=enable_thinking,
+                                response_format=response_format,
+                                stream=True,
+                                min_p=min_p,
+                                repeat_penalty=repeat_penalty,
+                                presence_penalty=presence_penalty,
+                            )
+                        except TypeError:
+                            stream_unsupported = True
+
+                        if stream_unsupported:
+                            logged_via_fallback = True
+                            raw_text = self.chat(
+                                messages,
+                                max_tokens=eff_max_tokens,
+                                temperature=temperature,
+                                top_p=top_p,
+                                top_k=top_k,
+                                seed=seed,
+                                enable_thinking=enable_thinking,
+                                response_format=response_format,
+                                strip_thinking=False,
+                                min_p=min_p,
+                                repeat_penalty=repeat_penalty,
+                                presence_penalty=presence_penalty,
+                                log_label=log_label,
+                            )
+                            if on_token is not None and raw_text:
+                                on_token(raw_text)
+                        elif isinstance(result, dict):
                             choice0 = (result.get("choices") or [{}])[0]
                             content = (choice0.get("message") or {}).get("content")
-                            raw_text = content if isinstance(content, str) else str(content)
+                            raw_text = str(content or "")
                             self.last_stats = {
                                 "backend": "in_process_gguf",
                                 "usage": result.get("usage") if isinstance(result.get("usage"), dict) else {},
@@ -2126,25 +2536,6 @@ class EmbeddedModelManager:
                                 "chunk_count": chunk_count,
                                 "ttft_s": (t_first_token - t0) if t_first_token is not None else None,
                             }
-                    except TypeError:
-                        logged_via_fallback = True
-                        raw_text = self.chat(
-                            messages,
-                            max_tokens=eff_max_tokens,
-                            temperature=temperature,
-                            top_p=top_p,
-                            top_k=top_k,
-                            seed=seed,
-                            enable_thinking=enable_thinking,
-                            response_format=response_format,
-                            strip_thinking=False,
-                            min_p=min_p,
-                            repeat_penalty=repeat_penalty,
-                            presence_penalty=presence_penalty,
-                            log_label=log_label,
-                        )
-                        if on_token is not None and raw_text:
-                            on_token(raw_text)
                     except EmbeddedLlamaError:
                         raise
                     except Exception as exc:
@@ -2237,6 +2628,7 @@ class EmbeddedModelManager:
 
     def unload(self) -> None:
         with self._lock:
+            self.cancel_idle_unload()
             if self._model is not None or self._server_proc is not None:
                 self._vlm_log(f"Unloading '{self._model_display_name()}' and releasing VRAM...")
             self._stop_server_process()

@@ -25,3 +25,8 @@ wildcards/*
 
 # Downloaded local runtime binaries (e.g., official llama.cpp llama-server CUDA binaries)
 bin/
+
+# Packaging metadata / build artifacts
+*.egg-info/
+build/
+dist/

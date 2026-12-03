@@ -38,7 +38,11 @@ function setWidgetValue(widget, value) {
     if (!widget) return;
     widget.value = value;
     if (widget.inputEl) {
-        widget.inputEl.value = value;
+        if ("checked" in widget.inputEl && widget.inputEl.type === "checkbox") {
+            widget.inputEl.checked = Boolean(value);
+        } else {
+            widget.inputEl.value = value;
+        }
         try {
             widget.inputEl.dispatchEvent(new Event("input", { bubbles: true }));
             widget.inputEl.dispatchEvent(new Event("change", { bubbles: true }));
@@ -46,6 +50,7 @@ function setWidgetValue(widget, value) {
             // Ignore in non-DOM test environments
         }
     }
+    app.graph?.setDirtyCanvas?.(true, true);
 }
 
 app.registerExtension({

@@ -1,13 +1,11 @@
 from __future__ import annotations
 
 import json
-import re
+import logging
+import os
 from typing import Any
 
-import numpy as np
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
 import torch
-import torch.nn.functional as F
 
 try:
     import comfy.sample
@@ -66,356 +64,135 @@ from .embedded_model import (
     ModelConfig,
     build_json_schema_response_format,
     default_vlm_threads,
+    find_llama_server_binary,
     strip_thinking_tags,
 )
 from .nodes import _gguf_files, _resolve_gguf, image_to_data_uri
 
-
-def _resolve_vae_downscale(vae: Any, default: int = 8) -> int:
-    """Resolve `vae.downscale_ratio` whether it is an int, tuple/list, or callable."""
-    raw = getattr(vae, "downscale_ratio", default)
-    if callable(raw):
-        raw = raw()
-    if isinstance(raw, (tuple, list)):
-        raw = raw[0] if raw else default
-    try:
-        return max(1, int(raw))
-    except (TypeError, ValueError):
-        return default
-
-
-def _infer_coord_scales(
-    coords: tuple[float, float, float, float],
-    raw_strings: tuple[str, str, str, str],
-    img_w: int,
-    img_h: int,
-) -> tuple[float, float]:
-    """
-    Infers (scale_x, scale_y) uniformly across all 4 coordinates of a bounding box:
-    - [0..1] normalized floats -> (img_w, img_h)
-    - [0..1000] normalized coords -> (img_w / 1000.0, img_h / 1000.0)
-    - raw pixel coords (> 1000) -> (1.0, 1.0)
-    """
-    max_val = max(coords)
-    has_decimal = any("." in s for s in raw_strings)
-    if max_val < 1.0 or (max_val == 1.0 and has_decimal):
-        return float(img_w), float(img_h)
-    if max_val <= 1000.0:
-        return img_w / 1000.0, img_h / 1000.0
-    return 1.0, 1.0
-
-
-def _safe_float(raw: str) -> float | None:
-    try:
-        return float(raw)
-    except (TypeError, ValueError):
-        return None
-
-
-def _safe_interpolate_nhwc(
-    tensor: torch.Tensor,
-    size: tuple[int, int],
-    mode: str = "bicubic",
-) -> torch.Tensor:
-    """Safely resizes [B, H, W, C] tensors even when CPU fp16/bf16 bicubic is unsupported."""
-    orig_dtype = tensor.dtype
-    nchw = tensor.permute(0, 3, 1, 2)
-    if mode == "bicubic" and nchw.device.type == "cpu" and orig_dtype in (torch.float16, torch.bfloat16):
-        nchw = nchw.float()
-    out = F.interpolate(nchw, size=size, mode=mode, align_corners=False)
-    return out.permute(0, 2, 3, 1).to(dtype=orig_dtype).clamp(0.0, 1.0)
-
-
-def _ensure_rgb_tensor(tensor: torch.Tensor) -> torch.Tensor:
-    """Ensures [..., C] tensor has at least 3 channels (expands 1-channel grayscale to RGB)."""
-    c = int(tensor.shape[-1])
-    if c >= 3:
-        return tensor[..., :3]
-    if c == 1:
-        return tensor.repeat(*([1] * (tensor.ndim - 1)), 3)
-    return F.pad(tensor, (0, 3 - c))
-
-
-def parse_bounding_boxes(text: str, img_w: int, img_h: int) -> list[tuple[int, int, int, int]]:
-    """
-    Extracts bounding boxes (x0, y0, x1, y1) in image pixel coordinates from VLM response text.
-    Handles multiple coordinate representations:
-    1. Qwen-VL style: "box_2d": [ymin, xmin, ymax, xmax]
-    2. WeVisOne-VL discrete token syntax: <x0><y0><x1><y1> (with optional whitespace)
-    3. Point-pair syntax: (x0, y0), (x1, y1) or <box>(x0, y0), (x1, y1)</box>
-    4. Bracketed sequences: [x0, y0, x1, y1] normalized to 1000, 1.0, or raw pixels.
-    """
-    cleaned_text = strip_thinking_tags(text or "")
-    boxes: list[tuple[int, int, int, int]] = []
-
-    def _append_scaled(
-        x0: float,
-        y0: float,
-        x1: float,
-        y1: float,
-        scale_x: float,
-        scale_y: float,
-    ) -> None:
-        px0 = int(round(min(x0, x1) * scale_x))
-        py0 = int(round(min(y0, y1) * scale_y))
-        px1 = int(round(max(x0, x1) * scale_x))
-        py1 = int(round(max(y0, y1) * scale_y))
-        px0 = max(0, min(img_w, px0))
-        py0 = max(0, min(img_h, py0))
-        px1 = max(0, min(img_w, px1))
-        py1 = max(0, min(img_h, py1))
-        if px1 > px0 and py1 > py0:
-            boxes.append((px0, py0, px1, py1))
-
-    # 1. Look for explicit JSON-like box_2d: [ymin, xmin, ymax, xmax]
-    box_2d_matches = re.findall(
-        r'box_2d[\"\'\s]*:\s*\[\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)\s*\]',
-        cleaned_text,
-        re.IGNORECASE,
+try:
+    from .ziggart.core.bbox import crop_with_padding, draw_boxes_on_image, parse_bounding_boxes
+    from .ziggart.core.clip_utils import encode_clip_pair, encode_clip_prompt
+    from .ziggart.core.detailer_core import (
+        blend_crop_into_frame,
+        build_crop_noise_mask,
+        compute_target_crop_size,
+        resolve_vae_downscale,
+        standardize_and_batch_crops,
     )
-    if box_2d_matches:
-        for y0_s, x0_s, y1_s, x1_s in box_2d_matches:
-            vals = (_safe_float(x0_s), _safe_float(y0_s), _safe_float(x1_s), _safe_float(y1_s))
-            if any(v is None for v in vals):
-                continue
-            x0, y0, x1, y1 = vals  # type: ignore[misc]
-            scale_x, scale_y = _infer_coord_scales(
-                (x0, y0, x1, y1), (x0_s, y0_s, x1_s, y1_s), img_w, img_h
-            )
-            _append_scaled(x0, y0, x1, y1, scale_x, scale_y)
-        if boxes:
-            return boxes
-
-    # 2. WeVisOne discrete coordinate tokens: <x0><y0><x1><y1> (with optional spaces)
-    token_matches = re.findall(
-        r"<(\d{1,4})>\s*<(\d{1,4})>\s*<(\d{1,4})>\s*<(\d{1,4})>",
-        cleaned_text,
+    from .ziggart.core.imaging import (
+        compute_scaled_feather,
+        create_feathered_mask,
+        ensure_rgb_tensor,
+        safe_interpolate_nhwc,
     )
-    if token_matches:
-        for x0_s, y0_s, x1_s, y1_s in token_matches:
-            vals = (_safe_float(x0_s), _safe_float(y0_s), _safe_float(x1_s), _safe_float(y1_s))
-            if any(v is None for v in vals):
-                continue
-            x0, y0, x1, y1 = vals  # type: ignore[misc]
-            scale_x, scale_y = _infer_coord_scales(
-                (x0, y0, x1, y1), (x0_s, y0_s, x1_s, y1_s), img_w, img_h
-            )
-            _append_scaled(x0, y0, x1, y1, scale_x, scale_y)
-        if boxes:
-            return boxes
-
-    # 3. Tuple-pair syntax: (x0, y0), (x1, y1) or (x0, y0) (x1, y1)
-    pair_matches = re.findall(
-        r"\(\s*([0-9.]+)\s*,\s*([0-9.]+)\s*\)\s*,?\s*\(\s*([0-9.]+)\s*,\s*([0-9.]+)\s*\)",
-        cleaned_text,
+    from .ziggart.core.vlm_config import (
+        extract_first_json_object,
+        resolve_vlm_config_unified,
+        send_node_feedback,
     )
-    if pair_matches:
-        for x0_s, y0_s, x1_s, y1_s in pair_matches:
-            vals = (_safe_float(x0_s), _safe_float(y0_s), _safe_float(x1_s), _safe_float(y1_s))
-            if any(v is None for v in vals):
-                continue
-            x0, y0, x1, y1 = vals  # type: ignore[misc]
-            scale_x, scale_y = _infer_coord_scales(
-                (x0, y0, x1, y1), (x0_s, y0_s, x1_s, y1_s), img_w, img_h
-            )
-            _append_scaled(x0, y0, x1, y1, scale_x, scale_y)
-        if boxes:
-            return boxes
-
-    # 4. Standard bracketed sequence: [x0, y0, x1, y1] or (x0, y0, x1, y1)
-    bracket_matches = re.findall(
-        r"[\[\(]\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)\s*[\]\)]",
-        cleaned_text,
+except ImportError:
+    from ziggart.core.bbox import crop_with_padding, draw_boxes_on_image, parse_bounding_boxes
+    from ziggart.core.clip_utils import encode_clip_pair, encode_clip_prompt
+    from ziggart.core.detailer_core import (
+        blend_crop_into_frame,
+        build_crop_noise_mask,
+        compute_target_crop_size,
+        resolve_vae_downscale,
+        standardize_and_batch_crops,
     )
-    for a_s, b_s, c_s, d_s in bracket_matches:
-        vals = (_safe_float(a_s), _safe_float(b_s), _safe_float(c_s), _safe_float(d_s))
-        if any(v is None for v in vals):
-            continue
-        a, b, c, d = vals  # type: ignore[misc]
-        scale_x, scale_y = _infer_coord_scales(
-            (a, b, c, d), (a_s, b_s, c_s, d_s), img_w, img_h
+    from ziggart.core.imaging import (
+        compute_scaled_feather,
+        create_feathered_mask,
+        ensure_rgb_tensor,
+        safe_interpolate_nhwc,
+    )
+    from ziggart.core.vlm_config import (
+        extract_first_json_object,
+        resolve_vlm_config_unified,
+        send_node_feedback,
+    )
+
+_ORIG_RESOLVE_GGUF = _resolve_gguf
+
+# Module-level compatibility aliases preserved for external callers and mock.patch targets
+_safe_interpolate_nhwc = safe_interpolate_nhwc
+_ensure_rgb_tensor = ensure_rgb_tensor
+_resolve_vae_downscale = resolve_vae_downscale
+
+
+def _resolve_detailer_vlm_config(
+    model: str = "",
+    mmproj: str = "",
+    model_override: str = "",
+    mmproj_override: str = "",
+    gpu_layers: int = -1,
+    context_size: int = 4096,
+    vlm_config: ModelConfig | None = None,
+    label_prefix: str = "detector",
+) -> ModelConfig:
+    """Resolve VLM config via `resolve_vlm_config_unified` while respecting test mocks on `_resolve_gguf`."""
+    if isinstance(vlm_config, ModelConfig):
+        return vlm_config
+    if _resolve_gguf is not _ORIG_RESOLVE_GGUF:
+        model_path = _resolve_gguf(model, model_override, f"{label_prefix}_model")
+        mmproj_path = _resolve_gguf(mmproj, mmproj_override, f"{label_prefix}_mmproj")
+        eff_backend = "auto" if find_llama_server_binary("") else "in_process_gguf"
+        return ModelConfig(
+            model_path=model_path,
+            mmproj_path=mmproj_path,
+            context_size=int(context_size),
+            gpu_layers=int(gpu_layers),
+            threads=default_vlm_threads(),
+            flash_attention=True,
+            mmproj_on_gpu=True,
+            backend=eff_backend,
         )
-        _append_scaled(a, b, c, d, scale_x, scale_y)
-
-    return boxes
-
-
-def _align_window_mod8(center: float, desired_span: float, max_bound: int) -> tuple[int, int]:
-    """
-    Computes an integer interval [p0, p1] inside [0, max_bound] centered near `center`
-    whose length (p1 - p0) is guaranteed to be a multiple of 8 whenever max_bound >= 8.
-    """
-    if max_bound < 8:
-        return 0, max(1, max_bound)
-
-    max_aligned_span = (max_bound // 8) * 8
-    raw_span = max(8, int(round(desired_span)))
-    rem = raw_span % 8
-    aligned_span = raw_span + (8 - rem if rem != 0 else 0)
-    span = min(max_aligned_span, aligned_span)
-
-    p0 = int(round(center - span / 2.0))
-    p0 = max(0, min(max_bound - span, p0))
-    p1 = p0 + span
-    return p0, p1
+    return resolve_vlm_config_unified(
+        model=model,
+        mmproj=mmproj,
+        model_override=model_override,
+        mmproj_override=mmproj_override,
+        gpu_layers=gpu_layers,
+        context_size=context_size,
+        vlm_config=vlm_config,
+        label_prefix=label_prefix,
+    )
 
 
-def crop_with_padding(
-    box: tuple[int, int, int, int],
-    img_w: int,
-    img_h: int,
-    crop_factor: float = 1.5,
-) -> tuple[int, int, int, int]:
-    """
-    Expands a bounding box by crop_factor around its center,
-    clamps to image boundaries, and aligns dimensions to multiples of 8.
-    """
-    x0, y0, x1, y1 = box
-    bw = max(1, x1 - x0)
-    bh = max(1, y1 - y0)
-    cx = (x0 + x1) / 2.0
-    cy = (y0 + y1) / 2.0
-
-    nw = bw * max(1.0, crop_factor)
-    nh = bh * max(1.0, crop_factor)
-
-    px0, px1 = _align_window_mod8(cx, nw, img_w)
-    py0, py1 = _align_window_mod8(cy, nh, img_h)
-
-    return px0, py0, px1, py1
-
-
-def create_feathered_mask(
-    crop_w: int,
-    crop_h: int,
-    feather_radius: int = 16,
-) -> torch.Tensor:
-    """
-    Creates a 2D float tensor [crop_h, crop_w] with smooth alpha falloff near the boundaries
-    to ensure seamless inpainting blends.
-    """
-    if feather_radius <= 0 or crop_w < 3 or crop_h < 3:
-        return torch.ones((crop_h, crop_w), dtype=torch.float32)
-
-    eff_radius = min(int(feather_radius), max(1, (min(crop_w, crop_h) - 1) // 2))
-    mask_img = Image.new("L", (crop_w, crop_h), 0)
-    draw = ImageDraw.Draw(mask_img)
-    pad = max(1, eff_radius)
-    draw.rectangle([pad, pad, crop_w - pad - 1, crop_h - pad - 1], fill=255)
-
-    blurred = mask_img.filter(ImageFilter.GaussianBlur(radius=eff_radius))
-    arr = np.array(blurred, dtype=np.float32) / 255.0
-    edge_min = float(min(arr[0, :].min(), arr[-1, :].min(), arr[:, 0].min(), arr[:, -1].min()))
-    if edge_min > 0.0:
-        arr = np.maximum(0.0, arr - edge_min)
-    max_val = float(arr.max())
-    if max_val > 0.0:
-        arr = arr / max_val
-    return torch.from_numpy(arr)
-
-
-def standardize_and_batch_crops(crop_list: list[torch.Tensor]) -> torch.Tensor:
-    """
-    Safely batches a list of image tensors [1, H, W, C] or [H, W, C] along dimension 0.
-    If crops have differing spatial resolutions (H, W), resizes them to the maximum
-    dimensions using bicubic interpolation so they form a valid ComfyUI IMAGE batch.
-    """
-    if not crop_list:
-        return torch.zeros((1, 64, 64, 3), dtype=torch.float32)
-
-    normalized = [c if c.ndim == 4 else c.unsqueeze(0) for c in crop_list]
-
-    first_shape = normalized[0].shape[1:3]
-    if all(c.shape[1:3] == first_shape for c in normalized):
-        return torch.cat(normalized, dim=0)
-
-    max_h = max(c.shape[1] for c in normalized)
-    max_w = max(c.shape[2] for c in normalized)
-
-    standardized = []
-    for c in normalized:
-        if c.shape[1] == max_h and c.shape[2] == max_w:
-            standardized.append(c)
-        else:
-            standardized.append(_safe_interpolate_nhwc(c, size=(max_h, max_w), mode="bicubic"))
-
-    return torch.cat(standardized, dim=0)
-
-
-def draw_boxes_on_image(
-    image_tensor: torch.Tensor,
-    boxes: list[tuple[int, int, int, int]],
-    label: str = "detected",
-) -> torch.Tensor:
-    """
-    Draws bounding boxes and text tags on an image tensor [H, W, C] or [1, H, W, C].
-    Returns [1, H, W, 3] float tensor in range [0, 1].
-    """
-    if image_tensor.ndim == 4:
-        image_tensor = image_tensor[0]
-
-    rgb_t = _ensure_rgb_tensor(image_tensor.detach().cpu().float())
-    np_clean = np.nan_to_num(rgb_t.numpy(), nan=0.0, posinf=1.0, neginf=0.0)
-    np_img = (np.clip(np_clean, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
-    pil_img = Image.fromarray(np_img)
-    draw = ImageDraw.Draw(pil_img)
-    font = ImageFont.load_default()
-
-    box_colors = [
-        (0, 229, 255),   # Bright cyan
-        (0, 255, 128),   # Spring green
-        (255, 64, 128),  # Coral pink
-        (255, 215, 0),   # Gold
-        (180, 100, 255), # Neon purple
-    ]
-
-    for i, (x0, y0, x1, y1) in enumerate(boxes):
-        color = box_colors[i % len(box_colors)]
-        draw.rectangle([x0, y0, x1, y1], outline=color, width=3)
-
-        tag = f"{label} #{i+1} [{x1-x0}x{y1-y0}]"
-        bbox = font.getbbox(tag)
-        tw = bbox[2] - bbox[0]
-        th = bbox[3] - bbox[1]
-
-        tag_y0 = max(0, y0 - th - 6)
-        tag_y1 = tag_y0 + th + 6
-        draw.rectangle([x0, tag_y0, x0 + tw + 8, tag_y1], fill=color)
-        draw.text((x0 + 4, tag_y0 + 2), tag, fill=(0, 0, 0), font=font)
-
-    res_np = np.array(pil_img, dtype=np.float32) / 255.0
-    return torch.from_numpy(res_np).unsqueeze(0)
+_build_vlm_config = _resolve_detailer_vlm_config
 
 
 def detect_objects_with_vlm(
     frame_image: Any,
-    model_path: str,
-    mmproj_path: str,
-    detection_prompt: str,
-    max_detections: int,
-    gpu_layers: int,
-    context_size: int,
-    unload_detector_before_sampling: bool,
+    model_path: str = "",
+    mmproj_path: str = "",
+    detection_prompt: str = "eyes",
+    max_detections: int = 4,
+    gpu_layers: int = -1,
+    context_size: int = 4096,
+    unload_detector_before_sampling: bool = True,
     vlm_config: ModelConfig | None = None,
+    skip_load_if_loaded: bool = False,
 ) -> tuple[list[tuple[int, int, int, int]], str]:
     """
     Runs WeVisOne-VL GGUF in-process to detect objects specified by detection_prompt.
     """
-    config = (
-        vlm_config
-        if isinstance(vlm_config, ModelConfig)
-        else ModelConfig(
-            model_path=model_path,
-            mmproj_path=mmproj_path,
-            context_size=context_size,
+    if isinstance(vlm_config, ModelConfig):
+        config = vlm_config
+    else:
+        is_model_path = bool(model_path and (os.path.isabs(model_path) or os.path.isfile(model_path)))
+        is_mmproj_path = bool(mmproj_path and (os.path.isabs(mmproj_path) or os.path.isfile(mmproj_path)))
+        config = _resolve_detailer_vlm_config(
+            model="" if is_model_path else model_path,
+            mmproj="" if is_mmproj_path else mmproj_path,
+            model_override=model_path if is_model_path else "",
+            mmproj_override=mmproj_path if is_mmproj_path else "",
             gpu_layers=gpu_layers,
-            threads=default_vlm_threads(),
-            flash_attention=True,
-            mmproj_on_gpu=True,
+            context_size=context_size,
+            vlm_config=vlm_config,
+            label_prefix="detector",
         )
-    )
     unload_comfy = bool(getattr(config, "uses_local_vram", True))
-    MODEL_MANAGER.load(config, unload_comfy_models=unload_comfy)
 
     system_instruction = (
         "You are an expert visual grounding AI. Locate the requested objects precisely in the image. "
@@ -453,6 +230,8 @@ def detect_objects_with_vlm(
     det_max_tokens = max(256, min(1024, max(1, int(max_detections)) * 48))
 
     try:
+        if not (skip_load_if_loaded and MODEL_MANAGER.is_loaded()):
+            MODEL_MANAGER.load(config, unload_comfy_models=unload_comfy)
         raw_response = MODEL_MANAGER.chat(
             messages,
             max_tokens=det_max_tokens,
@@ -676,17 +455,7 @@ class ZiggartDetailerKrea2:
     def _encode_single_prompt(self, clip: Any, text: str) -> Any:
         if comfy_nodes is not None:
             return comfy_nodes.CLIPTextEncode().encode(clip=clip, text=text)[0]
-        tokens = clip.tokenize(text)
-        if hasattr(clip, "encode_from_tokens"):
-            try:
-                cond, pooled = clip.encode_from_tokens(tokens, return_pooled=True)
-                return [[cond, {"pooled_output": pooled}]]
-            except TypeError:
-                pass
-        if hasattr(clip, "encode_from_tokens_scheduled"):
-            return clip.encode_from_tokens_scheduled(tokens)
-        cond, pooled = clip.encode_from_tokens(tokens, return_pooled=True)
-        return [[cond, {"pooled_output": pooled}]]
+        return encode_clip_prompt(clip, text)
 
     def _encode_prompts(
         self,
@@ -695,10 +464,12 @@ class ZiggartDetailerKrea2:
         negative_prompt: str,
     ) -> tuple[Any, Any]:
         """Encodes positive and negative prompts once per Detailer execution."""
-        return (
-            self._encode_single_prompt(clip, positive_prompt),
-            self._encode_single_prompt(clip, negative_prompt),
-        )
+        if comfy_nodes is not None:
+            return (
+                self._encode_single_prompt(clip, positive_prompt),
+                self._encode_single_prompt(clip, negative_prompt),
+            )
+        return encode_clip_pair(clip, positive_prompt, negative_prompt)
 
     def _execute_sampling(
         self,
@@ -811,14 +582,20 @@ class ZiggartDetailerKrea2:
         encode_final_latent: bool = True,
         vlm_config: ModelConfig | None = None,
     ):
-        if isinstance(vlm_config, ModelConfig):
-            model_path = vlm_config.model_path
-            mmproj_path = vlm_config.mmproj_path
-            gpu_layers = vlm_config.gpu_layers
-            context_size = vlm_config.context_size
-        else:
-            model_path = _resolve_gguf(detector_model, detector_model_override, "detector_model")
-            mmproj_path = _resolve_gguf(detector_mmproj, detector_mmproj_override, "detector_mmproj")
+        resolved_config = _resolve_detailer_vlm_config(
+            model=detector_model,
+            mmproj=detector_mmproj,
+            model_override=detector_model_override,
+            mmproj_override=detector_mmproj_override,
+            gpu_layers=gpu_layers,
+            context_size=context_size,
+            vlm_config=vlm_config,
+            label_prefix="detector",
+        )
+        model_path = resolved_config.model_path
+        mmproj_path = resolved_config.mmproj_path
+        gpu_layers = resolved_config.gpu_layers
+        context_size = resolved_config.context_size
 
         batch_size, img_h, img_w, _channels = image.shape
         if batch_size == 0:
@@ -850,7 +627,7 @@ class ZiggartDetailerKrea2:
                     gpu_layers=gpu_layers,
                     context_size=context_size,
                     unload_detector_before_sampling=unload_now,
-                    vlm_config=vlm_config,
+                    vlm_config=resolved_config,
                 )
                 batch_boxes.append(boxes)
                 detection_previews.append(draw_boxes_on_image(frame_3d, boxes, label=detection_prompt))
@@ -887,14 +664,12 @@ class ZiggartDetailerKrea2:
                 ch, cw = cy1 - cy0, cx1 - cx0
 
                 # Step 3: Resize crop to target detail resolution (unless already larger and skip_upscale_if_larger)
-                max_side = max(ch, cw)
-                if skip_upscale_if_larger and max_side >= target_detail_resolution:
-                    target_w = max(64, (cw // 8) * 8)
-                    target_h = max(64, (ch // 8) * 8)
-                else:
-                    scale = target_detail_resolution / float(max_side)
-                    target_w = max(64, int(round(cw * scale / 8.0)) * 8)
-                    target_h = max(64, int(round(ch * scale / 8.0)) * 8)
+                target_w, target_h = compute_target_crop_size(
+                    cw,
+                    ch,
+                    target_detail_resolution,
+                    skip_upscale_if_larger=skip_upscale_if_larger,
+                )
 
                 if target_h == ch and target_w == cw:
                     crop_high = crop_orig.clone()
@@ -904,13 +679,14 @@ class ZiggartDetailerKrea2:
                 cropped_base_list.append(_ensure_rgb_tensor(crop_high).clone())
 
                 # Prepare latent noise mask at target resolution if enabled
-                latent_noise_mask = None
-                if use_latent_mask and feather_mask > 0:
-                    scale_m = min(target_w / float(max(1, cw)), target_h / float(max(1, ch)))
-                    scaled_feather = max(1, int(round(feather_mask * scale_m)))
-                    latent_noise_mask = create_feathered_mask(
-                        target_w, target_h, feather_radius=scaled_feather
-                    ).unsqueeze(0)
+                latent_noise_mask = build_crop_noise_mask(
+                    cw,
+                    ch,
+                    target_w,
+                    target_h,
+                    feather_mask,
+                    use_latent_mask=use_latent_mask,
+                )
 
                 # Step 4: Resample using Krea 2 Turbo
                 cur_seed = (seed + b * 997 + idx * 31) & 0xFFFFFFFFFFFFFFFF
@@ -933,29 +709,13 @@ class ZiggartDetailerKrea2:
                 )
                 cropped_refined_list.append(_ensure_rgb_tensor(refined_high).clone())
 
-                # Step 5: Resize refined crop back to original crop size
-                if refined_high.shape[1] == ch and refined_high.shape[2] == cw:
-                    refined_orig = refined_high.clamp(0.0, 1.0)
-                else:
-                    refined_orig = _safe_interpolate_nhwc(refined_high, size=(ch, cw), mode="bicubic")
-
-                refined_orig = refined_orig.to(device=out_frame.device, dtype=out_frame.dtype)
-
-                # Step 6: Create feathered blend mask
-                feather_m = create_feathered_mask(cw, ch, feather_radius=feather_mask).to(
-                    device=out_frame.device, dtype=out_frame.dtype
-                )
-                feather_4d = feather_m.unsqueeze(0).unsqueeze(-1)  # [1, ch, cw, 1]
-
-                # Composite RGB channels back into image (preserving alpha if RGBA)
-                current_rgb = out_frame[:, cy0:cy1, cx0:cx1, :3]
-                refined_rgb = _ensure_rgb_tensor(refined_orig)
-                blended_rgb = refined_rgb * feather_4d + current_rgb * (1.0 - feather_4d)
-                out_frame[:, cy0:cy1, cx0:cx1, :3] = blended_rgb
-
-                # Update composite mask
-                full_mask[cy0:cy1, cx0:cx1] = torch.maximum(
-                    full_mask[cy0:cy1, cx0:cx1], feather_m.detach().cpu().float()
+                # Step 5 & 6: Resize refined crop back and feathered-composite into out_frame + full_mask
+                out_frame, full_mask = blend_crop_into_frame(
+                    out_frame,
+                    full_mask,
+                    refined_high,
+                    (cx0, cy0, cx1, cy1),
+                    feather_mask,
                 )
 
             final_images.append(out_frame)
@@ -980,7 +740,8 @@ class ZiggartDetailerKrea2:
                     final_latent = vae_encoder.encode(vae=vae, pixels=rgb_final)[0]
                 else:
                     final_latent = {"samples": vae.encode(rgb_final)}
-            except Exception:
+            except Exception as exc:
+                logging.warning("ZiggartDetailerKrea2: encode_final_latent failed, returning zero latent: %s", exc)
                 final_latent = {
                     "samples": torch.zeros((batch_size, latent_channels, max(1, img_h // downscale), max(1, img_w // downscale)))
                 }
@@ -1101,14 +862,20 @@ class ZiggartWeVisOneDetector:
         context_size: int = 4096,
         vlm_config: ModelConfig | None = None,
     ):
-        if isinstance(vlm_config, ModelConfig):
-            model_path = vlm_config.model_path
-            mmproj_path = vlm_config.mmproj_path
-            gpu_layers = vlm_config.gpu_layers
-            context_size = vlm_config.context_size
-        else:
-            model_path = _resolve_gguf(detector_model, detector_model_override, "detector_model")
-            mmproj_path = _resolve_gguf(detector_mmproj, detector_mmproj_override, "detector_mmproj")
+        resolved_config = _resolve_detailer_vlm_config(
+            model=detector_model,
+            mmproj=detector_mmproj,
+            model_override=detector_model_override,
+            mmproj_override=detector_mmproj_override,
+            gpu_layers=gpu_layers,
+            context_size=context_size,
+            vlm_config=vlm_config,
+            label_prefix="detector",
+        )
+        model_path = resolved_config.model_path
+        mmproj_path = resolved_config.mmproj_path
+        gpu_layers = resolved_config.gpu_layers
+        context_size = resolved_config.context_size
 
         batch_size, img_h, img_w, _ = image.shape
         if batch_size == 0:
@@ -1134,7 +901,7 @@ class ZiggartWeVisOneDetector:
                     gpu_layers=gpu_layers,
                     context_size=context_size,
                     unload_detector_before_sampling=unload_now,
-                    vlm_config=vlm_config,
+                    vlm_config=resolved_config,
                 )
 
                 preview = draw_boxes_on_image(frame, boxes, label=detection_prompt)

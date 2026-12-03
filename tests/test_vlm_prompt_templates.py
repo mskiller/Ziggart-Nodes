@@ -342,6 +342,81 @@ class VLMPromptTemplatesTests(unittest.TestCase):
             "GGUF Vision Prompt Templates (Krea2)",
         )
 
+    def test_h25_headless_preset_switching_updates_unmodified_defaults_and_preserves_custom_overrides(self):
+        node = vlm_prompt_templates.ZiggartGGUFVisionPromptTemplates()
+        it = node.INPUT_TYPES()["required"]
+        default_sys = it["system_prompt"][1]["default"]
+        default_user = it["user_prompt"][1]["default"]
+
+        # Simulate headless/API execution where defaults from Qwen3.5-9B non-thinking medium remain,
+        # while the user switched model_preset, thinking_mode, and detail_level.
+        res = node.build_prompts(
+            model_preset="Gemma-4-12B",
+            thinking_mode=True,
+            detail_level="detailed",
+            system_prompt=default_sys,
+            user_prompt=default_user,
+            temperature=it["temperature"][1]["default"],
+            top_p=it["top_p"][1]["default"],
+            top_k=it["top_k"][1]["default"],
+            min_p=it["min_p"][1]["default"],
+            repeat_penalty=it["repeat_penalty"][1]["default"],
+            presence_penalty=it["presence_penalty"][1]["default"],
+            max_tokens=it["max_tokens"][1]["default"],
+            context_size=it["context_size"][1]["default"],
+        )
+        out_sys, out_user, out_think, out_t, out_p, out_k, out_minp, out_rep, out_pres, out_max, out_ctx, _ = res
+        exp_sys, exp_user, exp_think = vlm_prompt_templates.get_vlm_prompt_template(
+            "Gemma-4-12B", thinking_mode=True, detail_level="detailed"
+        )
+        exp_samp = vlm_prompt_templates.get_vlm_sampling_defaults("Gemma-4-12B", thinking_mode=True)
+        self.assertEqual(out_sys, exp_sys)
+        self.assertEqual(out_user, exp_user)
+        self.assertEqual(out_think, exp_think)
+        self.assertEqual(
+            (out_t, out_p, out_k, out_minp, out_rep, out_pres, out_max, out_ctx),
+            (
+                exp_samp["temperature"],
+                exp_samp["top_p"],
+                exp_samp["top_k"],
+                exp_samp["min_p"],
+                exp_samp["repeat_penalty"],
+                exp_samp["presence_penalty"],
+                exp_samp["max_tokens"],
+                exp_samp["context_size"],
+            ),
+        )
+
+        # Changing only detail_level on the default model updates unmodified user_prompt
+        res_short = node.build_prompts(
+            model_preset="Qwen3.5-9B",
+            thinking_mode=False,
+            detail_level="short",
+            system_prompt=default_sys,
+            user_prompt=default_user,
+        )
+        _, exp_short_user, _ = vlm_prompt_templates.get_vlm_prompt_template("Qwen3.5-9B", False, "short")
+        self.assertEqual(res_short[1], exp_short_user)
+
+        # Customizing even a single sampling parameter prevents preset sampling overwrite
+        res_custom_num = node.build_prompts(
+            model_preset="Gemma-4-12B",
+            thinking_mode=True,
+            detail_level="medium",
+            system_prompt=default_sys,
+            user_prompt=default_user,
+            temperature=0.42,
+            top_p=it["top_p"][1]["default"],
+            top_k=it["top_k"][1]["default"],
+            min_p=it["min_p"][1]["default"],
+            repeat_penalty=it["repeat_penalty"][1]["default"],
+            presence_penalty=it["presence_penalty"][1]["default"],
+            max_tokens=it["max_tokens"][1]["default"],
+            context_size=it["context_size"][1]["default"],
+        )
+        self.assertAlmostEqual(res_custom_num[3], 0.42)
+        self.assertAlmostEqual(res_custom_num[4], it["top_p"][1]["default"])
+
 
 if __name__ == "__main__":
     unittest.main()

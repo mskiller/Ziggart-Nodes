@@ -4,6 +4,7 @@ import asyncio
 import base64
 import copy
 import fnmatch
+import hashlib
 import hmac
 import io
 import ipaddress
@@ -51,6 +52,9 @@ from .embedded_model import (
     find_llama_server_binary,
     strip_thinking_tags,
 )
+from .ziggart.api.vlm_routes import register_ziggart_api_routes
+from .ziggart.core.http_auth import require_local_or_token
+from .ziggart.core.manifests import record_manifest
 
 
 MODEL_FOLDER = "llm_gguf"
@@ -308,6 +312,7 @@ class VisionChatSession:
     min_p: float | None = None
     repeat_penalty: float | None = None
     presence_penalty: float | None = None
+    state_rev: int = 0
 
 
 def _resolve_vlm_node_config(
@@ -580,6 +585,17 @@ class GGUFVisionPrompt:
                         "tooltip": "Print live VLM lifecycle stages (load, prefill, thinking/generation, unload) and performance stats (tok/s, token counts, timings) to the ComfyUI console.",
                     },
                 ),
+                "json_schema": (
+                    "STRING",
+                    {
+                        "multiline": True,
+                        "default": "",
+                        "tooltip": "Optional JSON Schema to enforce structured JSON output (forces enable_thinking=False).",
+                    },
+                ),
+            },
+            "hidden": {
+                "prompt_id": "PROMPT_ID",
             },
         }
 
@@ -625,6 +641,8 @@ class GGUFVisionPrompt:
         presence_penalty=-1.0,
         prompt_bundle=None,
         verbose_cli=False,
+        json_schema="",
+        prompt_id="",
     ):
         if isinstance(prompt_bundle, dict):
             if "system_prompt" in prompt_bundle:
@@ -667,7 +685,12 @@ class GGUFVisionPrompt:
 
         response_format: dict[str, Any] | None = None
         eff_enable_thinking = bool(enable_thinking)
-        raw_schema = prompt_bundle.get("json_schema") if isinstance(prompt_bundle, dict) else None
+        widget_schema = str(json_schema or "").strip()
+        raw_schema: Any = (
+            widget_schema
+            if widget_schema
+            else (prompt_bundle.get("json_schema") if isinstance(prompt_bundle, dict) else None)
+        )
         schema_obj: dict[str, Any] | None = None
         if isinstance(raw_schema, dict):
             if raw_schema:
@@ -818,7 +841,7 @@ class GGUFVisionPrompt:
                     )
                 return content
 
-            def infer(messages, item_seed: int):
+            def infer(messages, item_seed: int, *, use_response_format: bool = True):
                 return MODEL_MANAGER.chat(
                     messages,
                     max_tokens=int(max_tokens),
@@ -827,7 +850,7 @@ class GGUFVisionPrompt:
                     top_k=eff_top_k,
                     seed=item_seed,
                     enable_thinking=eff_enable_thinking,
-                    response_format=response_format,
+                    response_format=response_format if use_response_format else None,
                     min_p=eff_min_p,
                     repeat_penalty=eff_repeat_penalty,
                     presence_penalty=eff_presence_penalty,
@@ -867,7 +890,7 @@ class GGUFVisionPrompt:
                             ),
                         },
                     ]
-                    result = infer(specialist_messages, item_seed)
+                    result = infer(specialist_messages, item_seed, use_response_format=False)
                     pass_results[pass_name].append(result)
                     notes.append(f"{pass_name.title()} analysis:\n{result}")
 
@@ -883,7 +906,7 @@ class GGUFVisionPrompt:
                 if eff_system_prompt.strip():
                     messages.append({"role": "system", "content": eff_system_prompt})
                 messages.append({"role": "user", "content": user_visual_content})
-                answer_text = infer(messages, item_seed)
+                answer_text = infer(messages, item_seed, use_response_format=True)
                 answers.append(answer_text)
                 if index == 0:
                     if isinstance(user_visual_content, list):
@@ -925,6 +948,25 @@ class GGUFVisionPrompt:
                 repeat_penalty=eff_repeat_penalty,
                 presence_penalty=eff_presence_penalty,
             )
+            try:
+                mgr_stats = getattr(MODEL_MANAGER, "last_stats", None)
+                stats_dict = dict(mgr_stats) if isinstance(mgr_stats, dict) else {}
+                record_manifest(
+                    "ZiggartGGUFVisionPrompt",
+                    prompt_id=str(prompt_id or ""),
+                    texts=[joined_answer],
+                    metrics={
+                        "batch_count": batch_count,
+                        "has_composition": bool(analyze_composition),
+                        "has_subject": bool(analyze_subject),
+                        "has_style": bool(analyze_style),
+                        "model": getattr(config, "api_model", "")
+                        or os.path.basename(getattr(config, "model_path", "") or ""),
+                        **stats_dict,
+                    },
+                )
+            except Exception:
+                pass
             return (
                 joined_answer,
                 separator.join(pass_results["composition"]),
@@ -1197,7 +1239,8 @@ def _parse_revision_response(raw_text: str, fallback_prompt: str) -> tuple[str, 
         score = 5.0
     score = max(1.0, min(10.0, score))
 
-    revised = str(payload.get("revised_prompt", "")).strip() or fallback_prompt
+    raw_revised = payload.get("revised_prompt")
+    revised = (str(raw_revised) if raw_revised is not None else "").strip() or fallback_prompt
 
     report_parts = [
         f"Fidelity score: {score:.1f}/10.0",
@@ -1358,6 +1401,9 @@ class ZiggartGGUFVisionPromptReviser:
                 "mmproj_path_override": ("STRING", {"default": ""}),
                 "vlm_config": ("GGUF_VL_MODEL",),
             },
+            "hidden": {
+                "prompt_id": "PROMPT_ID",
+            },
         }
 
     @classmethod
@@ -1395,6 +1441,7 @@ class ZiggartGGUFVisionPromptReviser:
         model_path_override="",
         mmproj_path_override="",
         vlm_config=None,
+        prompt_id="",
     ):
         config = _resolve_vlm_node_config(
             model=model,
@@ -1486,7 +1533,8 @@ class ZiggartGGUFVisionPromptReviser:
                 item_seed = int(seed) if int(seed) < 0 else int((int(seed) + index * 13) & 0x7FFFFFFF)
                 eff_top_p = 0.9 if float(top_p) < 0.0 else float(top_p)
                 eff_top_k = 40 if int(top_k) < 0 else int(top_k)
-                eff_thinking = False if response_schema is not None else bool(enable_thinking)
+                eff_thinking = bool(enable_thinking)
+                eff_response_format = None if eff_thinking else response_schema
                 raw = MODEL_MANAGER.chat(
                     messages,
                     max_tokens=int(max_tokens),
@@ -1495,7 +1543,7 @@ class ZiggartGGUFVisionPromptReviser:
                     top_k=eff_top_k,
                     seed=item_seed,
                     enable_thinking=eff_thinking,
-                    response_format=response_schema,
+                    response_format=eff_response_format,
                 )
                 revised, diff_report, score = _parse_revision_response(raw, current_prompt)
                 revised_prompts.append(revised)
@@ -1503,11 +1551,29 @@ class ZiggartGGUFVisionPromptReviser:
                 scores.append(score)
 
             separator = "\n\n---\n\n"
+            joined_revised = separator.join(revised_prompts)
+            joined_diff = separator.join(diff_reports)
             avg_score = round(sum(scores) / len(scores), 2) if scores else 5.0
             needs_revision = any(s < float(fidelity_threshold) for s in scores)
+            try:
+                record_manifest(
+                    "ZiggartGGUFVisionPromptReviser",
+                    prompt_id=str(prompt_id or ""),
+                    texts=[joined_revised],
+                    metrics={
+                        "fidelity_score": float(avg_score),
+                        "needs_revision": bool(needs_revision),
+                        "count": count,
+                        "revision_mode": str(revision_mode),
+                        "revision_focus": str(revision_focus),
+                        "diff_report": joined_diff,
+                    },
+                )
+            except Exception:
+                pass
             return (
-                separator.join(revised_prompts),
-                separator.join(diff_reports),
+                joined_revised,
+                joined_diff,
                 float(avg_score),
                 bool(needs_revision),
             )
@@ -1831,6 +1897,7 @@ class _ActiveVisionChatSession:
         self.can_reply: bool = bool(can_reply)
         self.source_image_rgb: Any = source_image_rgb
         self.turn_count: int = 0
+        self.state_rev: int = 0
 
     def reset_context(self) -> None:
         """Prunes prior follow-up turns back to the initial visual context + current active prompt."""
@@ -1851,6 +1918,7 @@ class _ActiveVisionChatSession:
                     "version": ver,
                 }
             )
+            self.state_rev += 1
 
     def record_prompt_version(self, prompt_text: str, source: str, note: str) -> int:
         """Records a new prompt version when text changed and returns the active 1-based version number."""
@@ -1869,6 +1937,7 @@ class _ActiveVisionChatSession:
             )
             self.active_version_index = len(self.versions) - 1
             self.current_prompt = cleaned
+            self.state_rev += 1
             return next_ver
 
     def undo(self) -> bool:
@@ -1887,6 +1956,7 @@ class _ActiveVisionChatSession:
                     "version": target["version"],
                 }
             )
+            self.state_rev += 1
             return True
 
     def restore_version(self, version_index: int) -> bool:
@@ -1908,6 +1978,7 @@ class _ActiveVisionChatSession:
                     "version": target["version"],
                 }
             )
+            self.state_rev += 1
             return True
 
     def format_transcript(self) -> str:
@@ -1926,11 +1997,11 @@ class _ActiveVisionChatSession:
                 lines.append(f"{tag}\n{entry.get('content', '')}")
             return "\n\n".join(lines)
 
-    def to_client_state(self) -> dict[str, Any]:
+    def to_client_state(self, include_token: bool = True) -> dict[str, Any]:
         with self.lock:
             return {
                 "node_id": self.node_id,
-                "session_token": self.session_token,
+                "session_token": self.session_token if include_token else "",
                 "status": self.status,
                 "error": self.error_message,
                 "current_prompt": self.current_prompt,
@@ -1955,19 +2026,23 @@ class _ActiveVisionChatSession:
                 "can_reply": self.can_reply,
                 "has_source_image": self.source_image_rgb is not None,
                 "turn_count": self.turn_count,
+                "state_rev": self.state_rev,
             }
 
 
-def get_vision_chat_state(node_id: Any) -> dict[str, Any]:
+def get_vision_chat_state(node_id: Any, include_token: bool = True) -> dict[str, Any]:
     """Returns the current (or most recent) UI state for a Vision Prompt Review & Chat node."""
     nid = str(node_id or "").strip()
     with _VISION_CHAT_LOCK:
         session = _VISION_CHAT_SESSIONS.get(nid)
         if session is not None:
-            return session.to_client_state()
+            return session.to_client_state(include_token=include_token)
         last = _LAST_VISION_CHAT_STATES.get(nid)
         if last is not None:
-            return copy.deepcopy(last)
+            state = copy.deepcopy(last)
+            if not include_token:
+                state["session_token"] = ""
+            return state
     return {
         "node_id": nid,
         "session_token": "",
@@ -1982,7 +2057,9 @@ def get_vision_chat_state(node_id: Any) -> dict[str, Any]:
         "chat_log": [],
         "thumbnail_uri": "",
         "can_reply": False,
+        "has_source_image": False,
         "turn_count": 0,
+        "state_rev": 0,
     }
 
 
@@ -2014,7 +2091,7 @@ def submit_vision_chat_action(
         return {
             "ok": False,
             "error": "Invalid or missing session token; syncing latest state.",
-            "state": session.to_client_state(),
+            "state": session.to_client_state(include_token=False),
         }
 
     with session.lock:
@@ -2027,8 +2104,11 @@ def submit_vision_chat_action(
                 }
             if act == "update_prompt":
                 new_prompt = str(data.get("prompt", ""))
+                prev_err = session.error_message
                 session.record_prompt_version(new_prompt, source="manual_edit", note="Manual edit")
                 session.error_message = ""
+                if prev_err:
+                    session.state_rev += 1
             elif act == "undo":
                 if not session.undo():
                     return {
@@ -2086,6 +2166,7 @@ def submit_vision_chat_action(
             session.stop_event.clear()
             session.status = "thinking"
             session.error_message = ""
+            session.state_rev += 1
             state = session.to_client_state()
             _send_vision_chat_state(state)
             session.action_queue.put(
@@ -2655,6 +2736,7 @@ class ZiggartGGUFVisionPromptChatGate:
                 "can_reply": ctx["config"] is not None,
                 "has_source_image": ctx["source_image_rgb"] is not None,
                 "turn_count": 0,
+                "state_rev": 1,
             }
             with _VISION_CHAT_LOCK:
                 _store_last_vision_chat_state(nid, bypass_state)
@@ -2695,6 +2777,7 @@ class ZiggartGGUFVisionPromptChatGate:
                                 "version": int(session.versions[session.active_version_index]["version"]),
                             }
                         )
+                        session.state_rev += 1
                     break
 
                 try:
@@ -2716,6 +2799,7 @@ class ZiggartGGUFVisionPromptChatGate:
                                 "version": None,
                             }
                         )
+                        session.state_rev += 1
                     _send_vision_chat_state(session.to_client_state())
                     _raise_comfy_interrupt("Vision prompt review cancelled by user.")
 
@@ -2742,6 +2826,7 @@ class ZiggartGGUFVisionPromptChatGate:
                         with session.lock:
                             session.status = "waiting"
                             session.error_message = "Empty reply ignored."
+                            session.state_rev += 1
                         _send_vision_chat_state(session.to_client_state())
                         continue
 
@@ -2870,6 +2955,7 @@ class ZiggartGGUFVisionPromptChatGate:
                                     )
                             session.status = "waiting"
                             session.error_message = ""
+                            session.state_rev += 1
                     except Exception as exc:
                         with session.lock:
                             session.status = "waiting"
@@ -2882,6 +2968,7 @@ class ZiggartGGUFVisionPromptChatGate:
                                     "version": None,
                                 }
                             )
+                            session.state_rev += 1
                     _send_vision_chat_state(session.to_client_state())
                     if deadline is not None:
                         deadline = time.monotonic() + float(timeout_seconds)
@@ -2889,6 +2976,7 @@ class ZiggartGGUFVisionPromptChatGate:
             with session.lock:
                 session.status = "approved"
                 session.error_message = ""
+                session.state_rev += 1
                 final_prompt = session.current_prompt
                 turn_count = session.turn_count
                 transcript = session.format_transcript()
@@ -2911,14 +2999,17 @@ class ZiggartGGUFVisionPromptChatGate:
                             "version": None,
                         }
                     )
+                    session.state_rev += 1
                 _send_vision_chat_state(session.to_client_state())
             raise
         finally:
             with _VISION_CHAT_LOCK:
                 if _VISION_CHAT_SESSIONS.get(nid) is session:
                     _VISION_CHAT_SESSIONS.pop(nid, None)
-                if cancelled:
-                    session.status = "cancelled"
+                if cancelled and session.status != "cancelled":
+                    with session.lock:
+                        session.status = "cancelled"
+                        session.state_rev += 1
                 _store_last_vision_chat_state(nid, session.to_client_state())
             if free_vram_on_continue and ctx["config"] is not None:
                 MODEL_MANAGER.unload()
@@ -3186,6 +3277,7 @@ def scan_image_folder(
     filename filtering, existing .txt skipping, and deterministic sorting.
     """
     folder = _resolve_image_folder(folder_path, is_remote=is_remote)
+    folder_resolved = folder.resolve()
     iterator = folder.rglob("*") if include_subfolders else folder.iterdir()
 
     all_matched: list[Path] = []
@@ -3199,7 +3291,17 @@ def scan_image_folder(
             continue
         if not _matches_filename_filter(entry.name, filename_filter):
             continue
-        all_matched.append(entry.resolve())
+        try:
+            resolved_entry = entry.resolve()
+        except OSError:
+            continue
+        if not resolved_entry.is_relative_to(folder_resolved):
+            continue
+        try:
+            _assert_allowed_host_path(resolved_entry, is_remote=is_remote)
+        except PermissionError:
+            continue
+        all_matched.append(resolved_entry)
 
     total_found = len(all_matched)
     skipped_txt_count = 0
@@ -3238,6 +3340,40 @@ def _safe_mtime(path: Path) -> float:
         return path.stat().st_mtime
     except OSError:
         return 0.0
+
+
+def _compute_folder_digest(
+    folder_path: str,
+    *,
+    include_subfolders: bool = False,
+    skip_existing_txt: bool = False,
+    filename_filter: str = "",
+    params: dict[str, Any] | None = None,
+) -> str:
+    """Compute a deterministic SHA-256 digest of folder files, mtimes, sidecars, and params."""
+    scan = scan_image_folder(
+        folder_path=folder_path,
+        include_subfolders=include_subfolders,
+        skip_existing_txt=skip_existing_txt,
+        sort_method="natural_alphabetical",
+        filename_filter=filename_filter,
+    )
+    hasher = hashlib.sha256()
+    hasher.update(str(scan["resolved_folder"]).encode("utf-8", errors="replace"))
+    hasher.update(f"|{scan['total_found']}|{scan['skipped_txt_count']}|".encode("utf-8"))
+    for img_p in scan["files"]:
+        txt_p = img_p.with_suffix(".txt")
+        has_txt = txt_p.is_file()
+        txt_mtime = _safe_mtime(txt_p) if has_txt else 0.0
+        hasher.update(
+            f"{img_p}:{_safe_mtime(img_p)}:{int(has_txt)}:{txt_mtime}\n".encode(
+                "utf-8", errors="replace"
+            )
+        )
+    hasher.update(
+        json.dumps(params or {}, sort_keys=True, default=str).encode("utf-8", errors="replace")
+    )
+    return hasher.hexdigest()
 
 
 def _resolve_active_index(index: int, total: int, loop_index: bool) -> int:
@@ -3633,11 +3769,13 @@ def _resolve_output_folder(output_folder: str, source_image_path: str = "") -> P
     if src_clean:
         src_path = Path(os.path.expandvars(os.path.expanduser(src_clean)))
         if src_path.is_dir():
-            src_path.mkdir(parents=True, exist_ok=True)
-            return src_path.resolve()
+            resolved_src = _assert_allowed_host_path(src_path, is_remote=False)
+            resolved_src.mkdir(parents=True, exist_ok=True)
+            return resolved_src
         if src_path.parent and str(src_path.parent) not in ("", "."):
-            src_path.parent.mkdir(parents=True, exist_ok=True)
-            return src_path.parent.resolve()
+            resolved_parent = _assert_allowed_host_path(src_path.parent, is_remote=False)
+            resolved_parent.mkdir(parents=True, exist_ok=True)
+            return resolved_parent
 
     if folder_paths is not None:
         get_out_dir = getattr(folder_paths, "get_output_directory", None)
@@ -3810,6 +3948,72 @@ class ZiggartVisionPromptTxtSaver:
             },
         }
 
+    @classmethod
+    def IS_CHANGED(
+        cls,
+        prompt_text: str = "",
+        output_folder: str = "",
+        master_filename: str = "all_prompts_krea2.txt",
+        write_mode: str = "append_new_line",
+        flatten_to_single_line: bool = True,
+        clean_markdown_formatting: bool = False,
+        skip_duplicate_lines: bool = True,
+        save_individual_sidecar_txt: bool = False,
+        line_prefix: str = "",
+        line_suffix: str = "",
+        source_image_path: str = "",
+        status_text: str = "",
+        unique_id: Any = None,
+    ) -> Any:
+        try:
+            dest_candidate: Path | None = None
+            out_clean = (output_folder or "").strip().strip('"').strip("'")
+            src_clean = (source_image_path or "").strip().strip('"').strip("'")
+            if out_clean:
+                p = Path(os.path.expandvars(os.path.expanduser(out_clean)))
+                if not p.is_absolute() and folder_paths is not None and hasattr(folder_paths, "get_output_directory"):
+                    p = Path(folder_paths.get_output_directory()) / p
+                dest_candidate = p.resolve()
+            elif src_clean:
+                sp = Path(os.path.expandvars(os.path.expanduser(src_clean)))
+                dest_candidate = sp.resolve() if sp.is_dir() else sp.parent.resolve()
+            elif folder_paths is not None and hasattr(folder_paths, "get_output_directory"):
+                dest_candidate = Path(folder_paths.get_output_directory()).resolve()
+            else:
+                dest_candidate = (Path.cwd() / "output").resolve()
+
+            fname = _sanitize_filename(master_filename, "all_prompts_krea2.txt")
+            if not fname.lower().endswith(".txt"):
+                fname += ".txt"
+            master_path = (dest_candidate / fname).resolve()
+            master_mtime = _safe_mtime(master_path) if master_path.is_file() else 0.0
+            src_mtime = 0.0
+            if src_clean:
+                sp = Path(os.path.expandvars(os.path.expanduser(src_clean)))
+                if sp.exists():
+                    src_mtime = _safe_mtime(sp)
+
+            payload = {
+                "prompt_text": prompt_text,
+                "dest": str(dest_candidate),
+                "master_path": str(master_path),
+                "master_mtime": master_mtime,
+                "src_mtime": src_mtime,
+                "write_mode": write_mode,
+                "flatten_to_single_line": bool(flatten_to_single_line),
+                "clean_markdown_formatting": bool(clean_markdown_formatting),
+                "skip_duplicate_lines": bool(skip_duplicate_lines),
+                "save_individual_sidecar_txt": bool(save_individual_sidecar_txt),
+                "line_prefix": line_prefix,
+                "line_suffix": line_suffix,
+                "source_image_path": source_image_path,
+            }
+            return hashlib.sha256(
+                json.dumps(payload, sort_keys=True, default=str).encode("utf-8", errors="replace")
+            ).hexdigest()
+        except Exception:
+            return float("nan")
+
     def save_prompt(
         self,
         prompt_text: str,
@@ -3875,7 +4079,8 @@ class ZiggartVisionPromptTxtSaver:
                 entry_lines = [ln for ln in entry.splitlines() if ln.strip()]
                 candidate_block = "\n".join(entry_lines)
                 if skip_duplicate_lines and candidate_block and (
-                    candidate_block in existing_set or candidate_block in existing_joined
+                    candidate_block in existing_set
+                    or f"\n{candidate_block}\n" in f"\n{existing_joined}\n"
                 ):
                     skipped_dup_count += 1
                     continue
@@ -3943,21 +4148,55 @@ def _resolve_sidecar_txt_path(
     master_stem: str,
     line_number: int,
 ) -> Path:
+    dest_root = dest_dir.resolve()
     src_clean = (source_image_path or "").strip().strip('"').strip("'")
     if src_clean:
         src_p = Path(os.path.expandvars(os.path.expanduser(src_clean)))
-        if src_p.suffix.lower() in SUPPORTED_IMAGE_EXTENSIONS or src_p.is_absolute():
-            if src_p.parent and src_p.parent.is_dir():
-                return (src_p.parent / f"{src_p.stem}.txt").resolve()
-        stem = src_p.stem or src_clean
-        return (dest_dir / f"{stem}.txt").resolve()
+        if src_p.is_absolute():
+            validated_src = _assert_allowed_host_path(src_p, is_remote=False)
+            if validated_src.parent and validated_src.parent.is_dir():
+                candidate = (validated_src.parent / f"{validated_src.stem}.txt").resolve()
+                return _assert_allowed_host_path(candidate, is_remote=False)
+        else:
+            norm_parts = Path(src_clean.replace("\\", "/")).parts
+            if ".." in src_p.parts or ".." in norm_parts:
+                raise ValueError(f"Relative sidecar path escapes destination directory: {source_image_path}")
+
+            if (
+                src_p.suffix.lower() in SUPPORTED_IMAGE_EXTENSIONS
+                and src_p.parent
+                and str(src_p.parent) not in ("", ".")
+            ):
+                parent_in_dest = (dest_root / src_p.parent).resolve()
+                if parent_in_dest.is_dir() and parent_in_dest.is_relative_to(dest_root):
+                    candidate = (parent_in_dest / f"{src_p.stem}.txt").resolve()
+                elif src_p.parent.is_dir():
+                    candidate = (src_p.parent / f"{src_p.stem}.txt").resolve()
+                else:
+                    candidate = None
+                if candidate is not None:
+                    if not candidate.is_relative_to(dest_root):
+                        raise ValueError(
+                            f"Relative sidecar path escapes destination directory: {source_image_path}"
+                        )
+                    return _assert_allowed_host_path(candidate, is_remote=False)
+
+        stem = (src_p.stem or src_clean).strip()
+        if not stem or stem in (".", ".."):
+            raise ValueError(f"Invalid sidecar filename stem: {source_image_path}")
+        candidate = (dest_root / f"{stem}.txt").resolve()
+        if not candidate.is_relative_to(dest_root):
+            raise ValueError(f"Relative sidecar path escapes destination directory: {source_image_path}")
+        return candidate
 
     idx = max(1, int(line_number))
-    candidate = dest_dir / f"{master_stem}__{idx:05d}.txt"
+    candidate = (dest_root / f"{master_stem}__{idx:05d}.txt").resolve()
     while candidate.exists():
         idx += 1
-        candidate = dest_dir / f"{master_stem}__{idx:05d}.txt"
-    return candidate.resolve()
+        candidate = (dest_root / f"{master_stem}__{idx:05d}.txt").resolve()
+    if not candidate.is_relative_to(dest_root):
+        raise ValueError(f"Sidecar path escapes destination directory: {candidate}")
+    return candidate
 
 
 _VLM_BOILERPLATE_PREFIX_RE = re.compile(
@@ -3980,6 +4219,35 @@ def _estimate_caption_tokens(text: str) -> int:
     return max(1, int(round(len(words) * 1.12)))
 
 
+def _inject_trigger_words(
+    working: str,
+    trigger_word_prefix: str = "",
+    trigger_word_suffix: str = "",
+    format_mode: str = "keep_original",
+) -> str:
+    """Idempotently inject prefix/suffix trigger words using word/delimiter boundaries."""
+    pref = (trigger_word_prefix or "").strip().strip(",")
+    suff = (trigger_word_suffix or "").strip().strip(",")
+    if pref:
+        pref_re = re.compile(r"^" + re.escape(pref) + r"(?=$|[\s,.:;!?)\]}])", re.IGNORECASE)
+        if not working:
+            working = pref
+        elif not pref_re.match(working):
+            sep = ", " if not pref.endswith((".", ",", ":")) else " "
+            working = f"{pref}{sep}{working}"
+    if suff:
+        suff_re = re.compile(r"(?:^|[\s,;:(\[{])" + re.escape(suff) + r"$", re.IGNORECASE)
+        trimmed_end = working.rstrip(".!? ")
+        if not working:
+            working = suff
+        elif not suff_re.search(trimmed_end):
+            if format_mode == "natural_prose" and working.endswith("."):
+                working = f"{working[:-1]}, {suff}."
+            else:
+                working = f"{working.rstrip(', ')}, {suff}"
+    return working
+
+
 def curate_single_caption_text(
     raw_text: str,
     *,
@@ -3990,6 +4258,7 @@ def curate_single_caption_text(
     find_and_replace_rules: str = "",
     banned_phrases: str = "",
     format_mode: str = "keep_original",
+    flatten_to_single_line: bool = True,
 ) -> tuple[str, dict[str, Any]]:
     """
     Cleans, normalizes, and injects trigger words into a single dataset caption string.
@@ -3997,7 +4266,7 @@ def curate_single_caption_text(
     """
     working = format_vision_prompt_text(
         raw_text or "",
-        flatten_to_single_line=True,
+        flatten_to_single_line=bool(flatten_to_single_line),
         clean_markdown_formatting=bool(clean_markdown),
     )
 
@@ -4051,8 +4320,15 @@ def curate_single_caption_text(
                 working = updated
 
     # Collapse repeated punctuation and whitespace left after removals
-    working = re.sub(r"\s*,\s*(?:,\s*)+", ", ", working)
-    working = re.sub(r"\s{2,}", " ", working).strip(" ,;-")
+    if flatten_to_single_line:
+        working = re.sub(r"\s*,\s*(?:,\s*)+", ", ", working)
+        working = re.sub(r"\s{2,}", " ", working).strip(" ,;-")
+    else:
+        cleaned_lines = [
+            re.sub(r"[ \t]{2,}", " ", re.sub(r"[ \t]*,[ \t]*(?:,[ \t]*)+", ", ", ln)).strip(" ,;-")
+            for ln in working.splitlines()
+        ]
+        working = "\n".join(ln for ln in cleaned_lines if ln)
 
     if format_mode == "normalized_tags" and working:
         raw_tags = [t.strip(" .") for t in working.split(",") if t.strip(" .")]
@@ -4069,23 +4345,12 @@ def curate_single_caption_text(
         if not working.endswith((".", "!", "?")):
             working += "."
 
-    # Idempotent Trigger Word Prefix & Suffix Injection
-    pref = (trigger_word_prefix or "").strip().strip(",")
-    suff = (trigger_word_suffix or "").strip().strip(",")
-    if pref:
-        if not working:
-            working = pref
-        elif not working.lower().startswith(pref.lower()):
-            sep = ", " if not pref.endswith((".", ",", ":")) else " "
-            working = f"{pref}{sep}{working}"
-    if suff:
-        if not working:
-            working = suff
-        elif not working.rstrip(".!? ").lower().endswith(suff.lower()):
-            if format_mode == "natural_prose" and working.endswith("."):
-                working = f"{working[:-1]}, {suff}."
-            else:
-                working = f"{working.rstrip(', ')}, {suff}"
+    working = _inject_trigger_words(
+        working,
+        trigger_word_prefix=trigger_word_prefix,
+        trigger_word_suffix=trigger_word_suffix,
+        format_mode=format_mode,
+    )
 
     tok_count = _estimate_caption_tokens(working)
     clip_chunks = max(1, (tok_count + 74) // 75) if tok_count > 0 else 0
@@ -4340,6 +4605,48 @@ class ZiggartDatasetCaptionCuratorAndTriggerInjector:
             },
         }
 
+    @classmethod
+    def IS_CHANGED(
+        cls,
+        folder_path: str = "",
+        write_mode: str = "dry_run_preview_only",
+        trigger_word_prefix: str = "",
+        trigger_word_suffix: str = "",
+        strip_vlm_boilerplate: bool = True,
+        clean_markdown: bool = True,
+        format_mode: str = "keep_original",
+        max_token_budget: int = 225,
+        include_subfolders: bool = False,
+        find_and_replace_rules: str = "",
+        banned_phrases: str = "",
+        default_caption_if_missing: str = "",
+        output_folder_override: str = "",
+        max_preview_tiles: int = 16,
+    ) -> Any:
+        try:
+            return _compute_folder_digest(
+                folder_path=folder_path,
+                include_subfolders=bool(include_subfolders),
+                skip_existing_txt=False,
+                params={
+                    "write_mode": write_mode,
+                    "trigger_word_prefix": trigger_word_prefix,
+                    "trigger_word_suffix": trigger_word_suffix,
+                    "strip_vlm_boilerplate": bool(strip_vlm_boilerplate),
+                    "clean_markdown": bool(clean_markdown),
+                    "format_mode": format_mode,
+                    "max_token_budget": int(max_token_budget),
+                    "include_subfolders": bool(include_subfolders),
+                    "find_and_replace_rules": find_and_replace_rules,
+                    "banned_phrases": banned_phrases,
+                    "default_caption_if_missing": default_caption_if_missing,
+                    "output_folder_override": output_folder_override,
+                    "max_preview_tiles": int(max_preview_tiles),
+                },
+            )
+        except Exception:
+            return float("nan")
+
     def curate_dataset(
         self,
         folder_path: str,
@@ -4368,7 +4675,7 @@ class ZiggartDatasetCaptionCuratorAndTriggerInjector:
         export_dir: Path | None = None
         if write_mode == "export_to_output_folder":
             if output_folder_override and output_folder_override.strip():
-                export_dir = Path(os.path.expandvars(os.path.expanduser(output_folder_override.strip()))).resolve()
+                export_dir = _assert_allowed_host_path(output_folder_override.strip(), is_remote=False)
             elif folder_paths is not None and hasattr(folder_paths, "get_output_directory"):
                 export_dir = (Path(folder_paths.get_output_directory()) / "ziggart_curated_dataset").resolve()
             else:
@@ -4602,6 +4909,94 @@ class ZiggartBatchFolderVisionCaptioner:
             },
         }
 
+    @classmethod
+    def IS_CHANGED(
+        cls,
+        folder_path: str = "",
+        model: str = "",
+        mmproj: str = "",
+        caption_preset: str = "krea2_qwen3vl_prose",
+        verbosity: str = "medium",
+        system_prompt: str = "",
+        prompt: str = "",
+        skip_existing_txt: bool = True,
+        include_subfolders: bool = False,
+        save_sidecar_txt: bool = True,
+        save_master_txt: bool = True,
+        master_filename: str = "all_prompts_krea2.txt",
+        flatten_to_single_line: bool = True,
+        clean_markdown: bool = True,
+        strip_vlm_boilerplate: bool = True,
+        free_vram_after: bool = True,
+        filename_filter: str = "",
+        max_images: int = 0,
+        max_image_dimension: str = "1536",
+        trigger_word_prefix: str = "",
+        trigger_word_suffix: str = "",
+        max_tokens: int = 512,
+        temperature: float = 0.2,
+        top_p: float = 0.9,
+        top_k: int = 40,
+        seed: int = 42,
+        enable_thinking: bool = False,
+        context_size: int = 8192,
+        gpu_layers: int = -1,
+        threads: int = 4,
+        flash_attention: bool = True,
+        mmproj_on_gpu: bool = True,
+        unload_comfy_models_before: bool = True,
+        model_path_override: str = "",
+        mmproj_path_override: str = "",
+        vlm_config: Any = None,
+    ) -> Any:
+        try:
+            if int(seed) < 0:
+                return float("nan")
+            return _compute_folder_digest(
+                folder_path=folder_path,
+                include_subfolders=bool(include_subfolders),
+                skip_existing_txt=bool(skip_existing_txt),
+                filename_filter=filename_filter,
+                params={
+                    "model": model,
+                    "mmproj": mmproj,
+                    "caption_preset": caption_preset,
+                    "verbosity": verbosity,
+                    "system_prompt": system_prompt,
+                    "prompt": prompt,
+                    "skip_existing_txt": bool(skip_existing_txt),
+                    "include_subfolders": bool(include_subfolders),
+                    "save_sidecar_txt": bool(save_sidecar_txt),
+                    "save_master_txt": bool(save_master_txt),
+                    "master_filename": master_filename,
+                    "flatten_to_single_line": bool(flatten_to_single_line),
+                    "clean_markdown": bool(clean_markdown),
+                    "strip_vlm_boilerplate": bool(strip_vlm_boilerplate),
+                    "filename_filter": filename_filter,
+                    "max_images": int(max_images),
+                    "max_image_dimension": max_image_dimension,
+                    "trigger_word_prefix": trigger_word_prefix,
+                    "trigger_word_suffix": trigger_word_suffix,
+                    "max_tokens": int(max_tokens),
+                    "temperature": float(temperature),
+                    "top_p": float(top_p),
+                    "top_k": int(top_k),
+                    "seed": int(seed),
+                    "enable_thinking": bool(enable_thinking),
+                    "context_size": int(context_size),
+                    "gpu_layers": int(gpu_layers),
+                    "threads": int(threads),
+                    "flash_attention": bool(flash_attention),
+                    "mmproj_on_gpu": bool(mmproj_on_gpu),
+                    "unload_comfy_models_before": bool(unload_comfy_models_before),
+                    "model_path_override": model_path_override,
+                    "mmproj_path_override": mmproj_path_override,
+                    "vlm_config": repr(vlm_config) if vlm_config is not None else "",
+                },
+            )
+        except Exception:
+            return float("nan")
+
     def caption_folder(
         self,
         folder_path: str,
@@ -4781,15 +5176,8 @@ class ZiggartBatchFolderVisionCaptioner:
                             trigger_word_suffix=trigger_word_suffix,
                             strip_vlm_boilerplate=bool(strip_vlm_boilerplate),
                             clean_markdown=bool(clean_markdown),
+                            flatten_to_single_line=bool(flatten_to_single_line),
                         )
-                        if not flatten_to_single_line:
-                            curated = format_vision_prompt_text(
-                                raw_out,
-                                flatten_to_single_line=False,
-                                clean_markdown_formatting=bool(clean_markdown),
-                                line_prefix=trigger_word_prefix,
-                                line_suffix=trigger_word_suffix,
-                            )
                     else:
                         curated = format_vision_prompt_text(
                             raw_out,
@@ -4864,6 +5252,9 @@ if (
 
     @PromptServer.instance.routes.post("/ziggart/folder_queue/scan")
     async def ziggart_scan_image_folder_api(request):
+        denied = require_local_or_token(request)
+        if denied is not None:
+            return denied
         try:
             data = await request.json()
             folder_path = str(data.get("folder_path", "") or "")
@@ -4871,8 +5262,10 @@ if (
             skip_existing_txt = bool(data.get("skip_existing_txt", False))
             sort_method = str(data.get("sort_method", "natural_alphabetical") or "natural_alphabetical")
             filename_filter = str(data.get("filename_filter", "") or "")
-            seed = int(data.get("seed", 42) or 42)
-            image_index = int(data.get("image_index", 0) or 0)
+            raw_seed = data.get("seed")
+            seed = 42 if raw_seed is None or raw_seed == "" else int(raw_seed)
+            raw_image_index = data.get("image_index")
+            image_index = 0 if raw_image_index is None or raw_image_index == "" else int(raw_image_index)
             loop_index = bool(data.get("loop_index", False))
 
             is_remote = _is_remote_http_request(request)
@@ -4934,19 +5327,27 @@ if (
 
     @PromptServer.instance.routes.get("/ziggart/vision_chat/state")
     async def ziggart_vision_chat_state_api(request):
+        denied = require_local_or_token(request)
+        if denied is not None:
+            return denied
         node_id = request.rel_url.query.get("node_id", "")
         return web.json_response({"ok": True, "state": get_vision_chat_state(node_id)})
 
     @PromptServer.instance.routes.post("/ziggart/vision_chat/action")
     async def ziggart_vision_chat_action_api(request):
+        denied = require_local_or_token(request)
+        if denied is not None:
+            return denied
         try:
             data = await request.json()
             node_id = data.get("node_id", "")
             action = data.get("action", "")
-            result = submit_vision_chat_action(node_id, action, data)
+            result = await asyncio.to_thread(submit_vision_chat_action, node_id, action, data)
             return web.json_response(result, status=200)
         except Exception as exc:
             return web.json_response({"ok": False, "error": str(exc)}, status=200)
+
+    register_ziggart_api_routes(PromptServer.instance)
 
 
 NODE_CLASS_MAPPINGS = {

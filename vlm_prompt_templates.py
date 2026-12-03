@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 try:
@@ -984,6 +985,51 @@ def get_vlm_sampling_defaults(
     }
 
 
+_KNOWN_SYSTEM_PROMPTS: frozenset[str] = frozenset(
+    spec[mode_key]["system"].strip()
+    for spec in VLM_PROMPT_TEMPLATES.values()
+    for mode_key in ("non_thinking", "thinking")
+)
+
+_KNOWN_USER_PROMPTS: frozenset[str] = frozenset(
+    prompt
+    for model_name, spec in VLM_PROMPT_TEMPLATES.items()
+    for mode_bool, mode_key in ((False, "non_thinking"), (True, "thinking"))
+    for prompt in (
+        spec[mode_key]["user"].strip(),
+        *(
+            get_vlm_prompt_template(model_name, mode_bool, dl)[1]
+            for dl in DETAIL_LEVELS
+        ),
+    )
+)
+
+_SAMPLING_INT_KEYS: frozenset[str] = frozenset(("top_k", "max_tokens", "context_size"))
+_SAMPLING_FLOAT_KEYS: tuple[str, ...] = (
+    "temperature",
+    "top_p",
+    "min_p",
+    "repeat_penalty",
+    "presence_penalty",
+)
+_KNOWN_SAMPLING_PRESETS: tuple[dict[str, float | int], ...] = tuple(
+    get_vlm_sampling_defaults(model_name, mode_bool)
+    for model_name in VLM_PROMPT_TEMPLATES
+    for mode_bool in (False, True)
+)
+
+
+def _matches_known_sampling_preset(values: dict[str, Any]) -> bool:
+    """Return True if all 8 sampling values match an unmodified preset in the catalog."""
+    for preset in _KNOWN_SAMPLING_PRESETS:
+        if all(int(values[k]) == int(preset[k]) for k in _SAMPLING_INT_KEYS) and all(
+            math.isclose(float(values[k]), float(preset[k]), rel_tol=0.0, abs_tol=1e-6)
+            for k in _SAMPLING_FLOAT_KEYS
+        ):
+            return True
+    return False
+
+
 def build_templates_payload() -> dict[str, Any]:
     """Build the JSON-serializable template catalog served to the ComfyUI frontend."""
     models_payload: dict[str, Any] = {}
@@ -1235,19 +1281,45 @@ class ZiggartGGUFVisionPromptTemplates:
         )
         sampling = get_vlm_sampling_defaults(model_preset, bool(thinking_mode))
 
-        out_sys = system_prompt.strip() if isinstance(system_prompt, str) and system_prompt.strip() else fallback_sys
-        out_user = user_prompt.strip() if isinstance(user_prompt, str) and user_prompt.strip() else fallback_user
+        sys_clean = system_prompt.strip() if isinstance(system_prompt, str) else ""
+        out_sys = fallback_sys if (not sys_clean or sys_clean in _KNOWN_SYSTEM_PROMPTS) else sys_clean
+
+        user_clean = user_prompt.strip() if isinstance(user_prompt, str) else ""
+        out_user = fallback_user if (not user_clean or user_clean in _KNOWN_USER_PROMPTS) else user_clean
         if isinstance(extra_instructions, str) and extra_instructions.strip():
             out_user = f"{out_user}\n\nAdditional focus:\n{extra_instructions.strip()}"
 
-        out_temp = float(sampling["temperature"] if temperature is None else temperature)
-        out_top_p = float(sampling["top_p"] if top_p is None else top_p)
-        out_top_k = int(sampling["top_k"] if top_k is None else top_k)
-        out_min_p = float(sampling["min_p"] if min_p is None else min_p)
-        out_repeat = float(sampling["repeat_penalty"] if repeat_penalty is None else repeat_penalty)
-        out_presence = float(sampling["presence_penalty"] if presence_penalty is None else presence_penalty)
-        out_max_tokens = int(sampling["max_tokens"] if max_tokens is None else max_tokens)
-        out_context_size = int(sampling["context_size"] if context_size is None else context_size)
+        incoming_sampling = {
+            "temperature": temperature,
+            "top_p": top_p,
+            "top_k": top_k,
+            "min_p": min_p,
+            "repeat_penalty": repeat_penalty,
+            "presence_penalty": presence_penalty,
+            "max_tokens": max_tokens,
+            "context_size": context_size,
+        }
+        use_preset_sampling = all(v is not None for v in incoming_sampling.values()) and _matches_known_sampling_preset(
+            incoming_sampling
+        )
+        if use_preset_sampling:
+            out_temp = float(sampling["temperature"])
+            out_top_p = float(sampling["top_p"])
+            out_top_k = int(sampling["top_k"])
+            out_min_p = float(sampling["min_p"])
+            out_repeat = float(sampling["repeat_penalty"])
+            out_presence = float(sampling["presence_penalty"])
+            out_max_tokens = int(sampling["max_tokens"])
+            out_context_size = int(sampling["context_size"])
+        else:
+            out_temp = float(sampling["temperature"] if temperature is None else temperature)
+            out_top_p = float(sampling["top_p"] if top_p is None else top_p)
+            out_top_k = int(sampling["top_k"] if top_k is None else top_k)
+            out_min_p = float(sampling["min_p"] if min_p is None else min_p)
+            out_repeat = float(sampling["repeat_penalty"] if repeat_penalty is None else repeat_penalty)
+            out_presence = float(sampling["presence_penalty"] if presence_penalty is None else presence_penalty)
+            out_max_tokens = int(sampling["max_tokens"] if max_tokens is None else max_tokens)
+            out_context_size = int(sampling["context_size"] if context_size is None else context_size)
 
         prompt_bundle: dict[str, Any] = {
             "model_preset": model_preset,

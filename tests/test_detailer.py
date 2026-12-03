@@ -325,6 +325,73 @@ class MockSamplerExecutionTests(unittest.TestCase):
         self.assertEqual(detailer_nodes._resolve_vae_downscale(_VaeObj("invalid"), default=8), 8)
         self.assertEqual(detailer_nodes._resolve_vae_downscale(object(), default=8), 8)
 
+    def test_detect_objects_with_vlm_subfolder_name_not_treated_as_override(self):
+        captured_calls = []
+
+        def fake_resolve(model="", mmproj="", model_override="", mmproj_override="", **kwargs):
+            captured_calls.append(
+                {
+                    "model": model,
+                    "mmproj": mmproj,
+                    "model_override": model_override,
+                    "mmproj_override": mmproj_override,
+                }
+            )
+            return detailer_nodes.ModelConfig(model_path="m.gguf", mmproj_path="p.gguf")
+
+        img = torch.ones((128, 128, 3), dtype=torch.float32)
+        with mock.patch.object(detailer_nodes, "_resolve_detailer_vlm_config", side_effect=fake_resolve), \
+            mock.patch.object(detailer_nodes, "image_to_data_uri", return_value="data:image/png;base64,AA=="), \
+            mock.patch.object(detailer_nodes.MODEL_MANAGER, "is_loaded", return_value=False), \
+            mock.patch.object(detailer_nodes.MODEL_MANAGER, "load"), \
+            mock.patch.object(detailer_nodes.MODEL_MANAGER, "chat", return_value='{"boxes": []}'), \
+            mock.patch.object(detailer_nodes.MODEL_MANAGER, "unload"):
+            detailer_nodes.detect_objects_with_vlm(
+                frame_image=img,
+                model_path="Qwen/qwen3-vl.gguf",
+                mmproj_path="Qwen/mmproj.gguf",
+                unload_detector_before_sampling=True,
+            )
+
+        self.assertEqual(len(captured_calls), 1)
+        self.assertEqual(captured_calls[0]["model"], "Qwen/qwen3-vl.gguf")
+        self.assertEqual(captured_calls[0]["mmproj"], "Qwen/mmproj.gguf")
+        self.assertEqual(captured_calls[0]["model_override"], "")
+        self.assertEqual(captured_calls[0]["mmproj_override"], "")
+
+    def test_detect_objects_with_vlm_encodes_image_before_load_and_unloads_on_error(self):
+        events = []
+        vlm_cfg = detailer_nodes.ModelConfig(model_path="m.gguf", mmproj_path="p.gguf")
+
+        def fake_data_uri(*args, **kwargs):
+            events.append("image_to_data_uri")
+            return "data:image/png;base64,AA=="
+
+        def fake_load(*args, **kwargs):
+            events.append("load")
+
+        def fake_chat(*args, **kwargs):
+            events.append("chat")
+            raise detailer_nodes.EmbeddedLlamaError("boom")
+
+        def fake_unload(*args, **kwargs):
+            events.append("unload")
+
+        img = torch.ones((64, 64, 3), dtype=torch.float32)
+        with mock.patch.object(detailer_nodes, "image_to_data_uri", side_effect=fake_data_uri), \
+            mock.patch.object(detailer_nodes.MODEL_MANAGER, "is_loaded", return_value=False), \
+            mock.patch.object(detailer_nodes.MODEL_MANAGER, "load", side_effect=fake_load), \
+            mock.patch.object(detailer_nodes.MODEL_MANAGER, "chat", side_effect=fake_chat), \
+            mock.patch.object(detailer_nodes.MODEL_MANAGER, "unload", side_effect=fake_unload):
+            with self.assertRaises(RuntimeError):
+                detailer_nodes.detect_objects_with_vlm(
+                    frame_image=img,
+                    vlm_config=vlm_cfg,
+                    unload_detector_before_sampling=True,
+                )
+
+        self.assertEqual(events, ["image_to_data_uri", "load", "chat", "unload"])
+
 
 if __name__ == "__main__":
     unittest.main()

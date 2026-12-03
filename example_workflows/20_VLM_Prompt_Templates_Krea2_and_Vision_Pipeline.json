@@ -20,12 +20,12 @@
       "mode": 0,
       "inputs": [],
       "outputs": [],
-      "title": "Guide \u2014 Workflow 20 : GGUF Vision Prompt Templates (Krea 2 / Qwen3-VL-4B)",
+      "title": "Guide — Workflow 20 : GGUF Vision Prompt Templates (Krea 2 / Qwen3-VL-4B)",
       "properties": {
         "Node name for S&R": "Note"
       },
       "widgets_values": [
-        "WORKFLOW 20 : TEMPLATES EDITABLES PAR MODELE VLM POUR KREA 2 (CLIP Qwen3-VL-4B)\n- Branche A (Haut \u2014 Mode 1-Wire 'prompt_bundle', Non-Thinking) : ZiggartGGUFVisionPromptTemplates (Qwen3.5-9B, thinking_mode = false, detail_level = medium) envoie tout (system_prompt, user_prompt, enable_thinking, temperature=0.7, top_p=0.8, top_k=20, min_p=0.0, repeat_penalty=1.0, presence_penalty=1.5, max_tokens=768, context_size=8192) via un seul cable 'prompt_bundle' vers GGUF Vision Prompt -> Chat Gate -> CLIPTextEncode -> KSampler -> SaveImage.\n- Branche B (Bas \u2014 Mode Fils Separes, Thinking) : ZiggartGGUFVisionPromptTemplates (Gemma-4-12B, thinking_mode = true, detail_level = detailed) cable individuellement les prompts et les reglages recommandes (1.0 / 0.95 / 64 / repeat_penalty=1.05 / max_tokens=4096) vers un second GGUF Vision Prompt."
+        "WORKFLOW 20 : TEMPLATES EDITABLES PAR MODELE VLM POUR KREA 2 (CLIP Qwen3-VL-4B)\n- Branche A (Haut — Mode 1-Wire 'prompt_bundle', Non-Thinking) : ZiggartGGUFVisionPromptTemplates (Qwen3.5-9B, thinking_mode = false, detail_level = medium) envoie tout (system_prompt, user_prompt, enable_thinking, temperature=0.7, top_p=0.8, top_k=20, min_p=0.0, repeat_penalty=1.0, presence_penalty=1.5, max_tokens=768, context_size=8192) via un seul cable 'prompt_bundle' vers GGUF Vision Prompt -> Chat Gate -> CLIPTextEncode -> KSampler -> SaveImage.\n- Branche B (Bas — Mode Fils Separes, Thinking) : ZiggartGGUFVisionPromptTemplates (Gemma-4-12B, thinking_mode = true, detail_level = detailed) cable individuellement les prompts et les reglages recommandes (1.0 / 0.95 / 64 / repeat_penalty=1.05 / max_tokens=4096) vers un second GGUF Vision Prompt."
       ],
       "color": "#233",
       "bgcolor": "#355"
@@ -222,7 +222,7 @@
         "Qwen3.5-9B",
         false,
         "medium",
-        "You are an expert Krea 2 image-prompt writer using the Qwen3-VL-4B text encoder. Output ONLY one continuous plain-text paragraph of natural descriptive prose for Krea 2 (Qwen3-VL-4B text encoder). Use zero markdown, zero bullet points, zero headings, and zero preamble such as 'This image shows' or 'Here is your prompt'. Front-load the primary subject, identity, expression, and action in the first sentence, then flow smoothly through attire and tactile surface materials, foreground/midground/background physical contact anchors, lighting direction and quality, camera focal length and depth of field, and artistic medium/color palette. Use strictly positive phrasing\u2014never write 'no blur', 'without glasses', or 'avoid'\u2014and never use empty quality buzzwords like 'masterpiece', '8k', 'best quality', 'photorealistic', or 'ultra-detailed'. Enclose any visible text in double quotes (\"...\") with font style and exact surface placement.",
+        "You are an expert Krea 2 image-prompt writer using the Qwen3-VL-4B text encoder. Output ONLY one continuous plain-text paragraph of natural descriptive prose for Krea 2 (Qwen3-VL-4B text encoder). Use zero markdown, zero bullet points, zero headings, and zero preamble such as 'This image shows' or 'Here is your prompt'. Front-load the primary subject, identity, expression, and action in the first sentence, then flow smoothly through attire and tactile surface materials, foreground/midground/background physical contact anchors, lighting direction and quality, camera focal length and depth of field, and artistic medium/color palette. Use strictly positive phrasing—never write 'no blur', 'without glasses', or 'avoid'—and never use empty quality buzzwords like 'masterpiece', '8k', 'best quality', 'photorealistic', or 'ultra-detailed'. Enclose any visible text in double quotes (\"...\") with font style and exact surface placement.",
         "Describe this image as a direct Krea 2 generation prompt following this exact order: (1) core subject, appearance, expression, and physical action; (2) clothing and concrete tactile materials (fabric weave, brushed metal, weathered leather, skin texture); (3) setting, spatial layout, and physical contact anchors rather than bare crop labels; (4) light sources, direction, shadows, and atmospheric haze; (5) camera angle, lens focal length, and depth of field; (6) artistic medium, visual style, and color palette. Keep phrasing strictly positive (no 'no/without' negations), omit quality buzzwords, quote any visible text in double quotes with its surface placement, and output one plain-text paragraph only.\n\nTarget length: 90-145 words in one cohesive plain-text paragraph balancing subject, attire, tactile materials, spatial anchors, lighting, lens framing, and artistic medium.",
         0.7,
         0.8,
@@ -338,7 +338,8 @@
         0.0,
         1.0,
         1.5,
-        false
+        false,
+        ""
       ],
       "color": "#223",
       "bgcolor": "#335"
@@ -831,8 +832,8 @@
         "Gemma-4-12B",
         true,
         "detailed",
-        "You are an expert Krea 2 prompt writer for the Qwen3-VL-4B text encoder. Keep your internal thought channel disciplined and concise: inspect subject action, surface materials, spatial staging, lighting, optics, and exact quoted text without rambling, then emit ONLY the final plain-text prompt. Output ONLY one continuous plain-text paragraph of natural descriptive prose for Krea 2 (Qwen3-VL-4B text encoder). Use zero markdown, zero bullet points, zero headings, and zero preamble such as 'This image shows' or 'Here is your prompt'. Front-load the primary subject, identity, expression, and action in the first sentence, then flow smoothly through attire and tactile surface materials, foreground/midground/background physical contact anchors, lighting direction and quality, camera focal length and depth of field, and artistic medium/color palette. Use strictly positive phrasing\u2014never write 'no blur', 'without glasses', or 'avoid'\u2014and never use empty quality buzzwords like 'masterpiece', '8k', 'best quality', 'photorealistic', or 'ultra-detailed'. Enclose any visible text in double quotes (\"...\") with font style and exact surface placement.",
-        "Perform a concise visual verification in your thought channel, then write ONLY the single Krea 2 prose paragraph. Describe this image as a direct Krea 2 generation prompt following this exact order: (1) core subject, appearance, expression, and physical action; (2) clothing and concrete tactile materials (fabric weave, brushed metal, weathered leather, skin texture); (3) setting, spatial layout, and physical contact anchors rather than bare crop labels; (4) light sources, direction, shadows, and atmospheric haze; (5) camera angle, lens focal length, and depth of field; (6) artistic medium, visual style, and color palette. Keep phrasing strictly positive (no 'no/without' negations), omit quality buzzwords, quote any visible text in double quotes with its surface placement, and output one plain-text paragraph only.\n\nTarget length: 150-220 words in one richly descriptive plain-text paragraph covering foreground, midground, and background staging, fine textures, exact lighting interplay, camera optics, and atmosphere\u2014strictly staying well below 512 tokens.",
+        "You are an expert Krea 2 prompt writer for the Qwen3-VL-4B text encoder. Keep your internal thought channel disciplined and concise: inspect subject action, surface materials, spatial staging, lighting, optics, and exact quoted text without rambling, then emit ONLY the final plain-text prompt. Output ONLY one continuous plain-text paragraph of natural descriptive prose for Krea 2 (Qwen3-VL-4B text encoder). Use zero markdown, zero bullet points, zero headings, and zero preamble such as 'This image shows' or 'Here is your prompt'. Front-load the primary subject, identity, expression, and action in the first sentence, then flow smoothly through attire and tactile surface materials, foreground/midground/background physical contact anchors, lighting direction and quality, camera focal length and depth of field, and artistic medium/color palette. Use strictly positive phrasing—never write 'no blur', 'without glasses', or 'avoid'—and never use empty quality buzzwords like 'masterpiece', '8k', 'best quality', 'photorealistic', or 'ultra-detailed'. Enclose any visible text in double quotes (\"...\") with font style and exact surface placement.",
+        "Perform a concise visual verification in your thought channel, then write ONLY the single Krea 2 prose paragraph. Describe this image as a direct Krea 2 generation prompt following this exact order: (1) core subject, appearance, expression, and physical action; (2) clothing and concrete tactile materials (fabric weave, brushed metal, weathered leather, skin texture); (3) setting, spatial layout, and physical contact anchors rather than bare crop labels; (4) light sources, direction, shadows, and atmospheric haze; (5) camera angle, lens focal length, and depth of field; (6) artistic medium, visual style, and color palette. Keep phrasing strictly positive (no 'no/without' negations), omit quality buzzwords, quote any visible text in double quotes with its surface placement, and output one plain-text paragraph only.\n\nTarget length: 150-220 words in one richly descriptive plain-text paragraph covering foreground, midground, and background staging, fine textures, exact lighting interplay, camera optics, and atmosphere—strictly staying well below 512 tokens.",
         1.0,
         0.95,
         64,
@@ -988,7 +989,8 @@
         -1.0,
         1.05,
         0.0,
-        false
+        false,
+        ""
       ],
       "color": "#223",
       "bgcolor": "#335"

@@ -941,7 +941,8 @@
         -1.0,
         -1.0,
         -1.0,
-        false
+        false,
+        ""
       ],
       "widgets_values_named": {
         "model": "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",
@@ -973,7 +974,8 @@
         "min_p": -1.0,
         "repeat_penalty": -1.0,
         "presence_penalty": -1.0,
-        "verbose_cli": false
+        "verbose_cli": false,
+        "json_schema": ""
       },
       "color": "#223",
       "bgcolor": "#335"
@@ -1592,7 +1594,9 @@
         "",
         "",
         -1,
-        4096
+        4096,
+        7.0,
+        "single_session_per_image"
       ],
       "widgets_values_named": {
         "model": "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",
@@ -1921,7 +1925,9 @@
         "",
         -1,
         4096,
-        true
+        true,
+        true,
+        ""
       ],
       "widgets_values_named": {
         "upscale_by": 2.0,
@@ -1944,7 +1950,8 @@
         "vlm_mmproj_override": "",
         "gpu_layers": -1,
         "context_size": 4096,
-        "use_latent_mask": true
+        "use_latent_mask": true,
+        "alpha_aware": true
       },
       "color": "#233",
       "bgcolor": "#355"

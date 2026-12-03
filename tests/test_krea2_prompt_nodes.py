@@ -648,6 +648,311 @@ class Krea2PromptDirectorTests(unittest.TestCase):
         offsets = wildcard_nodes.index_yaml_byte_offsets(str(bom_yaml))
         self.assertIn("root_group/sub_pool", offsets)
 
+    def test_h23_load_universe_bundle_sibling_outfits_and_extra_files(self):
+        univ = self.wc_root / "Collection" / "Universes" / "MultiBranch"
+        (univ / "BranchA").mkdir(parents=True, exist_ok=True)
+        (univ / "BranchB").mkdir(parents=True, exist_ok=True)
+        (univ / "BranchC").mkdir(parents=True, exist_ok=True)
+
+        (univ / "BranchA" / "character-female.txt").write_text("Heroine A\n", encoding="utf-8")
+        (univ / "BranchA" / "outfit-female.txt").write_text("wearing crimson cloak A\n", encoding="utf-8")
+        (univ / "BranchB" / "character-female.txt").write_text("Heroine B\n", encoding="utf-8")
+        (univ / "BranchB" / "outfit-female.txt").write_text("wearing azure gown B\n", encoding="utf-8")
+        (univ / "BranchC" / "character-female.txt").write_text("Heroine C\n", encoding="utf-8")
+        (univ / "BranchC" / "outfit.txt").write_text("general tunic\n", encoding="utf-8")
+        (univ / "BranchC" / "mixed-outfit.txt").write_text("unisex cloak\n", encoding="utf-8")
+        (univ / "BranchC" / "creature.txt").write_text("winged griffin\n", encoding="utf-8")
+        (univ / "BranchC" / "vehicle.txt").write_text("sky airship\n", encoding="utf-8")
+
+        bundle = krea2_compiler.load_universe_bundle(univ)
+        by_desc = {c["description"]: c for c in bundle["characters"]}
+        self.assertEqual(by_desc["Heroine A"]["canonical_outfits"], ["crimson cloak A"])
+        self.assertEqual(by_desc["Heroine B"]["canonical_outfits"], ["azure gown B"])
+        self.assertEqual(by_desc["Heroine C"]["canonical_outfits"], [])
+        self.assertIn("general tunic", bundle["outfits"])
+        self.assertIn("unisex cloak", bundle["outfit_pools"]["Mixed-Outfit"])
+        self.assertIn("winged griffin", bundle["creatures"])
+        self.assertIn("sky airship", bundle["vehicles"])
+
+    def test_h24_occlusion_nude_adjective_false_triggers_and_multi_zone(self):
+        for outfit in ("nude heels", "nude lace dress", "nude stockings and trench coat"):
+            self.assertFalse(krea2_compiler.is_nude_outfit(outfit))
+            rep = krea2_compiler.analyze_outfit_occlusion(outfit)
+            self.assertFalse(rep.is_nude, f"{outfit} must not set is_nude=True")
+            slot = krea2_compiler.CharacterSlotData(character_desc="Elena", outfit_desc=outfit)
+            self.assertIn(f"wearing {outfit}", slot.format_character_block())
+
+        for explicit_nude in ("nude, completely unclothed", "completely nude", "nude body"):
+            self.assertTrue(krea2_compiler.is_nude_outfit(explicit_nude))
+            self.assertTrue(krea2_compiler.analyze_outfit_occlusion(explicit_nude).is_nude)
+
+        for non_sheer in ("wet raincoat", "tactical mesh armor", "tunic with leather strips", "unbuttoned coat"):
+            rep = krea2_compiler.analyze_outfit_occlusion(non_sheer)
+            self.assertFalse(
+                rep.allowed_zones["NIPPLES_AREOLAS"],
+                f"Expected NIPPLES_AREOLAS blocked for {non_sheer!r}",
+            )
+            self.assertFalse(krea2_compiler._SHEER_OR_TORN_RE.search(non_sheer))
+        self.assertFalse(krea2_compiler._SHEER_OR_TORN_RE.search("leather strips"))
+        self.assertFalse(krea2_compiler._NIPPLE_EXPOSED_RE.search("leather strips"))
+
+        zones = krea2_compiler.classify_all_anatomy_zones("flat sculpted waist and long dancer legs")
+        self.assertEqual(zones, ["WAIST_MIDRIFF", "LEGS_THIGHS"])
+        crop_trousers = krea2_compiler.analyze_outfit_occlusion("crop top and baggy cargo pants")
+        self.assertTrue(crop_trousers.allowed_zones["WAIST_MIDRIFF"])
+        self.assertFalse(crop_trousers.allowed_zones["LEGS_THIGHS"])
+        filtered = krea2_compiler.filter_anatomy_text_by_occlusion(
+            "flat sculpted waist and long dancer legs, warm olive skin",
+            crop_trousers,
+            gender="Female",
+        )
+        self.assertEqual(filtered, "warm olive skin")
+
+    def test_m28_parens_safe_dedup_compact_env_and_mode_label(self):
+        deduped = krea2_compiler._deduplicate_comma_clauses(
+            "(warm light, soft shadows), blue sky, (warm light, soft shadows)"
+        )
+        self.assertEqual(deduped, "(warm light, soft shadows), blue sky")
+
+        c1 = krea2_compiler.CharacterSlotData(slot_role="Primary", gender="Female", character_desc="Zia")
+        c3 = krea2_compiler.CharacterSlotData(slot_role="Tertiary", gender="Male", character_desc="Mendoza")
+        stage = krea2_compiler.SceneStageData(environment_desc="(golden temple, ancient ruins), dense jungle")
+        prompt_compact, stats_solo = krea2_compiler.assemble_krea2_structured_prompt(
+            char1=None,
+            char2=None,
+            char3=c3,
+            stage=stage,
+            policy="compact (Solo Focus / Condensed Environment)",
+        )
+        self.assertIn("(golden temple, ancient ruins)", prompt_compact)
+        self.assertEqual(stats_solo["mode"], "Solo")
+
+        _, stats_duo = krea2_compiler.assemble_krea2_structured_prompt(
+            char1=c1,
+            char2=None,
+            char3=c3,
+            stage=stage,
+        )
+        self.assertEqual(stats_duo["mode"], "Duo / Interaction")
+
+    def test_m24_free_mode_none_and_fixed_mode_verbatim_with_detailer_cache(self):
+        with mock.patch.object(
+            wildcard_nodes, "discover_default_wildcard_dirs", return_value=[str(self.wc_root)]
+        ):
+            wildcard_nodes.WILDCARD_INDEX.ensure_loaded(force_refresh=True)
+            slot, _, _ = wildcard_nodes._resolve_character_unit(
+                slot_role="Primary",
+                context=None,
+                character_source="Wildcard Selector / Category Pool",
+                gender_filter="Female",
+                character_wildcard=wildcard_nodes.RANDOM_POOL_OPTION,
+                custom_character_text="Zia",
+                outfit_link_mode="Free (All Outfit Wildcards across Folders)",
+                outfit_wildcard=wildcard_nodes.NONE_OPTION,
+                custom_outfit_text="",
+                enable_anatomy=False,
+                auto_filter_anatomy_by_outfit=True,
+                anatomy_wildcard=wildcard_nodes.NONE_OPTION,
+                custom_anatomy_text="",
+                individual_action_wildcard=wildcard_nodes.NONE_OPTION,
+                custom_action_text="",
+                seed=1,
+            )
+            self.assertEqual(slot.outfit_desc, "")
+
+            director = wildcard_nodes.ZiggartKrea2MasterPromptDirector()
+            compiled, pop, c1_det, c2_det, _ = director.direct_prompt(
+                source_mode="Universe (Collection/Universes)",
+                universe_selection="Aladdin",
+                cast_mode="Solo (1 Character)",
+                mode="populate",
+                seed=12,
+                unique_id="dir_node_1",
+            )
+            self.assertTrue(c1_det)
+
+            fixed_c, fixed_p, fixed_c1, fixed_c2, _ = director.direct_prompt(
+                populated_text=compiled,
+                mode="fixed",
+                seed=99,
+                unique_id="dir_node_1",
+            )
+            self.assertEqual(fixed_c, compiled)
+            self.assertEqual(fixed_p, compiled)
+            self.assertEqual(fixed_c1, c1_det)
+            self.assertEqual(fixed_c2, c2_det)
+
+            verbatim = "Keep {a|b} and __Style__ verbatim"
+            v_out, v_pop, _, _, _ = director.direct_prompt(
+                populated_text=verbatim,
+                mode="fixed",
+                seed=1,
+                unique_id="dir_node_2",
+            )
+            self.assertEqual(v_out, verbatim)
+            self.assertEqual(v_pop, verbatim)
+
+    def test_m25_token_inspector_single_tag_anchor_comma_and_locks(self):
+        inspector = wildcard_nodes.ZiggartPromptTokenInspectorAndCompressor()
+        single_tag_prompt = "1girl, (masterpiece:1.2), blue dress, blue dress, misty forest"
+        opt_single, _, _, _ = inspector.inspect_and_compress(
+            prompt_text=single_tag_prompt,
+            target_token_budget=220,
+            compression_mode="deduplicate_only",
+        )
+        self.assertEqual(opt_single, "1girl, (masterpiece:1.2), blue dress, misty forest.")
+
+        scoped_prompt = (
+            "1 woman, (Render Style: anime) (ZIA, slender girl) (wearing white tunic) "
+            "(very extremely detailed glowing sun medallion) (in misty golden temple)."
+        )
+        opt_scoped, _, _, _ = inspector.inspect_and_compress(
+            prompt_text=scoped_prompt,
+            target_token_budget=30,
+            compression_mode="smart_compact",
+            preserve_character_locks=True,
+        )
+        self.assertTrue(opt_scoped.startswith("1 woman, "))
+        self.assertNotIn(" .", opt_scoped)
+        self.assertIn("(ZIA, slender girl)", opt_scoped)
+        self.assertIn("(wearing white tunic)", opt_scoped)
+
+    def test_m26_regional_composer_zero_base_clamped_range_and_unweighted_mask(self):
+        import torch
+
+        mock_clip = mock.MagicMock()
+        mock_clip.tokenize.side_effect = lambda text: [text]
+        mock_clip.encode_from_tokens.side_effect = lambda toks, return_pooled=True: (
+            torch.ones((1, 8, 64)),
+            torch.ones((1, 64)),
+        )
+        reg_node = wildcard_nodes.ZiggartRegionalConditioningComposer()
+
+        # base_prompt_strength=0.0 with active entries + normalize_overlap=True keeps bg conditioning
+        cond_bg0, _, _, _ = reg_node.compose_regional_conditioning(
+            clip=mock_clip,
+            base_scene_prompt="golden temple",
+            char_1_prompt="Zia",
+            char_2_prompt="Mendoza",
+            base_prompt_strength=0.0,
+            normalize_overlap=True,
+        )
+        self.assertEqual(len(cond_bg0), 3)
+
+        # Clamped timestep range when start > end
+        cond_clamped, _, _, sum_clamped = reg_node.compose_regional_conditioning(
+            clip=mock_clip,
+            base_scene_prompt="golden temple",
+            char_1_prompt="Zia",
+            regional_start_percent=0.8,
+            regional_end_percent=0.5,
+        )
+        sc = json.loads(sum_clamped)
+        self.assertEqual(sc["timestep_range"], [0.8, 0.8])
+        self.assertAlmostEqual(cond_clamped[-1][1]["start_percent"], 0.8)
+        self.assertAlmostEqual(cond_clamped[-1][1]["end_percent"], 1.0)
+
+        # normalize_overlap=False does not square w_val
+        layout_w = {
+            "preset_name": "Custom",
+            "canvas_width": 64,
+            "canvas_height": 64,
+            "regions": [{"x1": 0.0, "y1": 0.0, "x2": 1.0, "y2": 1.0, "weight": 0.5, "label": "R1"}],
+        }
+        cond_no_norm, _, _, sum_no_norm = reg_node.compose_regional_conditioning(
+            clip=mock_clip,
+            base_scene_prompt="temple",
+            char_1_prompt="Zia",
+            spatial_layout=layout_w,
+            region_strength=1.0,
+            normalize_overlap=False,
+        )
+        snn = json.loads(sum_no_norm)
+        self.assertAlmostEqual(snn["regions"][0]["mask_peak"], 1.0, places=2)
+        self.assertAlmostEqual(snn["regions"][0]["effective_strength"], 0.5, places=3)
+        self.assertAlmostEqual(cond_no_norm[-1][1]["mask_strength"], 0.5, places=3)
+
+    def test_m27_spatial_clamp_1ch_nan_lower_body_override_and_sfw_only(self):
+        import torch
+
+        designer = wildcard_nodes.ZiggartSpatialLayoutDesigner()
+        bg_1ch_nan = torch.full((1, 32, 32, 1), float("nan"))
+        layout, bboxes, preview, _ = designer.design_layout(
+            canvas_width=64,
+            canvas_height=64,
+            active_regions=1,
+            r1_x1=0.98,
+            r1_y1=0.98,
+            r1_x2=1.0,
+            r1_y2=1.0,
+            background_reference_image=bg_1ch_nan,
+        )
+        self.assertEqual(preview.shape, (1, 64, 64, 3))
+        self.assertTrue(torch.isfinite(preview).all())
+        self.assertLessEqual(bboxes[0][2], 64)
+        self.assertLessEqual(bboxes[0][3], 64)
+
+        with mock.patch.object(
+            wildcard_nodes, "discover_default_wildcard_dirs", return_value=[str(self.wc_root)]
+        ):
+            wildcard_nodes.WILDCARD_INDEX.ensure_loaded(force_refresh=True)
+            creator = wildcard_nodes.ZiggartAnatomyCharacterCreator()
+
+            # Free mode with naked custom outfit omits "wearing "
+            _, full_naked, _, body_naked, _ = creator.create_anatomy_character(
+                gender="Female",
+                outfit_mode="Free (Outfit Wildcard)",
+                custom_outfit_text="naked",
+                seed=3,
+            )
+            self.assertNotIn("wearing naked", full_naked)
+            self.assertNotIn("wearing naked", body_naked)
+
+            # Lower Body slot (no head/profile parts) passed to CharacterUnitBuilder with heavy armor filters occluded lower-body anatomy
+            lb_slot, _, _, _, _ = creator.create_anatomy_character(
+                gender="Female",
+                view_visibility_preset="Lower Body & Legs Focus",
+                skin_complexion="[None]",
+                skin_texture_finish="[None]",
+                seed=5,
+            )
+            self.assertEqual(lb_slot.anatomy_desc, "")
+            self.assertIn("dancer legs", lb_slot.character_desc)
+
+            unit_builder = wildcard_nodes.ZiggartCharacterUnitBuilder()
+            dressed_slot, dressed_block, _ = unit_builder.build_character(
+                outfit_link_mode="Free (All Outfit Wildcards across Folders)",
+                outfit_wildcard="__ziggart/Outfits/woman-armors__",
+                auto_filter_anatomy_by_outfit=True,
+                custom_char_slot_override=lb_slot,
+                seed=5,
+            )
+            self.assertNotIn("dancer legs", dressed_slot.character_desc)
+            self.assertNotIn("dancer legs", dressed_block)
+
+            # SFW Only blocks Nude mode and nipples/intimate sections
+            ctx_sfw = {
+                "name": "SFW",
+                "bundle": None,
+                "mood_filter": "SFW Only (Exclude NSFW / Erotic / Intimate)",
+                "keyword_filter": "",
+                "exclude_full_prompts": True,
+                "seed": 5,
+                "custom_wildcards_dir": "",
+            }
+            sfw_slot, _, _ = unit_builder.build_character(
+                character_source="Wildcard Selector / Category Pool",
+                custom_character_text="Elena",
+                outfit_link_mode="Nude / Unclothed (All Anatomy Visible)",
+                enable_anatomy=True,
+                custom_anatomy_text="emerald eyes, perky rose-pink nipples, delicate vulva",
+                context=ctx_sfw,
+                seed=5,
+            )
+            self.assertNotIn("unclothed", sfw_slot.outfit_desc)
+            self.assertNotIn("nipples", sfw_slot.anatomy_desc)
+            self.assertNotIn("vulva", sfw_slot.anatomy_desc)
+
 
 if __name__ == "__main__":
     unittest.main()

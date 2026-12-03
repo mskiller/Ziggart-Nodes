@@ -365,12 +365,12 @@ class VisionImprovementsAndHardeningTests(unittest.TestCase):
     # ------------------------------------------------------------------
 
     def test_merged_init_and_all_workflows_schema_valid(self):
-        self.assertEqual(len(pkg.NODE_CLASS_MAPPINGS), 67)
+        self.assertEqual(len(pkg.NODE_CLASS_MAPPINGS), 71)
         self.assertEqual(set(pkg.NODE_CLASS_MAPPINGS.keys()), set(pkg.NODE_DISPLAY_NAME_MAPPINGS.keys()))
 
         wf_dir = ROOT / "example_workflows"
         wf_files = sorted(wf_dir.glob("*.json"))
-        self.assertEqual(len(wf_files), 20)
+        self.assertEqual(len(wf_files), 23)
 
         seen_types = set()
         widget_types = {"INT", "FLOAT", "STRING", "BOOLEAN"}
@@ -407,7 +407,7 @@ class VisionImprovementsAndHardeningTests(unittest.TestCase):
                     for k, spec in (it.get(sec) or {}).items():
                         t0 = spec[0] if isinstance(spec, (tuple, list)) and spec else None
                         cfg = spec[1] if isinstance(spec, (tuple, list)) and len(spec) > 1 and isinstance(spec[1], dict) else {}
-                        if isinstance(t0, (list, tuple)) or (isinstance(t0, str) and t0 in widget_types):
+                        if (isinstance(t0, (list, tuple)) or (isinstance(t0, str) and t0 in widget_types)) and not (sec == "optional" and cfg.get("forceInput")):
                             expected.append((k, t0, cfg))
                             if k in ("seed", "noise_seed"):
                                 expected.append(("control_after_generate", ["fixed", "increment", "decrement", "randomize"], {}))
@@ -648,6 +648,41 @@ class VisionImprovementsAndHardeningTests(unittest.TestCase):
             mgr.unload()
             self.assertFalse(mgr.is_loaded())
             fake_proc.terminate.assert_called_once()
+
+    def test_m14_safe_extract_zip_blocks_escape_and_restores_posix_mode(self):
+        import os
+        import stat
+        import zipfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            zip_path = root / "bundle.zip"
+            dest_dir = root / "extracted"
+
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                info = zipfile.ZipInfo("bin/llama-server")
+                info.external_attr = (stat.S_IFREG | 0o755) << 16
+                zf.writestr(info, b"#!/bin/sh\necho ok\n")
+
+                sym_info = zipfile.ZipInfo("bin/evil_link")
+                sym_info.external_attr = (stat.S_IFLNK | 0o777) << 16
+                zf.writestr(sym_info, b"../../outside.txt")
+
+            with self.assertRaises(embedded_model.EmbeddedLlamaError):
+                embedded_model._safe_extract_zip(zip_path, dest_dir)
+
+            # Valid executable entry with POSIX mode bits
+            zip_ok = root / "ok.zip"
+            dest_ok = root / "ok_out"
+            with zipfile.ZipFile(zip_ok, "w") as zf:
+                info = zipfile.ZipInfo("llama-server")
+                info.external_attr = (stat.S_IFREG | 0o755) << 16
+                zf.writestr(info, b"binary")
+
+            with mock.patch.object(embedded_model.os, "name", "posix"), \
+                 mock.patch.object(embedded_model.os, "chmod") as m_chmod:
+                embedded_model._safe_extract_zip(zip_ok, dest_ok)
+                m_chmod.assert_called_once_with(dest_ok.resolve() / "llama-server", 0o755)
 
 
 if __name__ == "__main__":

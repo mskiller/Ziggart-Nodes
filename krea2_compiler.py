@@ -108,37 +108,54 @@ ANATOMY_ZONES = (
 
 # Keywords indicating the outfit is completely nude or absent
 _NUDE_OUTFIT_RE = re.compile(
-    r"\b(?:nude|naked|unclothed|bare\s+body|fully\s+naked|completely\s+nude|nothing\s+at\s+all|sky-clad|au\s+naturel|birthday\s+suit)\b",
+    r"\b(?:nude|naked|unclothed|bare\s+body|nude\s+body|fully\s+naked|completely\s+nude|completely\s+unclothed|nothing\s+at\s+all|sky-clad|au\s+naturel|birthday\s+suit)\b",
+    re.I,
+)
+_EXPLICIT_NUDE_RE = re.compile(
+    r"\b(?:naked|unclothed|bare\s+body|nude\s+body|fully\s+naked|completely\s+nude|completely\s+unclothed|nothing\s+at\s+all|sky-clad|au\s+naturel|birthday\s+suit)\b",
+    re.I,
+)
+_FOOTWEAR_ACCESSORY_RE = re.compile(
+    r"\b(?:heels|high\s+heels|stilettos|pumps|flats|loafers|slippers|sandals|stockings|pantyhose|tights|socks|gloves|belt|scarf|hat|beret|cap|choker|necklace|bracelet|earrings|jewelry|lipstick|makeup|nail\s+polish|lingerie|lace|bodysuit|swimwear|bikini|bra|panties|cape|cloak|veil|ribbon|harness|corset)\b",
     re.I,
 )
 
-# Keywords indicating sheer / see-through / wet / torn fabrics that reveal underlying anatomy
+# Keywords indicating sheer / see-through / wet-thin / torn fabrics that reveal underlying anatomy
 _SHEER_OR_TORN_RE = re.compile(
-    r"\b(?:sheer|see-through|see\s+through|transparent|translucent|gossamer|mesh|fishnet|unlined\s+lace|wet|soaked|clinging|torn|shredded|ripped|battle-damaged|battle\s+damaged|tattered|strips)\b",
+    r"\b(?:sheer|see-through|see\s+through|transparent|translucent|gossamer|"
+    r"(?<!tactical\s)(?<!ballistic\s)(?<!chain\s)(?<!wire\s)mesh(?!\s+(?:armor|vest|plate|padding|panel|helmet|boot|glove|gear|rig))|"
+    r"fishnet|unlined\s+lace|"
+    r"(?:wet|soaked)\s+(?:white\s+)?(?:t-shirt|tee|shirt|blouse|top|dress|gown|silk|cotton|linen|chiffon|gauze|fabric|muslin|lace|sheer)|"
+    r"torn|shredded|ripped|battle-damaged|battle\s+damaged|tattered|"
+    r"(?:torn|shredded|ripped)\s+(?:into\s+)?strips)\b",
     re.I,
 )
 
 # Keywords covering the upper torso / chest completely (blocking breast contour & cleavage unless modified)
 _HEAVY_CHEST_COVER_RE = re.compile(
-    r"\b(?:full\s+plate|plate\s+armor|breastplate|cuirass|hauberk|chainmail\s+hauberk|heavy\s+coat|winter\s+coat|parka|trench\s+coat|cloak|cape\s+fastened|hoodie|sweater|turtleneck|spacesuit|power\s+armor|mech\s+suit|hazmat|padded\s+armor|gambeson|tunic|doublet|habit|cassock|robe|robes|kimono|combat\s+suit|tactical\s+vest)\b",
+    r"\b(?:full\s+plate|plate\s+armor|tactical\s+(?:mesh\s+)?armor|mesh\s+armor|body\s+armor|breastplate|cuirass|hauberk|chainmail\s+hauberk|heavy\s+coat|winter\s+coat|parka|trench\s+coat|raincoat|overcoat|cloak|cape\s+fastened|hoodie|sweater|turtleneck|spacesuit|power\s+armor|mech\s+suit|hazmat|padded\s+armor|gambeson|tunic|doublet|habit|cassock|robe|robes|kimono|combat\s+suit|tactical\s+vest)\b",
     re.I,
 )
 
 # Modifiers that explicitly reveal or emphasize breast contour / cleavage even with an upper garment
 _CHEST_REVEAL_RE = re.compile(
-    r"\b(?:cleavage|plunging|low-cut|low\s+cut|deep\s+v|open-chest|open\s+over\s+the\s+chest|open\s+shirt|open\s+front|bikini|micro-bikini|microbikini|bra|bralette|corset|bustier|lingerie|bodysuit|monokini|swimsuit|leotard|skin-tight|skintight|form-fitting|latex|pvc|spandex|underboob|sideboob|pasties|strapless|tube\s+top|halter\s+top|crop\s+top)\b",
+    r"\b(?:cleavage|plunging|low-cut|low\s+cut|deep\s+v|open-chest|open\s+over\s+the\s+chest|open\s+shirt|open\s+front|bikini|micro-bikini|microbikini|bra|bralette|corset|bustier|lingerie|bodysuit|monokini|swimsuit|leotard|skin-tight|skintight|form-fitting|clinging|latex|pvc|spandex|underboob|sideboob|pasties|strapless|tube\s+top|halter\s+top|crop\s+top)\b",
     re.I,
 )
 
 # Any upper garment that covers the nipples unless sheer/topless/cupless
 _UPPER_GARMENT_RE = re.compile(
-    r"\b(?:shirt|blouse|tunic|top|dress|gown|robe|robes|armor|breastplate|cuirass|hauberk|jacket|coat|vest|doublet|sweater|hoodie|bodysuit|leotard|swimsuit|monokini|bikini|bra|bralette|corset|bustier|kimono|uniform|suit|jumpsuit|pasties|tape)\b",
+    r"\b(?:shirt|blouse|tunic|top|dress|gown|robe|robes|armor|breastplate|cuirass|hauberk|jacket|coat|raincoat|overcoat|vest|doublet|sweater|hoodie|bodysuit|leotard|swimsuit|monokini|bikini|bra|bralette|corset|bustier|kimono|uniform|suit|jumpsuit|pasties|tape)\b",
     re.I,
 )
 
 # Explicit nipple exposure keywords
 _NIPPLE_EXPOSED_RE = re.compile(
-    r"\b(?:topless|bare\s+breasts|bare\s+chest|exposed\s+breasts?|exposed\s+chest|exposed\s+nipples?|open-cup|cupless|sheer|see-through|see\s+through|transparent|translucent|wet|soaked|clinging|torn|shredded|ripped|pulling\s+aside|unbuttoned)\b",
+    r"\b(?:topless|bare\s+breasts|bare\s+chest|exposed\s+breasts?|exposed\s+chest|exposed\s+nipples?|open-cup|cupless|sheer|see-through|see\s+through|transparent|translucent|"
+    r"(?:wet|soaked)\s+(?:white\s+)?(?:t-shirt|tee|shirt|blouse|top|silk|cotton|chiffon|gauze|sheer)|"
+    r"(?:torn|shredded|ripped)\s+(?:open|bodice|top|bra|shirt|front)|"
+    r"pulling\s+aside|"
+    r"unbuttoned\s+(?:shirt|blouse|top)\s+(?:with\s+no\s+bra|completely|to\s+the\s+navel|exposing\s+breasts?))\b",
     re.I,
 )
 
@@ -147,7 +164,7 @@ _PASTIES_ONLY_RE = re.compile(r"\b(?:pasties|nipple\s+tape|x-shaped\s+tape)\b", 
 
 # Midriff / Waist coverage vs exposure
 _MIDRIFF_COVER_RE = re.compile(
-    r"\b(?:dress|gown|robe|robes|tunic|doublet|vest|jacket|hauberk|armor|breastplate|cuirass|coat|jumpsuit|bodysuit|leotard|one-piece|monokini|overalls|suit|sweater|shirt|blouse|hoodie|corset|kimono|uniform)\b",
+    r"\b(?:dress|gown|robe|robes|tunic|doublet|vest|jacket|hauberk|armor|breastplate|cuirass|coat|raincoat|overcoat|jumpsuit|bodysuit|leotard|one-piece|monokini|overalls|suit|sweater|shirt|blouse|hoodie|corset|kimono|uniform)\b",
     re.I,
 )
 _MIDRIFF_REVEAL_RE = re.compile(
@@ -157,7 +174,7 @@ _MIDRIFF_REVEAL_RE = re.compile(
 
 # Back / Spine coverage vs exposure
 _BACK_COVER_RE = re.compile(
-    r"\b(?:full\s+plate|plate\s+armor|cuirass|breastplate|hauberk|heavy\s+coat|winter\s+coat|parka|trench\s+coat|cloak|cape|hoodie|sweater|turtleneck|tunic|jacket|shirt|blouse|dress|gown|robe|robes|jumpsuit|spacesuit|power\s+armor|mech\s+suit|uniform|suit)\b",
+    r"\b(?:full\s+plate|plate\s+armor|tactical\s+(?:mesh\s+)?armor|mesh\s+armor|body\s+armor|cuirass|breastplate|hauberk|heavy\s+coat|winter\s+coat|parka|trench\s+coat|raincoat|overcoat|cloak|cape|hoodie|sweater|turtleneck|tunic|jacket|shirt|blouse|dress|gown|robe|robes|jumpsuit|spacesuit|power\s+armor|mech\s+suit|uniform|suit)\b",
     re.I,
 )
 _BACK_REVEAL_RE = re.compile(
@@ -167,7 +184,7 @@ _BACK_REVEAL_RE = re.compile(
 
 # Arms / Shoulders coverage vs exposure
 _ARMS_COVER_RE = re.compile(
-    r"\b(?:full\s+plate|plate\s+armor|pauldrons|vambraces|long\s+sleeves?|long-sleeved|heavy\s+coat|winter\s+coat|parka|trench\s+coat|cloak|hoodie|sweater|spacesuit|power\s+armor|mech\s+suit|hazmat|jacket|suit|robe|robes)\b",
+    r"\b(?:full\s+plate|plate\s+armor|tactical\s+(?:mesh\s+)?armor|mesh\s+armor|body\s+armor|pauldrons|vambraces|long\s+sleeves?|long-sleeved|heavy\s+coat|winter\s+coat|parka|trench\s+coat|raincoat|overcoat|cloak|hoodie|sweater|spacesuit|power\s+armor|mech\s+suit|hazmat|jacket|suit|robe|robes)\b",
     re.I,
 )
 _ARMS_REVEAL_RE = re.compile(
@@ -177,7 +194,7 @@ _ARMS_REVEAL_RE = re.compile(
 
 # Buttocks / Hips coverage vs exposure
 _GLUTES_HEAVY_COVER_RE = re.compile(
-    r"\b(?:ballgown|long\s+skirt|floor-length|flowing\s+robes?|heavy\s+cloak|long\s+coat|trench\s+coat|travelling\s+cape|mantle|baggy\s+pants|cargo\s+pants|trousers|pants|jeans|plate\s+armor|tassets|greaves|riding\s+boots|high\s+leather\s+boots)\b",
+    r"\b(?:ballgown|long\s+skirt|floor-length|flowing\s+robes?|heavy\s+cloak|long\s+coat|trench\s+coat|raincoat|overcoat|travelling\s+cape|mantle|baggy\s+pants|cargo\s+pants|trousers|pants|jeans|plate\s+armor|tassets|greaves|riding\s+boots|high\s+leather\s+boots)\b",
     re.I,
 )
 _GLUTES_REVEAL_RE = re.compile(
@@ -227,13 +244,34 @@ class OutfitOcclusionReport:
     reason_summary: str
 
 
+def is_nude_outfit(text: str) -> bool:
+    """
+    Returns True when `text` describes an unclothed/nude state rather than a skin-toned
+    garment/accessory (e.g., 'nude heels', 'nude lace dress').
+    """
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return False
+    if _EXPLICIT_NUDE_RE.search(cleaned):
+        return True
+    if _NUDE_OUTFIT_RE.search(cleaned):
+        has_garment = bool(
+            _UPPER_GARMENT_RE.search(cleaned)
+            or _LOWER_GARMENT_RE.search(cleaned)
+            or _FEET_COVER_RE.search(cleaned)
+            or _FOOTWEAR_ACCESSORY_RE.search(cleaned)
+        )
+        return not has_garment
+    return False
+
+
 def analyze_outfit_occlusion(outfit_text: str, outfit_wildcard_key: str = "") -> OutfitOcclusionReport:
     """
     Deterministically analyzes `outfit_text` (and optional `outfit_wildcard_key`) to determine
     which of the 9 anatomical zones are visible vs covered.
     """
     combined = f"{outfit_wildcard_key} {outfit_text}".strip()
-    if not combined or _NUDE_OUTFIT_RE.search(combined):
+    if not combined or is_nude_outfit(combined):
         allowed = {z: True for z in ANATOMY_ZONES}
         return OutfitOcclusionReport(
             outfit_text=outfit_text,
@@ -337,16 +375,22 @@ _ZONE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
+def classify_all_anatomy_zones(wildcard_key_or_text: str) -> list[str]:
+    """
+    Maps an anatomy wildcard key or anatomical text fragment to all matching occludable
+    body zones (out of the 9 zones), preserving `_ZONE_PATTERNS` priority order.
+    """
+    text = wildcard_key_or_text or ""
+    return [zone_name for zone_name, pat in _ZONE_PATTERNS if pat.search(text)]
+
+
 def classify_anatomy_wildcard_zone(wildcard_key_or_text: str) -> str | None:
     """
     Maps an anatomy wildcard key or anatomical text fragment to one of the 9 occludable body zones,
     or None if it is a head/face/hair/skin/build/age trait not occluded by body apparel.
     """
-    text = wildcard_key_or_text or ""
-    for zone_name, pat in _ZONE_PATTERNS:
-        if pat.search(text):
-            return zone_name
-    return None
+    zones = classify_all_anatomy_zones(wildcard_key_or_text)
+    return zones[0] if zones else None
 
 
 # ---------------------------------------------------------------------------
@@ -814,8 +858,8 @@ def filter_anatomy_text_by_occlusion(
             continue
 
         if not occlusion.is_nude:
-            zone = classify_anatomy_wildcard_zone(clause)
-            if zone is not None and not occlusion.allowed_zones.get(zone, True):
+            zones = classify_all_anatomy_zones(clause)
+            if any(not occlusion.allowed_zones.get(z, True) for z in zones):
                 continue
         kept.append(clause)
 
@@ -964,6 +1008,23 @@ def load_universe_bundle(universe_dir: str | Path) -> dict[str, Any]:
                 return []
         return []
 
+    seen_styles: set[str] = set()
+    seen_envs: set[str] = set()
+    seen_poses: set[str] = set()
+    seen_outfits: set[str] = set()
+    seen_creatures: set[str] = set()
+    seen_vehicles: set[str] = set()
+    seen_pools: dict[str, set[str]] = {
+        "Female-Outfit": set(),
+        "Male-Outfit": set(),
+        "Mixed-Outfit": set(),
+    }
+
+    def _add_unique(target: list[str], seen: set[str], value: str) -> None:
+        if value and value not in seen:
+            seen.add(value)
+            target.append(value)
+
     source_json = u_path / "source.json"
     if source_json.is_file():
         try:
@@ -973,14 +1034,13 @@ def load_universe_bundle(universe_dir: str | Path) -> dict[str, Any]:
                 if not isinstance(br, dict):
                     continue
                 st = str(br.get("style", "")).strip()
-                if st and st not in bundle["styles"]:
-                    bundle["styles"].append(st)
+                _add_unique(bundle["styles"], seen_styles, st)
                 for env in br.get("environments", []) or []:
-                    if env and env not in bundle["environments"]:
-                        bundle["environments"].append(env)
+                    if env:
+                        _add_unique(bundle["environments"], seen_envs, env)
                 for pos in br.get("poses", []) or []:
-                    if pos and pos not in bundle["poses"]:
-                        bundle["poses"].append(pos)
+                    if pos:
+                        _add_unique(bundle["poses"], seen_poses, pos)
                 for ch in br.get("characters", []) or []:
                     if not isinstance(ch, dict):
                         continue
@@ -1019,11 +1079,11 @@ def load_universe_bundle(universe_dir: str | Path) -> dict[str, Any]:
                             "canonical_outfits": [outfit] if outfit else [],
                         })
                     if outfit:
-                        if outfit not in bundle["outfits"]:
-                            bundle["outfits"].append(outfit)
+                        _add_unique(bundle["outfits"], seen_outfits, outfit)
                         pool_key = f"{gender}-Outfit" if gender in ("Female", "Male") else "Mixed-Outfit"
-                        if outfit not in bundle["outfit_pools"].setdefault(pool_key, []):
-                            bundle["outfit_pools"][pool_key].append(outfit)
+                        pool_list = bundle["outfit_pools"].setdefault(pool_key, [])
+                        pool_seen = seen_pools.setdefault(pool_key, set())
+                        _add_unique(pool_list, pool_seen, outfit)
         except Exception:
             pass
 
@@ -1036,39 +1096,58 @@ def load_universe_bundle(universe_dir: str | Path) -> dict[str, Any]:
                 continue
             txt_files.append((low, Path(root) / fname))
 
-    # Pass 1: Styles, Environments, Poses, and Outfit pools
+    dir_female_outfits: dict[Path, list[str]] = {}
+    dir_male_outfits: dict[Path, list[str]] = {}
+
+    # Pass 1: Styles, Environments, Poses, Creatures, Vehicles, and Outfit pools
     for low, fp in txt_files:
         lines = _read_lines(fp)
         if not lines:
             continue
         if "style" in low:
             for ln in lines:
-                if ln not in bundle["styles"]:
-                    bundle["styles"].append(ln)
+                _add_unique(bundle["styles"], seen_styles, ln)
         elif "environment" in low:
             for ln in lines:
-                if ln not in bundle["environments"]:
-                    bundle["environments"].append(ln)
+                _add_unique(bundle["environments"], seen_envs, ln)
         elif "pose" in low:
             for ln in lines:
-                if ln not in bundle["poses"]:
-                    bundle["poses"].append(ln)
+                _add_unique(bundle["poses"], seen_poses, ln)
         elif "outfit-female" in low or "female-outfit" in low:
+            dir_list = dir_female_outfits.setdefault(fp.parent, [])
             for ln in lines:
                 c_ln = clean_outfit_prefix(ln)
-                if c_ln and c_ln not in bundle["outfit_pools"]["Female-Outfit"]:
-                    bundle["outfit_pools"]["Female-Outfit"].append(c_ln)
-                if c_ln and c_ln not in bundle["outfits"]:
-                    bundle["outfits"].append(c_ln)
+                if c_ln:
+                    dir_list.append(c_ln)
+                    _add_unique(bundle["outfit_pools"]["Female-Outfit"], seen_pools["Female-Outfit"], c_ln)
+                    _add_unique(bundle["outfits"], seen_outfits, c_ln)
         elif "outfit-male" in low or "male-outfit" in low:
+            dir_list = dir_male_outfits.setdefault(fp.parent, [])
             for ln in lines:
                 c_ln = clean_outfit_prefix(ln)
-                if c_ln and c_ln not in bundle["outfit_pools"]["Male-Outfit"]:
-                    bundle["outfit_pools"]["Male-Outfit"].append(c_ln)
-                if c_ln and c_ln not in bundle["outfits"]:
-                    bundle["outfits"].append(c_ln)
+                if c_ln:
+                    dir_list.append(c_ln)
+                    _add_unique(bundle["outfit_pools"]["Male-Outfit"], seen_pools["Male-Outfit"], c_ln)
+                    _add_unique(bundle["outfits"], seen_outfits, c_ln)
+        elif "mixed-outfit" in low or "outfit-mixed" in low:
+            for ln in lines:
+                c_ln = clean_outfit_prefix(ln)
+                if c_ln:
+                    _add_unique(bundle["outfit_pools"]["Mixed-Outfit"], seen_pools["Mixed-Outfit"], c_ln)
+                    _add_unique(bundle["outfits"], seen_outfits, c_ln)
+        elif low in ("outfit.txt", "outfits.txt") or ("outfit" in low and "character" not in low):
+            for ln in lines:
+                c_ln = clean_outfit_prefix(ln)
+                if c_ln:
+                    _add_unique(bundle["outfits"], seen_outfits, c_ln)
+        elif "creature" in low and "character" not in low:
+            for ln in lines:
+                _add_unique(bundle["creatures"], seen_creatures, ln)
+        elif "vehicle" in low and "character" not in low:
+            for ln in lines:
+                _add_unique(bundle["vehicles"], seen_vehicles, ln)
 
-    # Pass 2: Characters (paired with outfits from Pass 1, deduplicated by gender+description)
+    # Pass 2: Characters (paired with sibling outfit file in fp.parent, deduplicated by gender+description)
     seen_chars: set[tuple[str, str]] = {
         (str(c.get("gender", "")).lower(), str(c.get("description", "")).strip().lower())
         for c in bundle["characters"]
@@ -1078,7 +1157,7 @@ def load_universe_bundle(universe_dir: str | Path) -> dict[str, Any]:
         if not lines:
             continue
         if "character-female" in low or low == "female.txt":
-            f_outfits = bundle["outfit_pools"]["Female-Outfit"]
+            f_outfits = dir_female_outfits.get(fp.parent, [])
             for idx, ln in enumerate(lines):
                 key = ("female", ln.strip().lower())
                 if key in seen_chars:
@@ -1093,7 +1172,7 @@ def load_universe_bundle(universe_dir: str | Path) -> dict[str, Any]:
                     "canonical_outfits": c_out,
                 })
         elif "character-male" in low or low == "male.txt":
-            m_outfits = bundle["outfit_pools"]["Male-Outfit"]
+            m_outfits = dir_male_outfits.get(fp.parent, [])
             for idx, ln in enumerate(lines):
                 key = ("male", ln.strip().lower())
                 if key in seen_chars:
@@ -1196,7 +1275,7 @@ class CharacterSlotData:
         if self.outfit_desc.strip():
             clean_o = clean_outfit_prefix(self.outfit_desc)
             if clean_o:
-                if _NUDE_OUTFIT_RE.search(clean_o):
+                if is_nude_outfit(clean_o):
                     parts.append(clean_o)
                 else:
                     parts.append(f"wearing {clean_o}")
@@ -1222,7 +1301,7 @@ def _deduplicate_comma_clauses(text: str) -> str:
     """Removes duplicate comma-separated clauses case-insensitively while preserving order."""
     if not text:
         return ""
-    clauses = [c.strip() for c in text.split(",") if c.strip()]
+    clauses = _split_clauses_outside_parens(text)
     seen: set[str] = set()
     kept: list[str] = []
     for cl in clauses:
@@ -1455,7 +1534,9 @@ def assemble_krea2_structured_prompt(
         action_str = solo_act or stage_action
 
     if is_compact and env_str:
-        env_str = env_str.split(",")[0].strip()
+        env_clauses = _split_clauses_outside_parens(env_str)
+        if env_clauses:
+            env_str = env_clauses[0].strip()
 
     if env_str and not re.match(r"^(?:in|inside|at|on|amidst|within|under|across|beneath|outside|above|along|through|around|beside)\b", env_str, flags=re.I):
         env_formatted = f"in {env_str}"
@@ -1475,7 +1556,7 @@ def assemble_krea2_structured_prompt(
             if slot.outfit_desc.strip():
                 c_out = clean_outfit_prefix(slot.outfit_desc)
                 if c_out:
-                    prefix_w = "" if _NUDE_OUTFIT_RE.search(c_out) else "wearing "
+                    prefix_w = "" if is_nude_outfit(c_out) else "wearing "
                     target_chunks.append(_wrap_parens(f"{prefix_w}{c_out}"))
         else:
             c_block = slot.format_character_block(encapsulate_subparts=False)
@@ -1582,7 +1663,8 @@ def assemble_krea2_structured_prompt(
         final_prompt += "."
 
     tokens_est = estimate_qwen_tokens(final_prompt)
-    mode_label = "Trio / Ensemble" if has_c3 else ("Duo / Interaction" if has_c2 else "Solo")
+    n_active = len(active_chars)
+    mode_label = "Trio / Ensemble" if n_active >= 3 else ("Duo / Interaction" if n_active == 2 else "Solo")
     stats = {
         "compiler_version": KREA2_COMPILER_VERSION,
         "policy": policy,

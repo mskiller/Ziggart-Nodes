@@ -10,6 +10,7 @@ Hardening, VRAM coordination, 3D/Avatar/Mocap reliability fixes, and packaging u
 - **Structured Output (`json_schema` via `prompt_bundle`) & `v1.11.0` Workflow Compatibility**:
   - `v1.11.1` preserves 100% widget-order compatibility with `v1.11.0` ComfyUI workflows (`verbose_cli` stays the last optional widget on `ZiggartGGUFVisionPrompt` so saved workflow `widgets_values` stay intact).
   - Optional `json_schema` (dict or JSON string) is supported via `prompt_bundle` (`response_format` + automatic `enable_thinking=False`); a dedicated UI widget is deferred to `v1.12.0`.
+  - Text-only `enable_thinking=False` fix: `_invoke_local_completion` syncs `enable_thinking` onto `self._model.chat_handler` when `self._handler is None`, and `backend="auto"` text-only loads for thinking architectures (`qwen35`, `qwen3_5`, `qwen35moe`, `qwen3`, `qwen3moe`, `gemma4`) prefer managed `llama-server` (falling back to `in_process_gguf`) when available so `chat_template_kwargs` honors `enable_thinking=False`.
 - **3D VRM Avatar & Mocap Fixes**:
   - `ZiggartVRMPoseAndMocapStudio.IS_CHANGED` returns `None` outside `"Live Webcam"` / `"FlowHMR"` modes so ComfyUI hashes pose, camera, expression, and VRM inputs accurately.
   - Binary `.vrm` export preserves `ziggart_spring_chains` in glTF `extras`, and VRM reload falls back to parsing `VRMC_springBone` / `VRM.secondaryAnimation` when `extras` is absent.

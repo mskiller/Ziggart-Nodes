@@ -15,11 +15,14 @@ import contextlib
 import gc
 import importlib
 import importlib.util
+import inspect
 import json
 import logging
 import math
 import os
+import struct
 import sys
+import threading
 import types
 from pathlib import Path
 from typing import Any
@@ -75,10 +78,43 @@ VIEW_DIRECTIONS: dict[str, tuple[float, float, float]] = {
 }
 
 logger = logging.getLogger(__name__)
+_TRITON_W8G32_WARNED = False
+_SHIM_LOCK = threading.RLock()
+
+
+def _effective_hf_token(hf_token: str = "") -> str | None:
+    tok = str(hf_token or "").strip()
+    if tok:
+        return tok
+    env_tok = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+    return env_tok.strip() if env_tok and env_tok.strip() else None
+
+
+def _token_kwargs(callable_obj: Any, hf_token: str = "") -> dict[str, Any]:
+    """Return explicit HF token kwargs supported by `callable_obj` when a token is configured."""
+    tok = _effective_hf_token(hf_token)
+    if not tok:
+        return {}
+    try:
+        params = inspect.signature(callable_obj).parameters
+        if "token" in params:
+            return {"token": tok}
+        if "hf_token" in params:
+            return {"hf_token": tok}
+    except (TypeError, ValueError):
+        pass
+    return {}
 
 
 def _empty_cuda_cache() -> None:
     gc.collect()
+    try:
+        import comfy.model_management as mm  # type: ignore[import-not-found]
+
+        if hasattr(mm, "soft_empty_cache"):
+            mm.soft_empty_cache()
+    except Exception:
+        pass
     if torch is not None and torch.cuda.is_available():
         try:
             torch.cuda.empty_cache()
@@ -98,12 +134,41 @@ def get_direct3d_v3_root(variant: str = "int8") -> Path:
     return root
 
 
-def _is_valid_stage_dir(stage_dir: Path) -> bool:
-    return (
-        (stage_dir / "config.json").is_file()
-        and (stage_dir / "model.safetensors").is_file()
-        and (stage_dir / "model.safetensors").stat().st_size > 1024
+def _safetensors_matches_variant(ckpt_path: Path, variant: str) -> bool:
+    """Inspect safetensors header metadata/keys to verify whether checkpoint is `int8` (w8g32) or `fp16`."""
+    try:
+        file_size = ckpt_path.stat().st_size
+        if file_size <= 1024:
+            return False
+        with ckpt_path.open("rb") as f:
+            raw_len = f.read(8)
+            if len(raw_len) < 8:
+                return False
+            (header_len,) = struct.unpack("<Q", raw_len)
+            if header_len == 0 or header_len > min(64 * 1024 * 1024, file_size - 8):
+                return False
+            header = json.loads(f.read(header_len).decode("utf-8"))
+    except Exception:
+        return False
+
+    if not isinstance(header, dict):
+        return False
+    meta = header.get("__metadata__") or {}
+    fmt = meta.get("format", "") if isinstance(meta, dict) else ""
+    is_int8 = (fmt == "direct3d-v3-w8g32") or any(
+        isinstance(k, str) and k.endswith(".q8") for k in header.keys() if k != "__metadata__"
     )
+    want_int8 = str(variant).lower().strip() != "fp16"
+    return is_int8 == want_int8
+
+
+def _is_valid_stage_dir(stage_dir: Path, variant: str | None = None) -> bool:
+    ckpt_path = stage_dir / "model.safetensors"
+    if not ((stage_dir / "config.json").is_file() and ckpt_path.is_file() and ckpt_path.stat().st_size > 1024):
+        return False
+    if variant is not None:
+        return _safetensors_matches_variant(ckpt_path, variant)
+    return True
 
 
 def find_existing_direct3d_v3_dir(variant: str = "int8", stages: tuple[int, ...] = (1024,)) -> Path | None:
@@ -111,7 +176,8 @@ def find_existing_direct3d_v3_dir(variant: str = "int8", stages: tuple[int, ...]
     Locate an existing local Direct3D-V3 directory if already downloaded in Ziggart's cache
     or in a sibling ComfyUI-Direct3D-V3 installation (read-only reuse).
     """
-    candidates: list[Path] = [get_direct3d_v3_root(variant)]
+    clean_var = "fp16" if str(variant).lower().strip() == "fp16" else "int8"
+    candidates: list[Path] = [get_direct3d_v3_root(clean_var)]
     # Check sibling ComfyUI-Direct3D-V3 models folder if present
     custom_nodes_dir = Path(__file__).resolve().parent.parent
     candidates.append(custom_nodes_dir / "ComfyUI-Direct3D-V3" / "models" / "Direct3D-V3")
@@ -124,7 +190,7 @@ def find_existing_direct3d_v3_dir(variant: str = "int8", stages: tuple[int, ...]
             continue
         if not (cand / "model_index.json").is_file():
             continue
-        if all(_is_valid_stage_dir(cand / f"shape_transformers_{st}") for st in stages):
+        if all(_is_valid_stage_dir(cand / f"shape_transformers_{st}", variant=clean_var) for st in stages):
             return cand
     return None
 
@@ -439,8 +505,18 @@ if nn is not None:
                 and self.group_size == 32
                 and (self.in_features % 32) == 0
             ):
-                out = _triton_w8g32_linear(x_in, self.q8, self.scales, self.bias, self.group_size)
-                return out.to(target_dtype) if out.dtype != target_dtype else out
+                try:
+                    out = _triton_w8g32_linear(x_in, self.q8, self.scales, self.bias, self.group_size)
+                    return out.to(target_dtype) if out.dtype != target_dtype else out
+                except Exception as exc:
+                    global _TRITON_W8G32_WARNED
+                    if not _TRITON_W8G32_WARNED:
+                        _TRITON_W8G32_WARNED = True
+                        logger.warning(
+                            "Triton W8G32 linear kernel failed (%s); disabling Triton and falling back to PyTorch dequantize + F.linear.",
+                            exc,
+                        )
+                    self.use_triton = False
             w = dequantize_w8g32(self.q8, self.scales, group_size=self.group_size, dtype=target_dtype)
             b = self.bias.to(target_dtype) if self.bias is not None else None
             out = F.linear(x_in, w, b)
@@ -458,6 +534,19 @@ def _set_submodule(root: Any, dotted_name: str, new_module: Any) -> None:
     for p in parts[:-1]:
         parent = getattr(parent, p)
     setattr(parent, parts[-1], new_module)
+
+
+def _cast_if_float(tensor: Any, dtype: Any) -> Any:
+    return tensor.to(dtype=dtype) if tensor.is_floating_point() else tensor
+
+
+def _assert_no_meta_tensors(model: Any, ckpt_path: Path) -> None:
+    meta_left = [
+        name
+        for name, t in (*model.named_parameters(), *model.named_buffers())
+        if getattr(t, "device", None) is not None and t.device.type == "meta"
+    ]
+    assert not meta_left, f"Checkpoint {ckpt_path} left uninitialized meta tensors: {meta_left[:5]}"
 
 
 def load_direct3d_v3_denoiser(
@@ -498,8 +587,9 @@ def load_direct3d_v3_denoiser(
                         break
                 else:
                     raise ValueError(f"Checkpoint {ckpt_path} does not match SparseDiT parameters.")
-            tensors = {k: archive.get_tensor(prefix + k).to(dtype=dtype) for k in keys}
+            tensors = {k: _cast_if_float(archive.get_tensor(prefix + k), dtype) for k in keys}
             model.load_state_dict(tensors, assign=True, strict=True)
+            _assert_no_meta_tensors(model, ckpt_path)
             return model.eval()
 
         # W8G32 INT8 checkpoint
@@ -528,8 +618,9 @@ def load_direct3d_v3_denoiser(
                     s = archive.get_tensor(full_k + ".s")
                     tensors[k] = dequantize_w8g32(q, s, group_size=group_size, dtype=dtype)
                 else:
-                    tensors[k] = archive.get_tensor(full_k).to(dtype=dtype)
+                    tensors[k] = _cast_if_float(archive.get_tensor(full_k), dtype)
             model.load_state_dict(tensors, assign=True, strict=True)
+            _assert_no_meta_tensors(model, ckpt_path)
             return model.eval()
 
         # Replace quantized nn.Linear layers with compact W8G32Linear
@@ -538,7 +629,7 @@ def load_direct3d_v3_denoiser(
             q = archive.get_tensor(w_key + ".q8")
             s = archive.get_tensor(w_key + ".s")
             b_key = f"{prefix}{mod_name}.bias"
-            b = archive.get_tensor(b_key).to(dtype=dtype) if b_key in names else None
+            b = _cast_if_float(archive.get_tensor(b_key), dtype) if b_key in names else None
             w8_mod = W8G32Linear(
                 in_features=orig.in_features,
                 out_features=orig.out_features,
@@ -561,9 +652,10 @@ def load_direct3d_v3_denoiser(
                 continue
             full_k = prefix + k
             if full_k in names:
-                remaining_tensors[k] = archive.get_tensor(full_k).to(dtype=dtype)
+                remaining_tensors[k] = _cast_if_float(archive.get_tensor(full_k), dtype)
 
         model.load_state_dict(remaining_tensors, assign=True, strict=False)
+        _assert_no_meta_tensors(model, ckpt_path)
         return model.eval()
 
 
@@ -674,8 +766,8 @@ if TRITON_AVAILABLE and triton is not None and tl is not None:
                     ok = ok & _sat_axis_overlap(tv0x, tv0y, tv0z, tv1x, tv1y, tv1z, tv2x, tv2y, tv2z, half_step, half_step, half_step, -e2y, e2x, 0.0)
 
                     if ok:
-                        idx = i * dim * dim + j * dim + k
-                        tl.store(voxel_ptr + idx, 1)
+                        idx = i.to(tl.int64) * (dim * dim) + j.to(tl.int64) * dim + k.to(tl.int64)
+                        tl.store(voxel_ptr + idx, tl.full([], 1, tl.uint8))
 
 
 def _subdivide_large_triangles(vertices: Any, faces: Any, dim: int, max_span_vox: int = 16, max_passes: int = 5) -> tuple[Any, Any]:
@@ -720,9 +812,11 @@ def voxelize_mesh_triton(
 ) -> None:
     """Triton GPU SAT triangle-voxelizer matching `cudavoxelize.voxelize`."""
     assert torch is not None and TRITON_AVAILABLE
+    assert voxel.is_contiguous(), "voxel tensor must be contiguous"
+    assert voxel.dtype in (torch.bool, torch.uint8), f"voxel dtype must be bool or uint8, got {voxel.dtype}"
     if num_triangles <= 0:
         return
-    verts, tris = _subdivide_large_triangles(vertices.to(torch.float32), faces, dim=int(dim))
+    verts, tris = _subdivide_large_triangles(vertices.to(torch.float32), faces[:num_triangles], dim=int(dim))
     n_tris = int(tris.shape[0])
     vox_u8 = voxel.view(torch.uint8)
     _voxelize_sat_kernel[(n_tris,)](
@@ -747,8 +841,10 @@ def voxelize_mesh_pure_torch(
     if num_triangles <= 0:
         return
     dev = vertices.device
-    verts = vertices.to(torch.float32)
-    tris = faces[:num_triangles].long()
+    verts, tris_sub = _subdivide_large_triangles(vertices.to(torch.float32), faces[:num_triangles], dim=int(dim))
+    if len(tris_sub) == 0:
+        return
+    tris = tris_sub.long()
     tv = verts[tris]  # [T, 3, 3]
 
     # Adaptive sampling density from longest triangle edge in voxel units
@@ -769,6 +865,7 @@ def voxelize_mesh_pure_torch(
 
     chunk_size = max(512, 131072 // max(1, len(bary)))
     inv_step = float(dim - 1)
+    voxel_flat = voxel.view(-1)
     for start in range(0, len(tv), chunk_size):
         chunk_tv = tv[start : start + chunk_size]  # [C, 3, 3]
         pts = torch.einsum("sc,tcd->tsd", bary, chunk_tv).reshape(-1, 3)
@@ -777,53 +874,148 @@ def voxelize_mesh_pure_torch(
         coords = coords[valid]
         if len(coords):
             flat_idx = (coords[:, 0] * dim + coords[:, 1]) * dim + coords[:, 2]
-            voxel[flat_idx] = True
+            voxel_flat[flat_idx] = True
 
 
-def _sdpa_varlen_kvpacked(q: Any, kv: Any, cu_seqlens_q: Any, cu_seqlens_kv: Any, max_seqlen_q: int, max_seqlen_kv: int) -> Any:
+def _sdpa_varlen_kvpacked(
+    q: Any,
+    kv: Any,
+    cu_seqlens_q: Any,
+    cu_seqlens_kv: Any,
+    max_seqlen_q: int,
+    max_seqlen_kv: int,
+    *args: Any,
+    dropout_p: float = 0.0,
+    softmax_scale: float | None = None,
+    causal: bool = False,
+    **kwargs: Any,
+) -> Any:
     assert torch is not None
     out = torch.empty_like(q)
-    b = len(cu_seqlens_q) - 1
+    cu_q = cu_seqlens_q.detach().cpu().tolist()
+    cu_kv = cu_seqlens_kv.detach().cpu().tolist()
+    b = len(cu_q) - 1
+    if b <= 0:
+        return out
+
+    dp = float(dropout_p) if q.requires_grad else 0.0
+    q_lens = [int(cu_q[i + 1]) - int(cu_q[i]) for i in range(b)]
+    kv_lens = [int(cu_kv[i + 1]) - int(cu_kv[i]) for i in range(b)]
+
+    # Fast single-kernel batched path when all sequences have equal positive length
+    if (
+        b > 1
+        and len(set(q_lens)) == 1
+        and len(set(kv_lens)) == 1
+        and q_lens[0] > 0
+        and kv_lens[0] > 0
+        and cu_q[0] == 0
+        and cu_q[-1] == q.shape[0]
+        and cu_kv[0] == 0
+        and cu_kv[-1] == kv.shape[0]
+    ):
+        lq, lkv = q_lens[0], kv_lens[0]
+        qb = q.view(b, lq, q.shape[1], q.shape[2]).permute(0, 2, 1, 3)
+        kb = kv[:, 0].view(b, lkv, kv.shape[2], kv.shape[3]).permute(0, 2, 1, 3)
+        vb = kv[:, 1].view(b, lkv, kv.shape[2], kv.shape[3]).permute(0, 2, 1, 3)
+        ob = F.scaled_dot_product_attention(qb, kb, vb, dropout_p=dp, is_causal=bool(causal), scale=softmax_scale)
+        return ob.permute(0, 2, 1, 3).reshape_as(q)
+
     for i in range(b):
-        qs, qe = int(cu_seqlens_q[i].item()), int(cu_seqlens_q[i + 1].item())
-        ks, ke = int(cu_seqlens_kv[i].item()), int(cu_seqlens_kv[i + 1].item())
+        qs, qe = int(cu_q[i]), int(cu_q[i + 1])
+        ks, ke = int(cu_kv[i]), int(cu_kv[i + 1])
         if qe <= qs or ke <= ks:
             out[qs:qe].zero_()
             continue
         qi = q[qs:qe].transpose(0, 1).unsqueeze(0)  # [1, H, Sq, D]
         ki = kv[ks:ke, 0].transpose(0, 1).unsqueeze(0)  # [1, H, Sk, D]
         vi = kv[ks:ke, 1].transpose(0, 1).unsqueeze(0)
-        oi = F.scaled_dot_product_attention(qi, ki, vi)
+        oi = F.scaled_dot_product_attention(qi, ki, vi, dropout_p=dp, is_causal=bool(causal), scale=softmax_scale)
         out[qs:qe] = oi.squeeze(0).transpose(0, 1)
     return out
 
 
-def _sdpa_qkvpacked(qkv: Any) -> Any:
+def _sdpa_qkvpacked(
+    qkv: Any,
+    *args: Any,
+    dropout_p: float = 0.0,
+    softmax_scale: float | None = None,
+    causal: bool = False,
+    **kwargs: Any,
+) -> Any:
     assert torch is not None
     # qkv: [B, N, 3, H, C]
+    dp = float(dropout_p) if qkv.requires_grad else 0.0
     q = qkv[:, :, 0].permute(0, 2, 1, 3)  # [B, H, N, C]
     k = qkv[:, :, 1].permute(0, 2, 1, 3)
     v = qkv[:, :, 2].permute(0, 2, 1, 3)
-    out = F.scaled_dot_product_attention(q, k, v)
+    out = F.scaled_dot_product_attention(q, k, v, dropout_p=dp, is_causal=bool(causal), scale=softmax_scale)
     return out.permute(0, 2, 1, 3).contiguous()
 
 
-def _sdpa_varlen_qkvpacked(qkv: Any, cu_seqlens: Any, max_seqlen: int) -> Any:
+def _sdpa_varlen_qkvpacked(
+    qkv: Any,
+    cu_seqlens: Any,
+    max_seqlen: int,
+    *args: Any,
+    dropout_p: float = 0.0,
+    softmax_scale: float | None = None,
+    causal: bool = False,
+    **kwargs: Any,
+) -> Any:
     assert torch is not None
     # qkv: [M, 3, H, C]
     m, _, h, c = qkv.shape
     out = torch.empty((m, h, c), device=qkv.device, dtype=qkv.dtype)
-    b = len(cu_seqlens) - 1
+    cu = cu_seqlens.detach().cpu().tolist()
+    b = len(cu) - 1
+    if b <= 0:
+        return out
+
+    dp = float(dropout_p) if qkv.requires_grad else 0.0
+    lens = [int(cu[i + 1]) - int(cu[i]) for i in range(b)]
+
+    if b > 1 and len(set(lens)) == 1 and lens[0] > 0 and cu[0] == 0 and cu[-1] == m:
+        l_seq = lens[0]
+        qb = qkv[:, 0].view(b, l_seq, h, c).permute(0, 2, 1, 3)
+        kb = qkv[:, 1].view(b, l_seq, h, c).permute(0, 2, 1, 3)
+        vb = qkv[:, 2].view(b, l_seq, h, c).permute(0, 2, 1, 3)
+        ob = F.scaled_dot_product_attention(qb, kb, vb, dropout_p=dp, is_causal=bool(causal), scale=softmax_scale)
+        return ob.permute(0, 2, 1, 3).reshape(m, h, c)
+
     for i in range(b):
-        s, e = int(cu_seqlens[i].item()), int(cu_seqlens[i + 1].item())
+        s, e = int(cu[i]), int(cu[i + 1])
         if e <= s:
             continue
         qi = qkv[s:e, 0].transpose(0, 1).unsqueeze(0)
         ki = qkv[s:e, 1].transpose(0, 1).unsqueeze(0)
         vi = qkv[s:e, 2].transpose(0, 1).unsqueeze(0)
-        oi = F.scaled_dot_product_attention(qi, ki, vi)
+        oi = F.scaled_dot_product_attention(qi, ki, vi, dropout_p=dp, is_causal=bool(causal), scale=softmax_scale)
         out[s:e] = oi.squeeze(0).transpose(0, 1)
     return out
+
+
+def _sdpa_flash_attn_func(
+    q: Any,
+    k: Any,
+    v: Any,
+    *args: Any,
+    dropout_p: float = 0.0,
+    softmax_scale: float | None = None,
+    causal: bool = False,
+    **kwargs: Any,
+) -> Any:
+    assert torch is not None
+    dp = float(dropout_p) if q.requires_grad else 0.0
+    qh = q.permute(0, 2, 1, 3)  # [B, H, Sq, D]
+    kh = k.permute(0, 2, 1, 3)
+    vh = v.permute(0, 2, 1, 3)
+    if kh.shape[1] != qh.shape[1] and kh.shape[1] > 0 and (qh.shape[1] % kh.shape[1]) == 0:
+        rep = qh.shape[1] // kh.shape[1]
+        kh = kh.repeat_interleave(rep, dim=1)
+        vh = vh.repeat_interleave(rep, dim=1)
+    out = F.scaled_dot_product_attention(qh, kh, vh, dropout_p=dp, is_causal=bool(causal), scale=softmax_scale)
+    return out.permute(0, 2, 1, 3).contiguous()
 
 
 def install_direct3d_v3_shims() -> dict[str, str]:
@@ -831,78 +1023,100 @@ def install_direct3d_v3_shims() -> dict[str, str]:
     Install zero-build runtime shims for missing C++ extensions (`cudavoxelize`, `fillhole_cpp`,
     and `flash_attn` if missing/incomplete). Leaves native compiled extensions untouched.
     """
-    status: dict[str, str] = {}
+    with _SHIM_LOCK:
+        status: dict[str, str] = {}
 
-    # 1. cudavoxelize
-    has_native_vox = False
-    try:
-        if importlib.util.find_spec("cudavoxelize") is not None:
-            import cudavoxelize as _cv  # type: ignore[import-not-found]
-
-            has_native_vox = callable(getattr(_cv, "voxelize", None))
-    except Exception:
+        # 1. cudavoxelize
         has_native_vox = False
+        try:
+            if importlib.util.find_spec("cudavoxelize") is not None:
+                import cudavoxelize as _cv  # type: ignore[import-not-found]
 
-    if not has_native_vox:
-        cv_mod = types.ModuleType("cudavoxelize")
+                has_native_vox = callable(getattr(_cv, "voxelize", None))
+        except Exception:
+            has_native_vox = False
 
-        def _voxelize_dispatch(vertices: Any, faces: Any, voxel: Any, num_triangles: int, dim: int = 512, threshold: float = 8.0) -> None:
-            if TRITON_AVAILABLE and vertices.is_cuda:
-                try:
-                    voxelize_mesh_triton(vertices, faces, voxel, num_triangles, dim, threshold)
-                    return
-                except Exception:
-                    pass
-            voxelize_mesh_pure_torch(vertices, faces, voxel, num_triangles, dim, threshold)
+        if not has_native_vox:
+            cv_mod = types.ModuleType("cudavoxelize")
 
-        cv_mod.voxelize = _voxelize_dispatch  # type: ignore[attr-defined]
-        sys.modules["cudavoxelize"] = cv_mod
-        status["cudavoxelize"] = "triton_with_torch_fallback" if TRITON_AVAILABLE else "pure_torch"
-    else:
-        status["cudavoxelize"] = "native"
+            def _voxelize_dispatch(vertices: Any, faces: Any, voxel: Any, num_triangles: int, dim: int = 512, threshold: float = 8.0) -> None:
+                if TRITON_AVAILABLE and vertices.is_cuda:
+                    try:
+                        voxelize_mesh_triton(vertices, faces, voxel, num_triangles, dim, threshold)
+                        return
+                    except Exception:
+                        pass
+                voxelize_mesh_pure_torch(vertices, faces, voxel, num_triangles, dim, threshold)
 
-    # 2. fillhole_cpp
-    has_native_fh = False
-    try:
-        if importlib.util.find_spec("fillhole_cpp") is not None:
-            import fillhole_cpp as _fh  # type: ignore[import-not-found]
+            cv_mod.voxelize = _voxelize_dispatch  # type: ignore[attr-defined]
+            sys.modules["cudavoxelize"] = cv_mod
+            status["cudavoxelize"] = "triton_with_torch_fallback" if TRITON_AVAILABLE else "pure_torch"
+        else:
+            status["cudavoxelize"] = "native"
 
-            has_native_fh = callable(getattr(_fh, "fill_hole_cuda1", None))
-    except Exception:
+        # 2. fillhole_cpp
         has_native_fh = False
+        try:
+            if importlib.util.find_spec("fillhole_cpp") is not None:
+                import fillhole_cpp as _fh  # type: ignore[import-not-found]
 
-    if not has_native_fh and torch is not None:
-        fh_mod = types.ModuleType("fillhole_cpp")
-        fh_mod.fill_hole_cuda1 = lambda *args, **kwargs: torch.empty((0, 3), dtype=torch.int32)  # type: ignore[attr-defined]
-        sys.modules["fillhole_cpp"] = fh_mod
-        status["fillhole_cpp"] = "noop_shim"
-    else:
-        status["fillhole_cpp"] = "native"
+                has_native_fh = callable(getattr(_fh, "fill_hole_cuda1", None))
+        except Exception:
+            has_native_fh = False
 
-    # 3. flash_attn (only shim if missing or broken)
-    has_flash = False
-    try:
-        import flash_attn as _fa  # type: ignore[import-not-found]
+        if not has_native_fh and torch is not None:
+            fh_mod = types.ModuleType("fillhole_cpp")
+            fh_mod.fill_hole_cuda1 = lambda *args, **kwargs: torch.empty((0, 3), dtype=torch.int32)  # type: ignore[attr-defined]
+            sys.modules["fillhole_cpp"] = fh_mod
+            status["fillhole_cpp"] = "noop_shim"
+        else:
+            status["fillhole_cpp"] = "native"
 
-        has_flash = (
-            callable(getattr(_fa, "flash_attn_varlen_kvpacked_func", None))
-            and callable(getattr(_fa, "flash_attn_varlen_qkvpacked_func", None))
-            and callable(getattr(_fa, "flash_attn_qkvpacked_func", None))
-        )
-    except Exception:
+        # 3. flash_attn (only shim if missing or broken)
         has_flash = False
+        try:
+            import flash_attn as _fa  # type: ignore[import-not-found]
 
-    if not has_flash:
-        fa_mod = types.ModuleType("flash_attn")
-        fa_mod.flash_attn_varlen_kvpacked_func = _sdpa_varlen_kvpacked  # type: ignore[attr-defined]
-        fa_mod.flash_attn_varlen_qkvpacked_func = _sdpa_varlen_qkvpacked  # type: ignore[attr-defined]
-        fa_mod.flash_attn_qkvpacked_func = _sdpa_qkvpacked  # type: ignore[attr-defined]
-        sys.modules["flash_attn"] = fa_mod
-        status["flash_attn"] = "sdpa_shim"
-    else:
-        status["flash_attn"] = "native"
+            has_flash = (
+                callable(getattr(_fa, "flash_attn_varlen_kvpacked_func", None))
+                and callable(getattr(_fa, "flash_attn_varlen_qkvpacked_func", None))
+                and callable(getattr(_fa, "flash_attn_qkvpacked_func", None))
+            )
+        except Exception:
+            has_flash = False
 
-    return status
+        if not has_flash:
+            fa_mod = types.ModuleType("flash_attn")
+            fa_mod.flash_attn_func = _sdpa_flash_attn_func  # type: ignore[attr-defined]
+            fa_mod.flash_attn_varlen_kvpacked_func = _sdpa_varlen_kvpacked  # type: ignore[attr-defined]
+            fa_mod.flash_attn_varlen_qkvpacked_func = _sdpa_varlen_qkvpacked  # type: ignore[attr-defined]
+            fa_mod.flash_attn_qkvpacked_func = _sdpa_qkvpacked  # type: ignore[attr-defined]
+            sys.modules["flash_attn"] = fa_mod
+            status["flash_attn"] = "sdpa_shim"
+        else:
+            status["flash_attn"] = "native"
+
+        return status
+
+
+@contextlib.contextmanager
+def scoped_direct3d_v3_shims() -> Any:
+    """
+    Context manager that installs Direct3D-V3 runtime shims for the duration of inference
+    and restores `sys.modules["flash_attn"]` on exit if no real `flash_attn` existed.
+    """
+    sentinel = object()
+    with _SHIM_LOCK:
+        prev_flash_attn = sys.modules.get("flash_attn", sentinel)
+        status = install_direct3d_v3_shims()
+        try:
+            yield status
+        finally:
+            if status.get("flash_attn") == "sdpa_shim":
+                if prev_flash_attn is sentinel:
+                    sys.modules.pop("flash_attn", None)
+                else:
+                    sys.modules["flash_attn"] = prev_flash_attn  # type: ignore[assignment]
 
 
 def mesh_patches_adaptive(
@@ -1042,6 +1256,7 @@ def compute_patch_normals(
     coords: Any,
     resolution: int,
     patch_size: int,
+    scale: float = 1.0,
 ) -> Any:
     """
     Estimate outward unit normal vector `[N_patches, 3]` for each occupied sparse patch
@@ -1050,6 +1265,8 @@ def compute_patch_normals(
     assert torch is not None
     dev = coords.device
     n_patches = int(len(coords))
+    if n_patches == 0:
+        return torch.empty((0, 3), device=dev, dtype=torch.float32)
     grid_dim = max(1, int(resolution) // int(patch_size))
 
     verts = vertices.to(device=dev, dtype=torch.float32)
@@ -1057,7 +1274,7 @@ def compute_patch_normals(
     low, high = verts.amin(dim=0), verts.amax(dim=0)
     center = 0.5 * (low + high)
     extent = (high - low).max().clamp(min=1e-6)
-    norm_verts = (verts - center) * (1.9 / extent) * 0.5  # in [-0.475, 0.475]
+    norm_verts = (verts - center) * (1.9 / extent) * 0.5 * float(scale)  # matches mesh_patches_adaptive scale
 
     v0 = norm_verts[tris[:, 0]]
     v1 = norm_verts[tris[:, 1]]
@@ -1075,7 +1292,7 @@ def compute_patch_normals(
     p_keys = (patch_ijk[:, 0] * grid_dim + patch_ijk[:, 1]) * grid_dim + patch_ijk[:, 2]
     sorted_p, order = torch.sort(p_keys)
     pos = torch.searchsorted(sorted_p, c_keys).clamp(max=max(0, n_patches - 1))
-    matched = (n_patches > 0) & (sorted_p[pos] == c_keys)
+    matched = sorted_p[pos] == c_keys
 
     patch_normals = torch.zeros((n_patches, 3), device=dev, dtype=torch.float32)
     if matched.any():
@@ -1091,7 +1308,6 @@ def compute_patch_normals(
     return patch_normals
 
 
-@torch.inference_mode()
 def sample_x0_advanced(
     model: Any,
     latents_index: Any,
@@ -1119,6 +1335,47 @@ def sample_x0_advanced(
     - `cfg` / `apg` / `fdg` guidance
     - Single-view & 6-view directional patch-normal blending
     """
+    assert torch is not None
+    with torch.inference_mode():
+        return _sample_x0_advanced_impl(
+            model,
+            latents_index,
+            cond_views,
+            generator,
+            patch_size=patch_size,
+            steps=steps,
+            guidance_scale=guidance_scale,
+            cfg_interval=cfg_interval,
+            guidance_method=guidance_method,
+            speed_mode=speed_mode,
+            skip_guidance_last_steps=skip_guidance_last_steps,
+            multiview_speed=multiview_speed,
+            patch_normals=patch_normals,
+            resolution=resolution,
+            clamp_range=clamp_range,
+            on_sampling_step=on_sampling_step,
+        )
+
+
+def _sample_x0_advanced_impl(
+    model: Any,
+    latents_index: Any,
+    cond_views: dict[str, Any],
+    generator: Any,
+    *,
+    patch_size: int,
+    steps: int,
+    guidance_scale: float,
+    cfg_interval: tuple[float, float] = (0.1, 0.9),
+    guidance_method: str = "cfg",
+    speed_mode: str = "lossless",
+    skip_guidance_last_steps: int = 0,
+    multiview_speed: str = "fast",
+    patch_normals: Any = None,
+    resolution: int | None = None,
+    clamp_range: tuple[float, float] = (-1.0, 1.0),
+    on_sampling_step: Any = None,
+) -> Any:
     assert torch is not None
     from direct3d.models.sparse_atten import calc_window_partition  # type: ignore[import-not-found]
 
@@ -1311,13 +1568,11 @@ def sparse_dc_infer(
     cell_sdf = sdf[cell_corner_idx]  # [M, 8]
     m = len(cell_keys)
 
-    # Estimate per-cell gradient from corner SDF differences along X, Y, Z
+    # Estimate per-cell fallback gradient from corner SDF differences along X, Y, Z
     gx = ((cell_sdf[:, 4] - cell_sdf[:, 0]) + (cell_sdf[:, 5] - cell_sdf[:, 1]) + (cell_sdf[:, 6] - cell_sdf[:, 2]) + (cell_sdf[:, 7] - cell_sdf[:, 3])) * 0.25
     gy = ((cell_sdf[:, 2] - cell_sdf[:, 0]) + (cell_sdf[:, 3] - cell_sdf[:, 1]) + (cell_sdf[:, 6] - cell_sdf[:, 4]) + (cell_sdf[:, 7] - cell_sdf[:, 5])) * 0.25
     gz = ((cell_sdf[:, 1] - cell_sdf[:, 0]) + (cell_sdf[:, 3] - cell_sdf[:, 2]) + (cell_sdf[:, 5] - cell_sdf[:, 4]) + (cell_sdf[:, 7] - cell_sdf[:, 6])) * 0.25
     cell_grad = torch.stack([gx, gy, gz], dim=-1)  # [M, 3]
-    g_norm = torch.linalg.norm(cell_grad, dim=-1, keepdim=True).clamp(min=1e-6)
-    cell_normal = cell_grad / g_norm  # [M, 3]
 
     # Compute sign-changing edge intersections in local [0, 1]^3 cell coordinates
     s0 = cell_sdf[:, edge_pairs[:, 0]]  # [M, 12]
@@ -1330,16 +1585,41 @@ def sparse_dc_infer(
     p0 = corner_coords[edge_pairs[:, 0]]  # [12, 3]
     p1 = corner_coords[edge_pairs[:, 1]]
     p_cross = p0[None, :, :] + t_edge[:, :, None] * (p1 - p0)[None, :, :]  # [M, 12, 3]
-    w_cross = e_cross.float().unsqueeze(-1)
-    p_mean = (p_cross * w_cross).sum(dim=1) / w_cross.sum(dim=1).clamp(min=1.0)  # [M, 3]
+    w_cross = e_cross.float()  # [M, 12]
+    p_mean = (p_cross * w_cross.unsqueeze(-1)).sum(dim=1) / w_cross.sum(dim=1, keepdim=True).clamp(min=1.0)  # [M, 3]
 
-    # Regularized QEF: (n n^T + lam * I) x = n (n^T p_mean) + lam * p_mean -> solves smoothly
+    # Estimate finite-difference SDF gradients at each unique active cell corner so each
+    # edge intersection p_k receives a distinct local surface normal n_k.
+    u_idx, inv = torch.unique(cell_corner_idx.reshape(-1), return_inverse=True)
+    u_keys = keys[u_idx]
+    s_center = sdf[u_idx]
+    u_grads = []
+    for step in (r * r, r, 1):
+        idx_p = torch.searchsorted(keys, u_keys + step).clamp_max(len(keys) - 1)
+        idx_m = torch.searchsorted(keys, u_keys - step).clamp_max(len(keys) - 1)
+        has_p = keys[idx_p] == (u_keys + step)
+        has_m = keys[idx_m] == (u_keys - step)
+        s_p = torch.where(has_p, sdf[idx_p], s_center)
+        s_m = torch.where(has_m, sdf[idx_m], s_center)
+        fd_denom = (has_p.float() + has_m.float()).clamp(min=1.0)
+        u_grads.append((s_p - s_m) / fd_denom)
+    corner_grad = torch.stack(u_grads, dim=-1)[inv].view(m, 8, 3)  # [M, 8, 3]
+
+    g0 = corner_grad[:, edge_pairs[:, 0], :]  # [M, 12, 3]
+    g1 = corner_grad[:, edge_pairs[:, 1], :]  # [M, 12, 3]
+    edge_grad = (1.0 - t_edge.unsqueeze(-1)) * g0 + t_edge.unsqueeze(-1) * g1  # [M, 12, 3]
+    eg_norm = torch.linalg.norm(edge_grad, dim=-1, keepdim=True)
+    edge_grad = torch.where(eg_norm > 1e-6, edge_grad, cell_grad.unsqueeze(1).expand_as(edge_grad))
+    n_k = edge_grad / torch.linalg.norm(edge_grad, dim=-1, keepdim=True).clamp(min=1e-6)  # [M, 12, 3]
+
+    # Multi-plane regularized QEF:
+    # A = sum_k w_k (n_k n_k^T) + lam * I,  b = sum_k w_k n_k (n_k^T p_k) + lam * p_mean
     lam = 0.15
-    n_outer = cell_normal.unsqueeze(-1) * cell_normal.unsqueeze(-2)  # [M, 3, 3]
+    n_outer = n_k.unsqueeze(-1) * n_k.unsqueeze(-2)  # [M, 12, 3, 3]
     eye = torch.eye(3, device=dev, dtype=torch.float32).unsqueeze(0)
-    A = n_outer + lam * eye
-    rhs_scalar = (cell_normal * p_mean).sum(dim=-1, keepdim=True)
-    b = cell_normal * rhs_scalar + lam * p_mean
+    A = (w_cross[:, :, None, None] * n_outer).sum(dim=1) + lam * eye  # [M, 3, 3]
+    n_dot_p = (n_k * p_cross).sum(dim=-1, keepdim=True)  # [M, 12, 1]
+    b = (w_cross.unsqueeze(-1) * n_k * n_dot_p).sum(dim=1) + lam * p_mean  # [M, 3]
     local_v = torch.linalg.solve(A, b).clamp(0.0, 1.0)  # [M, 3]
 
     cell_ijk = torch.stack((cell_keys // (r * r), (cell_keys // r) % r, cell_keys % r), dim=1).float()
@@ -1603,7 +1883,7 @@ def run_direct3d_v3_pipeline(
         env_updates["HF_TOKEN"] = tok
         env_updates["HUGGING_FACE_HUB_TOKEN"] = tok
 
-    with _temporary_env(**env_updates):
+    with _temporary_env(**env_updates), scoped_direct3d_v3_shims() as shim_status:
         return _run_direct3d_v3_pipeline_impl(
             view_images=view_images,
             coarse_vertices=coarse_vertices,
@@ -1636,6 +1916,7 @@ def run_direct3d_v3_pipeline(
             compute_vertex_normals=compute_vertex_normals,
             export_mesh_file=export_mesh_file,
             remove_background_fallback=remove_background_fallback,
+            shim_status=shim_status,
         )
 
 
@@ -1672,6 +1953,7 @@ def _run_direct3d_v3_pipeline_impl(
     compute_vertex_normals: Any,
     export_mesh_file: Any,
     remove_background_fallback: Any,
+    shim_status: dict[str, str] | None = None,
 ) -> tuple[Path, dict[str, Any], str]:
     assert torch is not None
 
@@ -1696,7 +1978,90 @@ def _run_direct3d_v3_pipeline_impl(
     dequant_to_fp16 = (variant == "int8") and (str(speed_mode).lower() == "off")
 
     # Ensure Direct3D-V3 SDK is installed and shims are registered BEFORE importing `direct3d`
-    shim_status = install_direct3d_v3_shims()
+    with (
+        contextlib.nullcontext(shim_status)
+        if shim_status is not None
+        else scoped_direct3d_v3_shims()
+    ) as active_shim_status:
+        shim_status = active_shim_status
+        return _run_direct3d_v3_pipeline_stages(
+            view_images=view_images,
+            coarse_vertices=coarse_vertices,
+            coarse_faces=coarse_faces,
+            coarse_colors=coarse_colors,
+            device=device,
+            res=res,
+            active_stages=active_stages,
+            variant=variant,
+            use_triton_int8=use_triton_int8,
+            dequant_to_fp16=dequant_to_fp16,
+            steps=steps,
+            guidance_scale=guidance_scale,
+            guidance_method=guidance_method,
+            skip_guidance_last_steps=skip_guidance_last_steps,
+            speed_mode=speed_mode,
+            multiview_speed=multiview_speed,
+            max_tokens=max_tokens,
+            fit_large_meshes=fit_large_meshes,
+            sharp_edges=sharp_edges,
+            target_faces=target_faces,
+            color_transfer=color_transfer,
+            seed=seed,
+            custom_model_path=custom_model_path,
+            image_encoder_override=image_encoder_override,
+            hf_token=hf_token,
+            auto_download_weights=auto_download_weights,
+            output_mesh_path=output_mesh_path,
+            Ziggart3DError=Ziggart3DError,
+            _ensure_backend_installed=_ensure_backend_installed,
+            _extract_trimesh_arrays=_extract_trimesh_arrays,
+            _runtime_pip_allowed=_runtime_pip_allowed,
+            compute_vertex_normals=compute_vertex_normals,
+            export_mesh_file=export_mesh_file,
+            remove_background_fallback=remove_background_fallback,
+            shim_status=shim_status,
+        )
+
+
+def _run_direct3d_v3_pipeline_stages(
+    *,
+    view_images: dict[str, Image.Image],
+    coarse_vertices: np.ndarray,
+    coarse_faces: np.ndarray,
+    coarse_colors: np.ndarray | None,
+    device: Any,
+    res: int,
+    active_stages: tuple[int, ...],
+    variant: str,
+    use_triton_int8: bool,
+    dequant_to_fp16: bool,
+    steps: int,
+    guidance_scale: float,
+    guidance_method: str,
+    skip_guidance_last_steps: int,
+    speed_mode: str,
+    multiview_speed: str,
+    max_tokens: int,
+    fit_large_meshes: bool,
+    sharp_edges: bool,
+    target_faces: int,
+    color_transfer: str,
+    seed: int,
+    custom_model_path: str,
+    image_encoder_override: str,
+    hf_token: str,
+    auto_download_weights: bool,
+    output_mesh_path: Path,
+    Ziggart3DError: type[Exception],
+    _ensure_backend_installed: Any,
+    _extract_trimesh_arrays: Any,
+    _runtime_pip_allowed: Any,
+    compute_vertex_normals: Any,
+    export_mesh_file: Any,
+    remove_background_fallback: Any,
+    shim_status: dict[str, str],
+) -> tuple[Path, dict[str, Any], str]:
+    assert torch is not None
     if not _ensure_backend_installed("direct3d", auto_install=_runtime_pip_allowed()):
         raise Ziggart3DError(
             "DreamTechAI/Direct3D-V3 SDK could not be imported "
@@ -1729,7 +2094,16 @@ def _run_direct3d_v3_pipeline_impl(
             return model_source / rel
         from huggingface_hub import hf_hub_download  # type: ignore[import-not-found]
 
-        return Path(hf_hub_download(str(model_source), rel, token=hf_token.strip() or None))
+        return Path(hf_hub_download(str(model_source), rel, token=_effective_hf_token(hf_token)))
+
+    def _detach_cond(val: Any) -> Any:
+        if hasattr(val, "detach"):
+            return val.detach()
+        if isinstance(val, (tuple, list)):
+            return type(val)(_detach_cond(v) for v in val)
+        if isinstance(val, dict):
+            return {k: _detach_cond(v) for k, v in val.items()}
+        return val
 
     model_index = json.loads(_read_model_file("model_index.json").read_text(encoding="utf-8"))
     encoder_opts = resolve_direct3d_image_encoder(model_source, model_index, image_encoder_override, hf_token)
@@ -1742,7 +2116,7 @@ def _run_direct3d_v3_pipeline_impl(
     remover = None
     if needs_bg_removal:
         try:
-            remover = BackgroundRemover(local_files_only=False)
+            remover = BackgroundRemover(local_files_only=False, **_token_kwargs(BackgroundRemover, hf_token))
         except Exception:
             remover = None
 
@@ -1762,21 +2136,29 @@ def _run_direct3d_v3_pipeline_impl(
     }
 
     dtype = torch.float16
-    encoder = DINOv3FeatureExtractor(**encoder_opts, dtype=dtype, local_files_only=False).to(device)
+    encoder = DINOv3FeatureExtractor(
+        **encoder_opts,
+        dtype=dtype,
+        local_files_only=False,
+        **_token_kwargs(DINOv3FeatureExtractor, hf_token),
+    ).to(device)
+    encoder.eval()
     # Extract features per stage image_size, then immediately free DINOv3 from VRAM
     stage_conds: dict[int, dict[str, Any]] = {}
     try:
-        for st in active_stages:
-            img_sz = int(stage_configs[st]["image_size"])
-            stage_conds[st] = {}
-            autocast_ctx = (
-                torch.autocast("cuda", dtype=dtype)
-                if torch.cuda.is_available()
-                else contextlib.nullcontext()
-            )
-            with autocast_ctx:
-                for vn, pix in prepared_pixels.items():
-                    stage_conds[st][vn] = encoder(pix, img_sz)
+        with torch.inference_mode():
+            for st in active_stages:
+                img_sz = int(stage_configs[st]["image_size"])
+                stage_conds[st] = {}
+                autocast_ctx = (
+                    torch.autocast("cuda", dtype=dtype)
+                    if torch.cuda.is_available()
+                    else contextlib.nullcontext()
+                )
+                with autocast_ctx:
+                    for vn, pix in prepared_pixels.items():
+                        stage_conds[st][vn] = _detach_cond(encoder(pix, img_sz))
+                    pix = None
     finally:
         encoder.to("cpu")
         del encoder
@@ -1791,7 +2173,7 @@ def _run_direct3d_v3_pipeline_impl(
     for st in active_stages:
         cfg = stage_configs[st]
         patch_size = int(cfg["denoiser"]["patch_size"])
-        coords, _ = mesh_patches_adaptive(
+        coords, patch_scale = mesh_patches_adaptive(
             verts_t,
             faces_t,
             resolution=st,
@@ -1803,7 +2185,7 @@ def _run_direct3d_v3_pipeline_impl(
 
         patch_normals = None
         if len(view_images) > 1:
-            patch_normals = compute_patch_normals(verts_t, faces_t, coords, st, patch_size)
+            patch_normals = compute_patch_normals(verts_t, faces_t, coords, st, patch_size, scale=patch_scale)
 
         ckpt_path = _read_model_file(f"{model_index[f'shape_transformers_{st}']}/model.safetensors")
         denoiser = load_direct3d_v3_denoiser(
@@ -1845,6 +2227,7 @@ def _run_direct3d_v3_pipeline_impl(
         finally:
             denoiser.to("cpu")
             del denoiser
+            stage_conds.pop(st, None)
             _empty_cuda_cache()
 
         mc_thresh = float(cfg.get("mc_threshold", 0.0))
@@ -1855,6 +2238,7 @@ def _run_direct3d_v3_pipeline_impl(
         del sdf, coords
         _empty_cuda_cache()
 
+    del stage_conds, prepared_pixels
     ref_verts = verts_t.detach().cpu().numpy().astype(np.float32)
     ref_faces = faces_t.detach().cpu().numpy().astype(np.int32)
     del verts_t, faces_t
@@ -1904,13 +2288,18 @@ def _run_direct3d_v3_pipeline_impl(
                 ) from exc
 
             tm_obj = _tm.Trimesh(vertices=ref_verts, faces=ref_faces, process=False)
+            paint_tok_kw = _token_kwargs(Hunyuan3DPaintPipeline.from_pretrained, hf_token)
             try:
                 paint_pipe = Hunyuan3DPaintPipeline.from_pretrained(
                     "tencent/Hunyuan3D-2",
                     trust_remote_code=True,
+                    **paint_tok_kw,
                 )
             except TypeError:
-                paint_pipe = Hunyuan3DPaintPipeline.from_pretrained("tencent/Hunyuan3D-2")
+                try:
+                    paint_pipe = Hunyuan3DPaintPipeline.from_pretrained("tencent/Hunyuan3D-2", **paint_tok_kw)
+                except TypeError:
+                    paint_pipe = Hunyuan3DPaintPipeline.from_pretrained("tencent/Hunyuan3D-2")
             if hasattr(paint_pipe, "enable_model_cpu_offload"):
                 paint_pipe.enable_model_cpu_offload()
             painted = paint_pipe(mesh=tm_obj, image=primary_rgba)

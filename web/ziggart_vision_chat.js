@@ -6,6 +6,74 @@ const STYLE_ELEMENT_ID = "ziggart-vision-chat-styles";
 
 const activeNodeControllers = new Map();
 
+function findNodePathInGraph(graph, targetNode, prefix = []) {
+    if (!graph || !targetNode) return null;
+    const nodes = graph._nodes || [];
+    for (const n of nodes) {
+        if (!n) continue;
+        const idPart = n.id !== undefined && n.id !== null ? String(n.id) : "";
+        if (n === targetNode) {
+            return idPart ? [...prefix, idPart] : null;
+        }
+        if (n.subgraph) {
+            const nextPrefix = idPart ? [...prefix, idPart] : prefix;
+            const found = findNodePathInGraph(n.subgraph, targetNode, nextPrefix);
+            if (found) return found;
+        }
+    }
+    return null;
+}
+
+function getQualifiedNodeId(node) {
+    if (!node || node.id === undefined || node.id === null || String(node.id) === "-1") {
+        return "";
+    }
+    const localId = String(node.id);
+    if (app?.graph) {
+        const path = findNodePathInGraph(app.graph, node, []);
+        if (path && path.length > 0) {
+            return path.join(":");
+        }
+    }
+    // Fallback: walk parent subgraph references if node is not yet reachable from app.graph
+    const parts = [localId];
+    let curGraph = node.graph;
+    const seen = new Set();
+    while (curGraph && !seen.has(curGraph)) {
+        seen.add(curGraph);
+        const parentNode = curGraph._subgraph_node || curGraph.parentNode || curGraph.subgraphNode;
+        if (!parentNode || parentNode.id === undefined || parentNode.id === null) break;
+        parts.unshift(String(parentNode.id));
+        curGraph = parentNode.graph;
+    }
+    return parts.join(":");
+}
+
+function findNodeByAnyId(graph, rawId) {
+    if (!graph || rawId === undefined || rawId === null) return null;
+    const strId = String(rawId);
+    if (!strId.includes(":")) {
+        const direct = graph._nodes_by_id?.[strId] || graph.getNodeById?.(Number.isFinite(+strId) ? +strId : strId);
+        if (direct) return direct;
+        const nodes = graph._nodes || [];
+        for (const n of nodes) {
+            if (n && String(n.id) === strId) return n;
+        }
+        return null;
+    }
+    const [head, ...rest] = strId.split(":");
+    const subId = rest.join(":");
+    const nodes = graph._nodes || [];
+    const parent =
+        graph._nodes_by_id?.[head] ||
+        graph.getNodeById?.(Number.isFinite(+head) ? +head : head) ||
+        nodes.find((n) => n && String(n.id) === head);
+    if (parent?.subgraph) {
+        return findNodeByAnyId(parent.subgraph, subId);
+    }
+    return null;
+}
+
 function ensureStyles() {
     if (document.getElementById(STYLE_ELEMENT_ID)) {
         return;
@@ -21,9 +89,9 @@ function ensureStyles() {
             flex-direction: column;
             gap: 6px;
             padding: 8px;
-            background: #141720;
-            color: #e6ecf7;
-            border: 1px solid #2b3244;
+            background: var(--comfy-menu-bg, #161822);
+            color: var(--fg-color, #e6e8f0);
+            border: 1px solid var(--border-color, #2d3247);
             border-radius: 8px;
             font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
             font-size: 12px;
@@ -48,27 +116,28 @@ function ensureStyles() {
             font-size: 11px;
             font-weight: 600;
             letter-spacing: 0.01em;
-            background: #23293a;
-            color: #b7c3dc;
+            background: var(--comfy-input-bg, #1f2333);
+            color: var(--fg-color, #e6e8f0);
+            border: 1px solid var(--border-color, #2d3247);
         }
         .zvc-badge.waiting {
             background: rgba(245, 158, 11, 0.2);
-            color: #fbbf24;
+            color: #d97706;
             border: 1px solid rgba(245, 158, 11, 0.45);
         }
         .zvc-badge.thinking {
             background: rgba(59, 130, 246, 0.2);
-            color: #60a5fa;
+            color: #3b82f6;
             border: 1px solid rgba(59, 130, 246, 0.45);
         }
         .zvc-badge.approved {
             background: rgba(34, 197, 94, 0.2);
-            color: #4ade80;
+            color: #16a34a;
             border: 1px solid rgba(34, 197, 94, 0.45);
         }
         .zvc-badge.cancelled {
             background: rgba(239, 68, 68, 0.2);
-            color: #f87171;
+            color: #dc2626;
             border: 1px solid rgba(239, 68, 68, 0.45);
         }
         .zvc-tools {
@@ -77,9 +146,9 @@ function ensureStyles() {
             gap: 4px;
         }
         .zvc-select {
-            background: #1d2230;
-            color: #dce4f5;
-            border: 1px solid #353e56;
+            background: var(--comfy-input-bg, #1f2333);
+            color: var(--fg-color, #e6e8f0);
+            border: 1px solid var(--border-color, #2d3247);
             border-radius: 5px;
             padding: 2px 6px;
             font-size: 11px;
@@ -90,15 +159,15 @@ function ensureStyles() {
             align-items: center;
             justify-content: space-between;
             font-size: 11px;
-            color: #9aa7c2;
+            color: var(--descrip-text, var(--fg-color, #9aa7c2));
             font-weight: 600;
         }
         .zvc-textarea {
             width: 100%;
             resize: vertical;
-            background: #0d1017;
-            color: #eef3fc;
-            border: 1px solid #30394f;
+            background: var(--comfy-input-bg, #1f2333);
+            color: var(--fg-color, #e6e8f0);
+            border: 1px solid var(--border-color, #2d3247);
             border-radius: 6px;
             padding: 7px 8px;
             font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -123,8 +192,8 @@ function ensureStyles() {
             flex: 1 1 90px;
             min-height: 76px;
             overflow-y: auto;
-            background: #0e1119;
-            border: 1px solid #262d3f;
+            background: var(--comfy-input-bg, #1f2333);
+            border: 1px solid var(--border-color, #2d3247);
             border-radius: 6px;
             padding: 6px;
             display: flex;
@@ -132,7 +201,8 @@ function ensureStyles() {
             gap: 6px;
         }
         .zvc-empty {
-            color: #77839d;
+            color: var(--descrip-text, var(--fg-color, #77839d));
+            opacity: 0.78;
             font-style: italic;
             font-size: 11px;
             padding: 6px 4px;
@@ -155,51 +225,51 @@ function ensureStyles() {
             opacity: 0.85;
         }
         .zvc-msg.user {
-            background: #1d2b44;
-            border-color: #324a73;
-            color: #e6f0ff;
+            background: rgba(59, 130, 246, 0.14);
+            border-color: rgba(59, 130, 246, 0.38);
+            color: var(--fg-color, #e6e8f0);
             align-self: flex-end;
             max-width: 94%;
         }
         .zvc-msg.assistant.initial, .zvc-msg.assistant.refine {
-            background: #172522;
-            border-color: #294c42;
-            color: #e2f7f0;
+            background: rgba(16, 185, 129, 0.12);
+            border-color: rgba(16, 185, 129, 0.36);
+            color: var(--fg-color, #e6e8f0);
             align-self: flex-start;
             max-width: 96%;
         }
         .zvc-msg.assistant.discuss {
-            background: #231e36;
-            border-color: #42356b;
-            color: #ece6ff;
+            background: rgba(139, 92, 246, 0.14);
+            border-color: rgba(139, 92, 246, 0.38);
+            color: var(--fg-color, #e6e8f0);
             align-self: flex-start;
             max-width: 96%;
         }
         .zvc-msg.system {
-            background: #1b202d;
-            border-color: #313a4f;
-            color: #aebad4;
+            background: var(--comfy-menu-bg, #161822);
+            border-color: var(--border-color, #2d3247);
+            color: var(--descrip-text, var(--fg-color, #aebad4));
             font-size: 11px;
             align-self: stretch;
         }
         .zvc-msg.system.error {
-            background: rgba(127, 29, 29, 0.35);
+            background: rgba(239, 68, 68, 0.16);
             border-color: rgba(248, 113, 113, 0.5);
-            color: #fecaca;
+            color: var(--error-text, var(--fg-color, #fecaca));
         }
         .zvc-error-bar {
             display: none;
             padding: 5px 8px;
             border-radius: 5px;
             font-size: 11px;
-            background: rgba(185, 28, 28, 0.25);
+            background: rgba(239, 68, 68, 0.16);
             border: 1px solid rgba(248, 113, 113, 0.45);
-            color: #fecaca;
+            color: var(--error-text, var(--fg-color, #fecaca));
         }
         .zvc-error-bar.info {
             background: rgba(59, 130, 246, 0.16);
             border-color: rgba(96, 165, 250, 0.4);
-            color: #bfdbfe;
+            color: var(--fg-color, #e6e8f0);
         }
         .zvc-actions {
             display: flex;
@@ -208,9 +278,9 @@ function ensureStyles() {
             align-items: center;
         }
         .zvc-btn {
-            border: 1px solid #39435c;
-            background: #22293b;
-            color: #e6ecf7;
+            border: 1px solid var(--border-color, #2d3247);
+            background: var(--comfy-input-bg, #1f2333);
+            color: var(--fg-color, #e6e8f0);
             border-radius: 6px;
             padding: 5px 9px;
             font-size: 11.5px;
@@ -219,8 +289,8 @@ function ensureStyles() {
             transition: background 0.12s ease, border-color 0.12s ease, opacity 0.12s ease;
         }
         .zvc-btn:hover:not(:disabled) {
-            background: #2d364f;
-            border-color: #56658a;
+            background: var(--comfy-menu-bg, #161822);
+            border-color: var(--fg-color, #56658a);
         }
         .zvc-btn:disabled {
             opacity: 0.45;
@@ -231,50 +301,50 @@ function ensureStyles() {
             font-size: 11px;
         }
         .zvc-btn.refine {
-            background: #21406b;
-            border-color: #3b6fb5;
-            color: #eff6ff;
+            background: rgba(37, 99, 235, 0.24);
+            border-color: rgba(59, 130, 246, 0.55);
+            color: var(--fg-color, #eff6ff);
         }
         .zvc-btn.refine:hover:not(:disabled) {
-            background: #2b5287;
+            background: rgba(37, 99, 235, 0.36);
         }
         .zvc-btn.discuss {
-            background: #3b2a66;
-            border-color: #6c4ec2;
-            color: #f5f3ff;
+            background: rgba(124, 58, 237, 0.24);
+            border-color: rgba(139, 92, 246, 0.55);
+            color: var(--fg-color, #f5f3ff);
         }
         .zvc-btn.discuss:hover:not(:disabled) {
-            background: #4c3782;
+            background: rgba(124, 58, 237, 0.36);
         }
         .zvc-btn.continue {
-            background: #1a5c39;
-            border-color: #2f9c62;
-            color: #ecfdf5;
+            background: rgba(22, 163, 74, 0.25);
+            border-color: rgba(34, 197, 94, 0.55);
+            color: var(--fg-color, #ecfdf5);
             margin-left: auto;
         }
         .zvc-btn.continue:hover:not(:disabled) {
-            background: #22784b;
+            background: rgba(22, 163, 74, 0.38);
         }
         .zvc-btn.cancel {
-            background: #5c1f27;
-            border-color: #9e3543;
-            color: #fff1f2;
+            background: rgba(220, 38, 38, 0.24);
+            border-color: rgba(239, 68, 68, 0.55);
+            color: var(--fg-color, #fff1f2);
         }
         .zvc-btn.cancel:hover:not(:disabled) {
-            background: #782732;
+            background: rgba(220, 38, 38, 0.36);
         }
         .zvc-btn.stop {
-            background: #6b4214;
-            border-color: #c27821;
-            color: #fef3c7;
+            background: rgba(217, 119, 6, 0.24);
+            border-color: rgba(245, 158, 11, 0.55);
+            color: var(--fg-color, #fef3c7);
         }
         .zvc-btn.stop:hover:not(:disabled) {
-            background: #8a561a;
+            background: rgba(217, 119, 6, 0.36);
         }
         .zvc-msg.streaming {
-            background: #182334;
-            border-color: #3b6fb5;
-            color: #dbeafe;
+            background: rgba(59, 130, 246, 0.14);
+            border-color: rgba(59, 130, 246, 0.48);
+            color: var(--fg-color, #e6e8f0);
             align-self: flex-start;
             max-width: 96%;
         }
@@ -283,8 +353,9 @@ function ensureStyles() {
             max-height: 140px;
             overflow-y: auto;
             padding: 7px 9px;
-            background: #0c1018;
-            border: 1px solid #2b354d;
+            background: var(--comfy-input-bg, #1f2333);
+            color: var(--fg-color, #e6e8f0);
+            border: 1px solid var(--border-color, #2d3247);
             border-radius: 6px;
             font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
             font-size: 11px;
@@ -292,14 +363,14 @@ function ensureStyles() {
             white-space: pre-wrap;
         }
         .zvc-diff-add {
-            background: rgba(34, 197, 94, 0.22);
-            color: #86efac;
+            background: rgba(34, 197, 94, 0.24);
+            color: var(--fg-color, #86efac);
             border-radius: 3px;
             padding: 0 2px;
         }
         .zvc-diff-del {
-            background: rgba(239, 68, 68, 0.22);
-            color: #fca5a5;
+            background: rgba(239, 68, 68, 0.24);
+            color: var(--fg-color, #fca5a5);
             text-decoration: line-through;
             border-radius: 3px;
             padding: 0 2px;
@@ -329,7 +400,7 @@ function ensureStyles() {
             border-radius: 5px;
             background: rgba(251, 191, 36, 0.16);
             border: 1px solid rgba(251, 191, 36, 0.45);
-            color: #fde68a;
+            color: var(--fg-color, #fde68a);
             font-size: 11px;
         }
 
@@ -348,9 +419,9 @@ function ensureStyles() {
         .zvc-modal {
             width: min(1120px, 94vw);
             height: min(820px, 90vh);
-            background: #141720;
-            color: #e6ecf7;
-            border: 1px solid #354059;
+            background: var(--comfy-menu-bg, #161822);
+            color: var(--fg-color, #e6e8f0);
+            border: 1px solid var(--border-color, #2d3247);
             border-radius: 12px;
             box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
             display: flex;
@@ -364,8 +435,8 @@ function ensureStyles() {
             align-items: center;
             justify-content: space-between;
             padding: 12px 16px;
-            background: #1a1f2c;
-            border-bottom: 1px solid #2c3448;
+            background: var(--comfy-input-bg, #1f2333);
+            border-bottom: 1px solid var(--border-color, #2d3247);
             gap: 10px;
         }
         .zvc-modal-title {
@@ -400,8 +471,8 @@ function ensureStyles() {
             display: none;
             align-items: center;
             justify-content: center;
-            background: #0b0e15;
-            border: 1px solid #262e40;
+            background: var(--comfy-input-bg, #1f2333);
+            border: 1px solid var(--border-color, #2d3247);
             border-radius: 8px;
             padding: 6px;
             max-height: 220px;
@@ -430,6 +501,20 @@ function ensureStyles() {
         }
     `;
     document.head.appendChild(style);
+}
+
+function setWidgetValueWithEvents(widget, value) {
+    if (!widget) return;
+    widget.value = value;
+    if (widget.inputEl) {
+        widget.inputEl.value = value;
+        try {
+            widget.inputEl.dispatchEvent(new Event("input", { bubbles: true }));
+            widget.inputEl.dispatchEvent(new Event("change", { bubbles: true }));
+        } catch (_e) {
+            // Ignore in non-DOM test environments
+        }
+    }
 }
 
 function stopCanvasPropagation(el) {
@@ -595,7 +680,7 @@ function createVisionChatController(node) {
     ensureStyles();
 
     const state = {
-        node_id: String(node.id ?? ""),
+        node_id: getQualifiedNodeId(node) || String(node.id ?? ""),
         session_token: "",
         status: "idle",
         error: "",
@@ -608,15 +693,22 @@ function createVisionChatController(node) {
         chat_log: [],
         thumbnail_uri: "",
         can_reply: false,
+        has_source_image: false,
         turn_count: 0,
+        state_rev: 0,
     };
 
     let localPromptDirty = false;
+    let isProgrammaticSync = false;
     let draftReply = "";
     let modalRefs = null;
     let escHandler = null;
     let showDiff = false;
     let focusBox = null; // [x0, y0, x1, y1] normalized 0..1
+    let isDestroyed = false;
+    let suppressNextBlurCommit = false;
+    let actionQueue = Promise.resolve();
+    const promptSendingButtons = new Set();
     const streamingState = { active: false, mode: "", text: "" };
 
     // Build inline DOM panel
@@ -718,32 +810,63 @@ function createVisionChatController(node) {
     actionsRow.append(refineBtn, discussBtn, stopBtn, cancelBtn, continueBtn);
     root.append(header, promptLabel, promptBox, errorBar, chatLabel, chatLogEl, replyBox, actionsRow);
 
-    async function sendAction(action, extra = {}) {
-        const nodeId = String(node.id ?? state.node_id ?? "");
-        const body = {
-            node_id: nodeId,
-            session_token: state.session_token || "",
-            action,
-            ...extra,
-        };
-        try {
-            const res = await api.fetchApi("/ziggart/vision_chat/action", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify(body),
-            });
-            const data = await res.json();
-            if (data?.state) {
-                applyServerState(data.state, { forcePromptSync: action !== "update_prompt" });
-            }
-            if (data && data.ok === false && data.error) {
-                showError(data.error, false);
-            }
-            return data;
-        } catch (err) {
-            showError(`Request failed: ${err?.message || err}`, false);
-            return null;
+    function enqueueAction(fn) {
+        const next = actionQueue.then(fn, fn);
+        actionQueue = next.catch(() => {});
+        return next;
+    }
+
+    function resolveOutboundNodeId() {
+        const stateId = String(state.node_id || "").trim();
+        const qid = getQualifiedNodeId(node);
+        if (stateId && stateId !== "-1" && (stateId.includes(":") || !qid)) {
+            return stateId;
         }
+        return qid || stateId || String(node.id ?? "");
+    }
+
+    async function sendAction(action, extra = {}) {
+        return enqueueAction(async () => {
+            if (isDestroyed) return null;
+            const nodeId = resolveOutboundNodeId();
+            const body = {
+                node_id: nodeId,
+                session_token: state.session_token || "",
+                action,
+                ...extra,
+            };
+            try {
+                const res = await api.fetchApi("/ziggart/vision_chat/action", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify(body),
+                });
+                const data = await res.json();
+                if (isDestroyed) return data;
+                const tokenMismatch =
+                    Boolean(data && data.ok === false) &&
+                    (!data?.state?.session_token || /session token/i.test(String(data?.error || "")));
+                if (data?.state) {
+                    applyServerState(data.state, {
+                        forcePromptSync: action !== "update_prompt",
+                        fromHttp: true,
+                        preserveTokenOnMissing: tokenMismatch,
+                    });
+                }
+                if (tokenMismatch) {
+                    await hydrateFromServer();
+                }
+                if (data && data.ok === false && data.error) {
+                    showError(data.error, false);
+                }
+                return data;
+            } catch (err) {
+                if (!isDestroyed) {
+                    showError(`Request failed: ${err?.message || err}`, false);
+                }
+                return null;
+            }
+        });
     }
 
     function showError(msg, isInfo = false) {
@@ -852,11 +975,32 @@ function createVisionChatController(node) {
     }
 
     function bindInputHandlers(pBox, rBox, vSel, uBtn, rstBtn, refBtn, discBtn, stpBtn, contBtn, cancBtn) {
-        pBox.addEventListener("input", () => syncPromptFromInput(pBox.value, pBox));
-        pBox.addEventListener("blur", () => {
+        pBox.addEventListener("input", () => {
+            if (isProgrammaticSync) return;
+            syncPromptFromInput(pBox.value, pBox);
+        });
+        pBox.addEventListener("blur", (e) => {
+            const targetBtn = e?.relatedTarget;
+            const shouldSkip =
+                suppressNextBlurCommit ||
+                (targetBtn && promptSendingButtons.has(targetBtn));
+            suppressNextBlurCommit = false;
+            if (shouldSkip) return;
             commitManualEditIfDirty();
         });
-        rBox.addEventListener("input", () => syncReplyFromInput(rBox.value, rBox));
+        for (const btn of [refBtn, discBtn, contBtn]) {
+            if (!btn) continue;
+            promptSendingButtons.add(btn);
+            const markSuppress = () => {
+                suppressNextBlurCommit = true;
+            };
+            btn.addEventListener("pointerdown", markSuppress);
+            btn.addEventListener("mousedown", markSuppress);
+        }
+        rBox.addEventListener("input", () => {
+            if (isProgrammaticSync) return;
+            syncReplyFromInput(rBox.value, rBox);
+        });
         rBox.addEventListener("keydown", (e) => {
             if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
                 e.preventDefault();
@@ -940,13 +1084,35 @@ function createVisionChatController(node) {
         }
     }
 
-    function renderAll(forcePromptSync = false) {
-        if (forcePromptSync || !localPromptDirty) {
-            promptBox.value = state.current_prompt || "";
-            if (modalRefs) modalRefs.promptBox.value = state.current_prompt || "";
+    function setDomFieldValue(el, val) {
+        if (!el) return;
+        const nextVal = String(val ?? "");
+        if (el.value === nextVal) return;
+        el.value = nextVal;
+        try {
+            el.dispatchEvent(new Event("input", { bubbles: true }));
+            el.dispatchEvent(new Event("change", { bubbles: true }));
+        } catch (_e) {
+            // Ignore in non-DOM test environments
         }
-        replyBox.value = draftReply;
-        if (modalRefs) modalRefs.replyBox.value = draftReply;
+    }
+
+    function renderAll(forcePromptSync = false) {
+        isProgrammaticSync = true;
+        try {
+            if (forcePromptSync || !localPromptDirty) {
+                setDomFieldValue(promptBox, state.current_prompt || "");
+                if (modalRefs) setDomFieldValue(modalRefs.promptBox, state.current_prompt || "");
+            }
+            setDomFieldValue(replyBox, draftReply);
+            if (modalRefs) setDomFieldValue(modalRefs.replyBox, draftReply);
+        } finally {
+            isProgrammaticSync = false;
+        }
+        const promptWidget = node.widgets?.find((w) => w.name === "prompt_text");
+        if (promptWidget && state.current_prompt && promptWidget.inputEl) {
+            setWidgetValueWithEvents(promptWidget, state.current_prompt);
+        }
 
         renderTarget({
             badgeEl,
@@ -980,7 +1146,10 @@ function createVisionChatController(node) {
     }
 
     function applyServerDelta(deltaPayload) {
-        if (!deltaPayload || typeof deltaPayload !== "object") return;
+        if (isDestroyed || !deltaPayload || typeof deltaPayload !== "object") return;
+        if (deltaPayload.node_id !== undefined && deltaPayload.node_id !== null && String(deltaPayload.node_id) !== "") {
+            state.node_id = String(deltaPayload.node_id);
+        }
         if (deltaPayload.session_token && state.session_token && deltaPayload.session_token !== state.session_token) {
             return;
         }
@@ -1000,10 +1169,33 @@ function createVisionChatController(node) {
     }
 
     function applyServerState(incoming, opts = {}) {
-        if (!incoming || typeof incoming !== "object") return;
-        const tokenChanged =
-            incoming.session_token && incoming.session_token !== state.session_token;
+        if (isDestroyed || !incoming || typeof incoming !== "object") return;
+        const incomingToken = String(incoming.session_token || "");
+        const currentToken = String(state.session_token || "");
+        const hasIncomingRev =
+            incoming.state_rev !== undefined &&
+            incoming.state_rev !== null &&
+            Number.isFinite(Number(incoming.state_rev));
+        const incomingRev = hasIncomingRev ? Number(incoming.state_rev) : null;
+        const currentRev = Number.isFinite(Number(state.state_rev)) ? Number(state.state_rev) : 0;
+
+        if (hasIncomingRev) {
+            const sameSession =
+                (incomingToken && currentToken && incomingToken === currentToken) ||
+                (!incomingToken && !currentToken);
+            if (sameSession) {
+                if (incomingRev < currentRev) return;
+                if ((opts.fromHttp || opts.isWs) && incomingRev === currentRev && currentToken && currentRev > 0) {
+                    return;
+                }
+            }
+        }
+
+        const tokenChanged = Boolean(incomingToken && incomingToken !== currentToken);
         Object.assign(state, incoming);
+        if (opts.preserveTokenOnMissing && !incomingToken && currentToken) {
+            state.session_token = currentToken;
+        }
         if (state.status !== "thinking") {
             streamingState.active = false;
             streamingState.text = "";
@@ -1023,7 +1215,7 @@ function createVisionChatController(node) {
         if (!modalRefs) return;
         modalRefs.cleanupThumbDrag?.();
         if (escHandler) {
-            window.removeEventListener("keydown", escHandler);
+            window.removeEventListener("keydown", escHandler, true);
             escHandler = null;
         }
         modalRefs.backdrop.remove();
@@ -1257,10 +1449,12 @@ function createVisionChatController(node) {
 
         escHandler = (e) => {
             if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
                 closeModal();
             }
         };
-        window.addEventListener("keydown", escHandler);
+        window.addEventListener("keydown", escHandler, true);
 
         renderAll(true);
     }
@@ -1268,16 +1462,37 @@ function createVisionChatController(node) {
     expandBtn.addEventListener("click", openModal);
 
     async function hydrateFromServer() {
-        const nodeId = String(node.id ?? "");
+        if (isDestroyed) return;
+        const nodeId = resolveOutboundNodeId();
         if (!nodeId || nodeId === "-1") return;
+        const startToken = state.session_token;
+        const startRev = Number(state.state_rev ?? 0);
         try {
             const res = await api.fetchApi(
                 `/ziggart/vision_chat/state?node_id=${encodeURIComponent(nodeId)}`
             );
-            if (!res.ok) return;
+            if (!res.ok || isDestroyed) return;
             const data = await res.json();
+            if (isDestroyed) return;
             if (data?.ok && data.state) {
-                applyServerState(data.state, { forcePromptSync: true });
+                const wsAdvancedSession =
+                    state.session_token !== startToken &&
+                    data.state.session_token !== state.session_token;
+                const wsAdvancedRev =
+                    data.state.session_token === state.session_token &&
+                    Number(data.state.state_rev ?? 0) < Number(state.state_rev ?? 0);
+                if (wsAdvancedSession || wsAdvancedRev) {
+                    return;
+                }
+                if (
+                    state.session_token &&
+                    data.state.session_token === state.session_token &&
+                    Number(data.state.state_rev ?? 0) <= Number(state.state_rev ?? 0) &&
+                    Number(state.state_rev ?? 0) > startRev
+                ) {
+                    return;
+                }
+                applyServerState(data.state, { forcePromptSync: true, fromHttp: true });
             }
         } catch (_err) {
             // Ignore transient fetch errors during startup.
@@ -1291,27 +1506,46 @@ function createVisionChatController(node) {
         applyServerState,
         applyServerDelta,
         hydrateFromServer,
+        setQualifiedNodeId(qid) {
+            if (qid) state.node_id = String(qid);
+        },
+        getQualifiedNodeId() {
+            return String(state.node_id || "");
+        },
         destroy() {
+            isDestroyed = true;
             closeModal();
         },
     };
 }
 
+function resolveController(rawNodeId) {
+    if (rawNodeId === undefined || rawNodeId === null) return null;
+    const key = String(rawNodeId);
+    const direct = activeNodeControllers.get(key);
+    if (direct) return direct;
+    const graphNode = findNodeByAnyId(app?.graph, key);
+    const ctrl = graphNode?._ziggartVisionChatController || null;
+    if (ctrl) {
+        ctrl.setQualifiedNodeId?.(key);
+        activeNodeControllers.set(key, ctrl);
+    }
+    return ctrl;
+}
+
 api.addEventListener("ziggart-vision-chat-state", (event) => {
     const detail = event?.detail;
     if (!detail || detail.node_id === undefined) return;
-    const key = String(detail.node_id);
-    const ctrl = activeNodeControllers.get(key);
+    const ctrl = resolveController(detail.node_id);
     if (ctrl) {
-        ctrl.applyServerState(detail);
+        ctrl.applyServerState(detail, { isWs: true });
     }
 });
 
 api.addEventListener("ziggart-vision-chat-delta", (event) => {
     const detail = event?.detail;
     if (!detail || detail.node_id === undefined) return;
-    const key = String(detail.node_id);
-    const ctrl = activeNodeControllers.get(key);
+    const ctrl = resolveController(detail.node_id);
     if (ctrl) {
         ctrl.applyServerDelta(detail);
     }
@@ -1333,23 +1567,59 @@ app.registerExtension({
             node._ziggartVisionChatController = controller;
 
             if (typeof node.addDOMWidget === "function") {
-                node.addDOMWidget("vision_chat_panel", "ziggart_vision_chat", controller.root, {
+                const domWidget = node.addDOMWidget("vision_chat_panel", "ziggart_vision_chat", controller.root, {
                     serialize: false,
                     getMinHeight: () => 390,
                 });
+                if (domWidget) {
+                    domWidget.serialize = false;
+                }
             }
 
             if (!node.size || node.size[0] < 460 || node.size[1] < 640) {
                 node.setSize?.([Math.max(460, node.size?.[0] || 460), Math.max(660, node.size?.[1] || 660)]);
             }
 
+            let isRemoved = false;
+            let registerTimer = null;
+            let registeredKey = null;
+
             const registerId = () => {
-                if (node.id !== undefined && node.id !== null && String(node.id) !== "-1") {
-                    activeNodeControllers.set(String(node.id), controller);
-                    controller.hydrateFromServer();
+                if (isRemoved) return;
+                const qid = getQualifiedNodeId(node);
+                if (!qid || qid === "-1") return;
+                if (registeredKey && registeredKey !== qid) {
+                    if (activeNodeControllers.get(registeredKey) === controller) {
+                        activeNodeControllers.delete(registeredKey);
+                    }
+                }
+                registeredKey = qid;
+                activeNodeControllers.set(qid, controller);
+                controller.setQualifiedNodeId(qid);
+                controller.hydrateFromServer();
+            };
+
+            node._ziggartVisionChatRegister = registerId;
+            node._ziggartVisionChatCleanup = () => {
+                isRemoved = true;
+                if (registerTimer !== null) {
+                    clearTimeout(registerTimer);
+                    registerTimer = null;
+                }
+                if (registeredKey && activeNodeControllers.get(registeredKey) === controller) {
+                    activeNodeControllers.delete(registeredKey);
+                }
+                registeredKey = null;
+                const qid = controller.getQualifiedNodeId();
+                if (qid && activeNodeControllers.get(qid) === controller) {
+                    activeNodeControllers.delete(qid);
                 }
             };
-            setTimeout(registerId, 50);
+
+            registerTimer = setTimeout(() => {
+                registerTimer = null;
+                registerId();
+            }, 50);
 
             return r;
         };
@@ -1357,8 +1627,12 @@ app.registerExtension({
         const onConfigure = nodeType.prototype.onConfigure;
         nodeType.prototype.onConfigure = function () {
             const r = onConfigure ? onConfigure.apply(this, arguments) : undefined;
-            if (this._ziggartVisionChatController && this.id !== undefined && this.id !== null) {
-                activeNodeControllers.set(String(this.id), this._ziggartVisionChatController);
+            if (typeof this._ziggartVisionChatRegister === "function") {
+                this._ziggartVisionChatRegister();
+            } else if (this._ziggartVisionChatController && this.id !== undefined && this.id !== null) {
+                const qid = getQualifiedNodeId(this) || String(this.id);
+                activeNodeControllers.set(qid, this._ziggartVisionChatController);
+                this._ziggartVisionChatController.setQualifiedNodeId?.(qid);
                 this._ziggartVisionChatController.hydrateFromServer();
             }
             return r;
@@ -1366,6 +1640,7 @@ app.registerExtension({
 
         const onRemoved = nodeType.prototype.onRemoved;
         nodeType.prototype.onRemoved = function () {
+            this._ziggartVisionChatCleanup?.();
             if (this.id !== undefined && this.id !== null) {
                 const existing = activeNodeControllers.get(String(this.id));
                 if (existing === this._ziggartVisionChatController) {

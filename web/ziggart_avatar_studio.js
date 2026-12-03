@@ -10,6 +10,49 @@ import { api } from "../../scripts/api.js";
 
 const STUDIO_NODE_NAME = "ZiggartVRMPoseAndMocapStudio";
 
+function setWidgetValueWithEvents(widget, value) {
+    if (!widget || widget.value === value) return;
+    widget.value = value;
+    if (widget.inputEl) {
+        widget.inputEl.value = value;
+        try {
+            widget.inputEl.dispatchEvent(new Event("input", { bubbles: true }));
+            widget.inputEl.dispatchEvent(new Event("change", { bubbles: true }));
+        } catch (_e) {
+            // Ignore in non-DOM test environments
+        }
+    }
+}
+
+function getAvatarThemeColors() {
+    const fallback = {
+        bgTop: "#171a26",
+        bgBottom: "#0e1017",
+        border: "#34394c",
+        hudBg: "rgba(15, 18, 28, 0.78)",
+        fg: "#60cdff",
+    };
+    try {
+        if (typeof document === "undefined" || !document.documentElement || typeof getComputedStyle !== "function") {
+            return fallback;
+        }
+        const cs = getComputedStyle(document.documentElement);
+        const readVar = (name, fb) => {
+            const v = cs.getPropertyValue(name)?.trim();
+            return v || fb;
+        };
+        return {
+            bgTop: readVar("--comfy-input-bg", fallback.bgTop),
+            bgBottom: readVar("--comfy-menu-bg", fallback.bgBottom),
+            border: readVar("--border-color", fallback.border),
+            hudBg: readVar("--comfy-menu-bg", fallback.hudBg),
+            fg: readVar("--fg-color", fallback.fg),
+        };
+    } catch (_e) {
+        return fallback;
+    }
+}
+
 // Canonical 3D humanoid rest skeleton for interactive viewport + physics preview
 const REST_BONES = {
     hips: { parent: null, pos: [0.0, -0.05, 0.0] },
@@ -108,6 +151,9 @@ app.registerExtension({
 
             const studioState = {
                 liveWebcamActive: false,
+                isStartingWebcam: false,
+                isRecording: false,
+                isRemoved: false,
                 videoEl: null,
                 audioCtx: null,
                 analyser: null,
@@ -139,6 +185,8 @@ app.registerExtension({
                 offscreenTrackCanvas: document.createElement("canvas"),
                 offscreenRenderCanvas: document.createElement("canvas"),
                 animFrameId: null,
+                recordingTimer: null,
+                stopRecording: null,
                 lastPhysicsMs: performance.now(),
             };
             studioState.offscreenTrackCanvas.width = 96;
@@ -184,7 +232,7 @@ app.registerExtension({
                     if (Array.isArray(recordedFrames) && recordedFrames.length > 0) {
                         widgetData.recorded_frames = recordedFrames;
                     }
-                    jsonW.value = JSON.stringify(widgetData);
+                    setWidgetValueWithEvents(jsonW, JSON.stringify(widgetData));
                 }
                 try {
                     await api.fetchApi("/ziggart/avatar/sync_capture", {
@@ -212,9 +260,10 @@ app.registerExtension({
                     const avg = sum / 34.0 / 255.0;
                     const targetMouth = Math.min(1.0, Math.max(0.0, (avg - 0.06) * 2.8));
                     studioState.expressions.aa = studioState.expressions.aa * 0.55 + targetMouth * 0.45;
-                    if (getW("mouth_open_aa")) {
-                        getW("mouth_open_aa").value = Math.round(studioState.expressions.aa * 100) / 100;
-                    }
+                    setWidgetValueWithEvents(
+                        getW("mouth_open_aa"),
+                        Math.round(studioState.expressions.aa * 100) / 100
+                    );
                 }
 
                 // 2. Fast Optical Face/Head/Hand Centroid Tracker on 96x72 downsampled webcam frame
@@ -266,9 +315,9 @@ app.registerExtension({
                     studioState.rotations.head = [newPitch, newYaw, newRoll];
                     studioState.rotations.chest = [newPitch * 0.25, newYaw * 0.35, newRoll * 0.30];
 
-                    if (getW("head_yaw")) getW("head_yaw").value = Math.round(newYaw);
-                    if (getW("head_pitch")) getW("head_pitch").value = Math.round(newPitch);
-                    if (getW("head_roll")) getW("head_roll").value = Math.round(newRoll);
+                    setWidgetValueWithEvents(getW("head_yaw"), Math.round(newYaw));
+                    setWidgetValueWithEvents(getW("head_pitch"), Math.round(newPitch));
+                    setWidgetValueWithEvents(getW("head_roll"), Math.round(newRoll));
                 }
 
                 // Hand raise tracking -> raises left/right avatar arms & spawns fun emote particles!
@@ -303,11 +352,15 @@ app.registerExtension({
             let viewportWidget = null;
 
             // Step Verlet Spring-Bone Hair Physics & Render 3D Avatar Scene
-            function renderAvatarScene(ctx, width, height) {
-                const nowMs = performance.now();
-                const dt = Math.min(0.05, Math.max(0.001, (nowMs - (studioState.lastPhysicsMs || nowMs)) / 1000.0));
-                studioState.lastPhysicsMs = nowMs;
-                const physicsScale = dt / (1.0 / 60.0);
+            function renderAvatarScene(ctx, width, height, opts = {}) {
+                const { updateHitMap = true, stepPhysics = true } = opts;
+                let physicsScale = 1.0;
+                if (stepPhysics) {
+                    const nowMs = performance.now();
+                    const dt = Math.min(0.05, Math.max(0.001, (nowMs - (studioState.lastPhysicsMs || nowMs)) / 1000.0));
+                    studioState.lastPhysicsMs = nowMs;
+                    physicsScale = dt / (1.0 / 60.0);
+                }
 
                 const bgMode = getW("background_mode")?.value || "dark_studio";
                 const azDeg = parseFloat(getW("camera_azimuth")?.value ?? 12.0);
@@ -344,10 +397,10 @@ app.registerExtension({
                     ctx.fillStyle = "rgba(12, 15, 24, 0.22)";
                     ctx.fillRect(0, 0, width, height);
                 } else {
+                    const theme = getAvatarThemeColors();
                     const grad = ctx.createLinearGradient(0, 0, 0, height);
-                    grad.addColorStop(0, "#171a26");
-                    grad.addColorStop(1, "#0e1017");
-                    ctx.fillRect(0, 0, width, height);
+                    grad.addColorStop(0, theme.bgTop);
+                    grad.addColorStop(1, theme.bgBottom);
                     ctx.fillStyle = grad;
                     ctx.fillRect(0, 0, width, height);
                 }
@@ -415,48 +468,50 @@ app.registerExtension({
                 const drawStrandLayer = (frontPass) => {
                     for (const strand of studioState.hairStrands) {
                         if (strand.isFront !== frontPass) continue;
-                        const scaledRoot = [
-                            strand.rootOffset[0] * chibiScale,
-                            strand.rootOffset[1] * chibiScale,
-                            strand.rootOffset[2] * chibiScale,
-                        ];
-                        const rotRoot = rotateVec3EulerDeg(scaledRoot, headRot[0], headRot[1], headRot[2]);
-                        strand.pts[0] = [
-                            headPos[0] + rotRoot[0],
-                            headPos[1] + rotRoot[1],
-                            headPos[2] + rotRoot[2],
-                        ];
-
-                        // Verlet integration + distance + stiffness constraint along strand chain
-                        for (let k = 1; k < strand.pts.length; k++) {
-                            const cur = strand.pts[k];
-                            const prev = strand.prevPts[k];
-                            const damping = Math.pow(0.82, physicsScale);
-                            const vx = (cur[0] - prev[0]) * damping;
-                            const vy = (cur[1] - prev[1]) * damping - 0.0045 * physicsScale; // Gravity
-                            const vz = (cur[2] - prev[2]) * damping;
-                            strand.prevPts[k] = [...cur];
-
-                            // Desired rest target relative to parent joint
-                            const ideal = [
-                                strand.pts[k - 1][0] + rotRoot[0] * 0.15,
-                                strand.pts[k - 1][1] - strand.segLen,
-                                strand.pts[k - 1][2] + rotRoot[2] * 0.15,
+                        if (stepPhysics) {
+                            const scaledRoot = [
+                                strand.rootOffset[0] * chibiScale,
+                                strand.rootOffset[1] * chibiScale,
+                                strand.rootOffset[2] * chibiScale,
                             ];
-                            let nx = cur[0] + vx + (ideal[0] - cur[0]) * 0.28;
-                            let ny = cur[1] + vy + (ideal[1] - cur[1]) * 0.28;
-                            let nz = cur[2] + vz + (ideal[2] - cur[2]) * 0.28;
-
-                            // Enforce segment length
-                            const dx = nx - strand.pts[k - 1][0];
-                            const dy = ny - strand.pts[k - 1][1];
-                            const dz = nz - strand.pts[k - 1][2];
-                            const d = Math.hypot(dx, dy, dz) || 1e-5;
-                            strand.pts[k] = [
-                                strand.pts[k - 1][0] + (dx / d) * strand.segLen,
-                                strand.pts[k - 1][1] + (dy / d) * strand.segLen,
-                                strand.pts[k - 1][2] + (dz / d) * strand.segLen,
+                            const rotRoot = rotateVec3EulerDeg(scaledRoot, headRot[0], headRot[1], headRot[2]);
+                            strand.pts[0] = [
+                                headPos[0] + rotRoot[0],
+                                headPos[1] + rotRoot[1],
+                                headPos[2] + rotRoot[2],
                             ];
+
+                            // Verlet integration + distance + stiffness constraint along strand chain
+                            for (let k = 1; k < strand.pts.length; k++) {
+                                const cur = strand.pts[k];
+                                const prev = strand.prevPts[k];
+                                const damping = Math.pow(0.82, physicsScale);
+                                const vx = (cur[0] - prev[0]) * damping;
+                                const vy = (cur[1] - prev[1]) * damping - 0.0045 * physicsScale; // Gravity
+                                const vz = (cur[2] - prev[2]) * damping;
+                                strand.prevPts[k] = [...cur];
+
+                                // Desired rest target relative to parent joint
+                                const ideal = [
+                                    strand.pts[k - 1][0] + rotRoot[0] * 0.15,
+                                    strand.pts[k - 1][1] - strand.segLen,
+                                    strand.pts[k - 1][2] + rotRoot[2] * 0.15,
+                                ];
+                                let nx = cur[0] + vx + (ideal[0] - cur[0]) * 0.28;
+                                let ny = cur[1] + vy + (ideal[1] - cur[1]) * 0.28;
+                                let nz = cur[2] + vz + (ideal[2] - cur[2]) * 0.28;
+
+                                // Enforce segment length
+                                const dx = nx - strand.pts[k - 1][0];
+                                const dy = ny - strand.pts[k - 1][1];
+                                const dz = nz - strand.pts[k - 1][2];
+                                const d = Math.hypot(dx, dy, dz) || 1e-5;
+                                strand.pts[k] = [
+                                    strand.pts[k - 1][0] + (dx / d) * strand.segLen,
+                                    strand.pts[k - 1][1] + (dy / d) * strand.segLen,
+                                    strand.pts[k - 1][2] + (dz / d) * strand.segLen,
+                                ];
+                            }
                         }
 
                         // Draw stylized ribbon hair card
@@ -580,19 +635,21 @@ app.registerExtension({
                     ctx.lineWidth = 1.5;
                     ctx.stroke();
                 }
-                if (viewportWidget) {
+                if (updateHitMap && viewportWidget) {
                     viewportWidget._boneScreenMap = screenMap;
                 }
 
                 // 8. Floating Fun Emote Particles
                 for (let i = studioState.particles.length - 1; i >= 0; i--) {
                     const pt = studioState.particles[i];
-                    pt.x += pt.vx;
-                    pt.y += pt.vy;
-                    pt.life -= 0.025;
-                    if (pt.life <= 0) {
-                        studioState.particles.splice(i, 1);
-                        continue;
+                    if (stepPhysics) {
+                        pt.x += pt.vx * physicsScale;
+                        pt.y += pt.vy * physicsScale;
+                        pt.life -= 0.025 * physicsScale;
+                        if (pt.life <= 0) {
+                            studioState.particles.splice(i, 1);
+                            continue;
+                        }
                     }
                     const sp = project3D([pt.x, pt.y, 0.15]);
                     ctx.font = "16px sans-serif";
@@ -604,19 +661,100 @@ app.registerExtension({
                 ctx.restore();
             }
 
+            let domViewportCanvas = null;
+            const drawViewportFrame = (ctx, ox, oy, cw, ch, renderOpts = {}) => {
+                const theme = getAvatarThemeColors();
+                ctx.save();
+                ctx.beginPath();
+                ctx.rect(ox, oy, cw, ch);
+                ctx.clip();
+                ctx.translate(ox, oy);
+
+                renderAvatarScene(ctx, cw, ch, {
+                    updateHitMap: true,
+                    stepPhysics: renderOpts.stepPhysics ?? true,
+                });
+
+                // HUD Status Overlay
+                ctx.fillStyle = theme.hudBg;
+                ctx.fillRect(6, 6, cw - 12, 22);
+                ctx.fillStyle = studioState.liveWebcamActive ? "#4ade80" : theme.fg;
+                ctx.font = "bold 11px sans-serif";
+                const statusTxt = studioState.liveWebcamActive
+                    ? "● LIVE WEBCAM MOCAP (60 FPS) — Move head, speak, or raise hands!"
+                    : `3D Pose Editor | Bone: [${studioState.selectedBone}] (Drag joint to rotate, Drag bg to orbit)`;
+                ctx.fillText(statusTxt, 12, 21);
+
+                ctx.restore();
+                ctx.strokeStyle = studioState.liveWebcamActive ? "#4ade80" : theme.border;
+                ctx.lineWidth = 1.5;
+                ctx.strokeRect(ox, oy, cw, ch);
+            };
+
+            const redrawDomViewport = (stepPhysics = true) => {
+                if (!domViewportCanvas) return;
+                const dCtx = domViewportCanvas.getContext("2d");
+                if (!dCtx) return;
+                dCtx.clearRect(0, 0, domViewportCanvas.width, domViewportCanvas.height);
+                drawViewportFrame(dCtx, 0, 0, domViewportCanvas.width, domViewportCanvas.height, { stepPhysics });
+            };
+
+            const stopLiveWebcam = () => {
+                studioState.liveWebcamActive = false;
+                if (studioState.analyser) {
+                    try {
+                        studioState.analyser.disconnect?.();
+                    } catch (_e) {
+                        // Ignore disconnect errors
+                    }
+                    studioState.analyser = null;
+                }
+                if (studioState.audioCtx) {
+                    if (studioState.audioCtx.state !== "closed" && typeof studioState.audioCtx.close === "function") {
+                        studioState.audioCtx.close().catch(() => {});
+                    }
+                    studioState.audioCtx = null;
+                }
+                if (studioState.videoEl) {
+                    try {
+                        studioState.videoEl.pause?.();
+                        studioState.videoEl.srcObject = null;
+                    } catch (_e) {
+                        // Ignore video teardown errors
+                    }
+                    studioState.videoEl = null;
+                }
+                if (studioState.mediaStream) {
+                    try {
+                        studioState.mediaStream.getTracks().forEach((t) => t.stop());
+                    } catch (_e) {
+                        // Ignore track stop errors
+                    }
+                    studioState.mediaStream = null;
+                }
+            };
+
             // Animation loop when Live Webcam or Pop-Out Broadcast Window is active
             const startLiveLoop = () => {
-                if (studioState.animFrameId) return;
+                if (studioState.animFrameId || studioState.isRemoved) return;
                 const tick = () => {
-                    if (!studioState.liveWebcamActive && (!studioState.popoutWin || studioState.popoutWin.closed)) {
+                    if (
+                        studioState.isRemoved ||
+                        (!studioState.liveWebcamActive && (!studioState.popoutWin || studioState.popoutWin.closed))
+                    ) {
                         studioState.animFrameId = null;
                         return;
                     }
                     updateLiveWebcamTracking();
 
                     // Render to offscreen 512x512 canvas for backend sync & Pop-Out Broadcast window
+                    // Step physics once per frame here; viewport renders reuse the stepped state.
                     const offCtx = studioState.offscreenRenderCanvas.getContext("2d");
-                    renderAvatarScene(offCtx, 512, 512);
+                    renderAvatarScene(offCtx, 512, 512, { updateHitMap: false, stepPhysics: true });
+
+                    if (domViewportCanvas) {
+                        redrawDomViewport(false);
+                    }
 
                     if (studioState.popoutWin && !studioState.popoutWin.closed) {
                         const popCanvas = studioState.popoutWin.document.getElementById("ziggart_broadcast_canvas");
@@ -633,48 +771,94 @@ app.registerExtension({
             };
 
             const toggleLiveWebcam = async () => {
+                if (studioState.isStartingWebcam || studioState.isRemoved) {
+                    return;
+                }
                 if (studioState.liveWebcamActive) {
-                    studioState.liveWebcamActive = false;
-                    if (studioState.mediaStream) {
-                        studioState.mediaStream.getTracks().forEach((t) => t.stop());
-                        studioState.mediaStream = null;
-                    }
+                    stopLiveWebcam();
+                    redrawDomViewport(false);
                     await syncToBackend();
                     app.graph?.setDirtyCanvas?.(true, true);
                     return;
                 }
 
+                studioState.isStartingWebcam = true;
+                let stream = null;
+                let video = null;
+                let aCtx = null;
                 try {
-                    const stream = await navigator.mediaDevices.getUserMedia({
+                    stream = await navigator.mediaDevices.getUserMedia({
                         video: { width: 640, height: 480, frameRate: 30 },
                         audio: true,
                     });
-                    studioState.mediaStream = stream;
-                    const video = document.createElement("video");
+                    if (studioState.isRemoved) {
+                        stream.getTracks().forEach((t) => t.stop());
+                        return;
+                    }
+                    video = document.createElement("video");
                     video.srcObject = stream;
                     video.muted = true;
                     video.playsInline = true;
                     await video.play();
-                    studioState.videoEl = video;
-
-                    // WebAudio Microphone Analyser for real-time vowel lip-sync
-                    const AudioContextCls = window.AudioContext || window.webkitAudioContext;
-                    if (AudioContextCls && stream.getAudioTracks().length > 0) {
-                        const aCtx = new AudioContextCls();
-                        const src = aCtx.createMediaStreamSource(stream);
-                        const analyser = aCtx.createAnalyser();
-                        analyser.fftSize = 128;
-                        src.connect(analyser);
-                        studioState.audioCtx = aCtx;
-                        studioState.analyser = analyser;
+                    if (studioState.isRemoved) {
+                        video.pause?.();
+                        video.srcObject = null;
+                        stream.getTracks().forEach((t) => t.stop());
+                        return;
                     }
 
+                    // WebAudio Microphone Analyser for real-time vowel lip-sync
+                    let analyser = null;
+                    const AudioContextCls = window.AudioContext || window.webkitAudioContext;
+                    if (AudioContextCls && stream.getAudioTracks().length > 0) {
+                        aCtx = new AudioContextCls();
+                        const src = aCtx.createMediaStreamSource(stream);
+                        analyser = aCtx.createAnalyser();
+                        analyser.fftSize = 128;
+                        src.connect(analyser);
+                        if (studioState.isRemoved) {
+                            if (aCtx.state !== "closed" && typeof aCtx.close === "function") {
+                                aCtx.close().catch(() => {});
+                            }
+                            video.pause?.();
+                            video.srcObject = null;
+                            stream.getTracks().forEach((t) => t.stop());
+                            return;
+                        }
+                    }
+
+                    studioState.mediaStream = stream;
+                    studioState.videoEl = video;
+                    studioState.audioCtx = aCtx;
+                    studioState.analyser = analyser;
                     studioState.liveWebcamActive = true;
-                    const modeW = getW("studio_mode");
-                    if (modeW) modeW.value = "Live Webcam Mocap Capture (Browser Studio)";
+                    setWidgetValueWithEvents(getW("studio_mode"), "Live Webcam Mocap Capture (Browser Studio)");
                     startLiveLoop();
                 } catch (err) {
-                    alert("Webcam / Microphone access denied or unavailable: " + err.message);
+                    if (aCtx && aCtx.state !== "closed" && typeof aCtx.close === "function") {
+                        aCtx.close().catch(() => {});
+                    }
+                    if (video) {
+                        try {
+                            video.pause?.();
+                            video.srcObject = null;
+                        } catch (_e) {
+                            // Ignore cleanup errors
+                        }
+                    }
+                    if (stream) {
+                        try {
+                            stream.getTracks().forEach((t) => t.stop());
+                        } catch (_e) {
+                            // Ignore cleanup errors
+                        }
+                    }
+                    stopLiveWebcam();
+                    if (!studioState.isRemoved) {
+                        alert("Webcam / Microphone access denied or unavailable: " + err.message);
+                    }
+                } finally {
+                    studioState.isStartingWebcam = false;
                 }
             };
 
@@ -706,52 +890,179 @@ app.registerExtension({
             };
 
             const recordFlowHMRTake = async () => {
-                if (studioState.recordingTimer) {
+                if (studioState.isRecording || studioState.recordingTimer || studioState.isRemoved) {
                     return;
                 }
-                if (!studioState.liveWebcamActive || !studioState.videoEl) {
-                    await toggleLiveWebcam();
-                }
-                const statusW = getW("studio_mode");
-                if (statusW) statusW.value = "FlowHMR Mocap Animation Drive";
+                studioState.isRecording = true;
+                try {
+                    if (!studioState.liveWebcamActive || !studioState.videoEl) {
+                        await toggleLiveWebcam();
+                    }
+                    if (studioState.isRemoved || !studioState.liveWebcamActive || !studioState.videoEl) {
+                        return;
+                    }
+                    setWidgetValueWithEvents(getW("studio_mode"), "FlowHMR Mocap Animation Drive");
 
-                // Collect 3 seconds of pose / frame snapshots (30 fps = 90 frames)
-                const framesCollected = [];
-                const startTime = Date.now();
-                const sampleInterval = 1000 / 30;
+                    // Collect 3 seconds of pose / frame snapshots (30 fps = 90 frames)
+                    const framesCollected = [];
+                    const startTime = Date.now();
+                    const sampleInterval = 1000 / 30;
 
-                studioState.recordingTimer = setInterval(() => {
-                    const elapsed = (Date.now() - startTime) / 1000;
-                    if (elapsed >= 3.0) {
+                    await new Promise((resolve) => {
+                        const finishRecording = () => {
+                            if (studioState.recordingTimer) {
+                                clearInterval(studioState.recordingTimer);
+                                studioState.recordingTimer = null;
+                            }
+                            studioState.stopRecording = null;
+                            resolve();
+                        };
+                        studioState.stopRecording = finishRecording;
+                        studioState.recordingTimer = setInterval(() => {
+                            if (studioState.isRemoved || !studioState.liveWebcamActive) {
+                                finishRecording();
+                                return;
+                            }
+                            const elapsed = (Date.now() - startTime) / 1000;
+                            if (elapsed >= 3.0) {
+                                finishRecording();
+                                const offCtx = studioState.offscreenRenderCanvas.getContext("2d");
+                                renderAvatarScene(offCtx, 512, 512, { updateHitMap: false, stepPhysics: false });
+                                syncToBackend(framesCollected);
+                                alert(`✨ FlowHMR Mocap take recorded (3.0s, ${framesCollected.length} frames)! Wired to FlowHMR Animation Drive.`);
+                            } else {
+                                framesCollected.push(JSON.parse(JSON.stringify(studioState.rotations)));
+                            }
+                        }, sampleInterval);
+                    });
+                } finally {
+                    if (studioState.recordingTimer) {
                         clearInterval(studioState.recordingTimer);
                         studioState.recordingTimer = null;
-                        const offCtx = studioState.offscreenRenderCanvas.getContext("2d");
-                        renderAvatarScene(offCtx, 512, 512);
-                        syncToBackend(framesCollected);
-                        alert(`✨ FlowHMR Mocap take recorded (3.0s, ${framesCollected.length} frames)! Wired to FlowHMR Animation Drive.`);
-                    } else {
-                        framesCollected.push(JSON.parse(JSON.stringify(studioState.rotations)));
                     }
-                }, sampleInterval);
+                    studioState.stopRecording = null;
+                    studioState.isRecording = false;
+                }
+            };
+
+            const ensureCaptureStudioMode = () => {
+                const modeW = getW("studio_mode");
+                const curMode = String(modeW?.value || "");
+                if (!curMode.includes("Live Webcam") && !curMode.includes("FlowHMR")) {
+                    setWidgetValueWithEvents(modeW, "Live Webcam Mocap Capture (Browser Studio)");
+                }
             };
 
             // Add Interactive Control Buttons to the Node
             if (typeof this.addWidget === "function") {
-                this.addWidget("button", "🎥 Toggle Live Webcam & Mic Mocap (Replace Me!)", null, () => {
-                    toggleLiveWebcam();
-                });
-                this.addWidget("button", "✨ Record Take & Bake FlowHMR Mocap (3s)", null, () => {
-                    recordFlowHMRTake();
-                });
-                this.addWidget("button", "🗗 Pop-Out Broadcast Window (OBS / Zoom / Discord)", null, () => {
-                    openBroadcastWindow();
-                });
-                this.addWidget("button", "📸 Capture Pose & Frame to Workflow", null, () => {
-                    const offCtx = studioState.offscreenRenderCanvas.getContext("2d");
-                    renderAvatarScene(offCtx, 512, 512);
-                    syncToBackend();
-                });
+                const studioButtons = [
+                    this.addWidget("button", "🎥 Toggle Live Webcam & Mic Mocap (Replace Me!)", null, () => {
+                        toggleLiveWebcam();
+                    }),
+                    this.addWidget("button", "✨ Record Take & Bake FlowHMR Mocap (3s)", null, () => {
+                        recordFlowHMRTake();
+                    }),
+                    this.addWidget("button", "🗗 Pop-Out Broadcast Window (OBS / Zoom / Discord)", null, () => {
+                        openBroadcastWindow();
+                    }),
+                    this.addWidget("button", "📸 Capture Pose & Frame to Workflow", null, () => {
+                        setWidgetValueWithEvents(getW("studio_mode"), "Live Webcam Mocap Capture (Browser Studio)");
+                        const offCtx = studioState.offscreenRenderCanvas.getContext("2d");
+                        renderAvatarScene(offCtx, 512, 512, { updateHitMap: false, stepPhysics: false });
+                        syncToBackend();
+                        app.graph?.setDirtyCanvas?.(true, true);
+                    }),
+                ];
+                for (const btn of studioButtons) {
+                    if (btn) btn.serialize = false;
+                }
             }
+
+            const handleViewportPointer = (eventType, lx, ly, cw, ch) => {
+                if (lx < 0 || lx > cw || ly < 0 || ly > ch) {
+                    if (eventType === "pointerup") {
+                        studioState.draggingBone = false;
+                        studioState.orbitDragging = false;
+                    }
+                    return false;
+                }
+
+                if (eventType === "pointerdown") {
+                    studioState.lastMouse = [lx, ly];
+                    const map = viewportWidget?._boneScreenMap || {};
+                    for (const [bName, sp] of Object.entries(map)) {
+                        if (Math.hypot(lx - sp[0], ly - sp[1]) <= 14) {
+                            studioState.selectedBone = bName;
+                            studioState.draggingBone = true;
+                            redrawDomViewport();
+                            app.graph?.setDirtyCanvas?.(true, false);
+                            return true;
+                        }
+                    }
+                    studioState.orbitDragging = true;
+                    return true;
+                } else if (eventType === "pointermove") {
+                    const dx = lx - studioState.lastMouse[0];
+                    const dy = ly - studioState.lastMouse[1];
+                    studioState.lastMouse = [lx, ly];
+
+                    if (studioState.draggingBone) {
+                        const b = studioState.selectedBone;
+                        const cur = studioState.rotations[b] || [0, 0, 0];
+                        studioState.rotations[b] = [
+                            Math.max(-90, Math.min(90, cur[0] + dy * 0.6)),
+                            Math.max(-90, Math.min(90, cur[1] + dx * 0.6)),
+                            cur[2],
+                        ];
+                        if (b === "head") {
+                            setWidgetValueWithEvents(
+                                getW("head_pitch"),
+                                Math.max(-45, Math.min(45, Math.round(studioState.rotations.head[0])))
+                            );
+                            setWidgetValueWithEvents(
+                                getW("head_yaw"),
+                                Math.max(-65, Math.min(65, Math.round(studioState.rotations.head[1])))
+                            );
+                        }
+                        redrawDomViewport();
+                        app.graph?.setDirtyCanvas?.(true, false);
+                        return true;
+                    } else if (studioState.orbitDragging) {
+                        const azW = getW("camera_azimuth");
+                        const elW = getW("camera_elevation");
+                        if (azW) {
+                            let nextAz = Math.round((parseFloat(azW.value) || 0) + dx * 0.8);
+                            while (nextAz > 180) nextAz -= 360;
+                            while (nextAz < -180) nextAz += 360;
+                            setWidgetValueWithEvents(azW, nextAz);
+                        }
+                        if (elW) {
+                            setWidgetValueWithEvents(
+                                elW,
+                                Math.max(-60, Math.min(60, Math.round((parseFloat(elW.value) || 0) + dy * 0.5)))
+                            );
+                        }
+                        redrawDomViewport();
+                        app.graph?.setDirtyCanvas?.(true, false);
+                        return true;
+                    }
+                } else if (eventType === "pointerup") {
+                    if (studioState.draggingBone || studioState.orbitDragging) {
+                        const wasDraggingBone = studioState.draggingBone;
+                        studioState.draggingBone = false;
+                        studioState.orbitDragging = false;
+                        if (wasDraggingBone) {
+                            ensureCaptureStudioMode();
+                        }
+                        const offCtx = studioState.offscreenRenderCanvas.getContext("2d");
+                        renderAvatarScene(offCtx, 512, 512, { updateHitMap: false, stepPhysics: false });
+                        redrawDomViewport(false);
+                        syncToBackend();
+                        return true;
+                    }
+                }
+                return false;
+            };
 
             // Add Embedded Interactive 3D Viewport Canvas Widget
             viewportWidget = {
@@ -768,113 +1079,99 @@ app.registerExtension({
                     const ox = pad;
                     const oy = y + 6;
                     this._rect = { ox, oy, cw, ch };
-
-                    ctx.save();
-                    ctx.beginPath();
-                    ctx.rect(ox, oy, cw, ch);
-                    ctx.clip();
-                    ctx.translate(ox, oy);
-
-                    renderAvatarScene(ctx, cw, ch);
-
-                    // HUD Status Overlay
-                    ctx.fillStyle = "rgba(15, 18, 28, 0.78)";
-                    ctx.fillRect(6, 6, cw - 12, 22);
-                    ctx.fillStyle = studioState.liveWebcamActive ? "#4ade80" : "#60cdff";
-                    ctx.font = "bold 11px sans-serif";
-                    const statusTxt = studioState.liveWebcamActive
-                        ? "● LIVE WEBCAM MOCAP (60 FPS) — Move head, speak, or raise hands!"
-                        : `3D Pose Editor | Bone: [${studioState.selectedBone}] (Drag joint to rotate, Drag bg to orbit)`;
-                    ctx.fillText(statusTxt, 12, 21);
-
-                    ctx.restore();
-                    ctx.strokeStyle = studioState.liveWebcamActive ? "#4ade80" : "#34394c";
-                    ctx.lineWidth = 1.5;
-                    ctx.strokeRect(ox, oy, cw, ch);
+                    drawViewportFrame(ctx, ox, oy, cw, ch, { stepPhysics: !studioState.animFrameId });
                 },
                 mouse: function (event, pos, _node) {
                     if (!this._rect) return false;
                     const { ox, oy, cw, ch } = this._rect;
-                    const lx = pos[0] - ox;
-                    const ly = pos[1] - oy;
-                    if (lx < 0 || lx > cw || ly < 0 || ly > ch) {
-                        if (event.type === "pointerup") {
-                            studioState.draggingBone = false;
-                            studioState.orbitDragging = false;
-                        }
-                        return false;
-                    }
-
-                    if (event.type === "pointerdown") {
-                        studioState.lastMouse = [lx, ly];
-                        // Check if user clicked on a bone gizmo handle
-                        const map = this._boneScreenMap || {};
-                        for (const [bName, sp] of Object.entries(map)) {
-                            if (Math.hypot(lx - sp[0], ly - sp[1]) <= 14) {
-                                studioState.selectedBone = bName;
-                                studioState.draggingBone = true;
-                                app.graph?.setDirtyCanvas?.(true, false);
-                                return true;
-                            }
-                        }
-                        studioState.orbitDragging = true;
-                        return true;
-                    } else if (event.type === "pointermove") {
-                        const dx = lx - studioState.lastMouse[0];
-                        const dy = ly - studioState.lastMouse[1];
-                        studioState.lastMouse = [lx, ly];
-
-                        if (studioState.draggingBone) {
-                            const b = studioState.selectedBone;
-                            const cur = studioState.rotations[b] || [0, 0, 0];
-                            studioState.rotations[b] = [
-                                Math.max(-90, Math.min(90, cur[0] + dy * 0.6)),
-                                Math.max(-90, Math.min(90, cur[1] + dx * 0.6)),
-                                cur[2],
-                            ];
-                            if (b === "head") {
-                                if (getW("head_pitch")) getW("head_pitch").value = Math.max(-45, Math.min(45, Math.round(studioState.rotations.head[0])));
-                                if (getW("head_yaw")) getW("head_yaw").value = Math.max(-65, Math.min(65, Math.round(studioState.rotations.head[1])));
-                            }
-                            app.graph?.setDirtyCanvas?.(true, false);
-                            return true;
-                        } else if (studioState.orbitDragging) {
-                            const azW = getW("camera_azimuth");
-                            const elW = getW("camera_elevation");
-                            if (azW) {
-                                let nextAz = Math.round((parseFloat(azW.value) || 0) + dx * 0.8);
-                                while (nextAz > 180) nextAz -= 360;
-                                while (nextAz < -180) nextAz += 360;
-                                azW.value = nextAz;
-                            }
-                            if (elW) elW.value = Math.max(-60, Math.min(60, Math.round((parseFloat(elW.value) || 0) + dy * 0.5)));
-                            app.graph?.setDirtyCanvas?.(true, false);
-                            return true;
-                        }
-                    } else if (event.type === "pointerup") {
-                        if (studioState.draggingBone || studioState.orbitDragging) {
-                            studioState.draggingBone = false;
-                            studioState.orbitDragging = false;
-                            const offCtx = studioState.offscreenRenderCanvas.getContext("2d");
-                            renderAvatarScene(offCtx, 512, 512);
-                            syncToBackend();
-                            return true;
-                        }
-                    }
-                    return false;
+                    return handleViewportPointer(event.type, pos[0] - ox, pos[1] - oy, cw, ch);
                 },
             };
 
             if (typeof this.addCustomWidget === "function") {
                 this.addCustomWidget(viewportWidget);
+            } else if (typeof this.addDOMWidget === "function") {
+                domViewportCanvas = document.createElement("canvas");
+                domViewportCanvas.width = 360;
+                domViewportCanvas.height = 232;
+                domViewportCanvas.style.width = "100%";
+                domViewportCanvas.style.height = "232px";
+                domViewportCanvas.style.display = "block";
+                domViewportCanvas.style.borderRadius = "6px";
+                domViewportCanvas.style.cursor = "grab";
+                const toLocal = (e) => {
+                    const rect = domViewportCanvas.getBoundingClientRect();
+                    const scaleX = domViewportCanvas.width / Math.max(1, rect.width);
+                    const scaleY = domViewportCanvas.height / Math.max(1, rect.height);
+                    return [(e.clientX - rect.left) * scaleX, (e.clientY - rect.top) * scaleY];
+                };
+                domViewportCanvas.addEventListener("pointerdown", (e) => {
+                    e.stopPropagation();
+                    try {
+                        domViewportCanvas.setPointerCapture?.(e.pointerId);
+                    } catch (_err) {
+                        // Ignore synthetic pointerId errors
+                    }
+                    const [lx, ly] = toLocal(e);
+                    handleViewportPointer("pointerdown", lx, ly, domViewportCanvas.width, domViewportCanvas.height);
+                });
+                domViewportCanvas.addEventListener("pointermove", (e) => {
+                    if (!studioState.draggingBone && !studioState.orbitDragging) return;
+                    e.stopPropagation();
+                    const [lx, ly] = toLocal(e);
+                    handleViewportPointer("pointermove", lx, ly, domViewportCanvas.width, domViewportCanvas.height);
+                });
+                domViewportCanvas.addEventListener("pointerup", (e) => {
+                    e.stopPropagation();
+                    const [lx, ly] = toLocal(e);
+                    handleViewportPointer("pointerup", lx, ly, domViewportCanvas.width, domViewportCanvas.height);
+                });
+                const domW = this.addDOMWidget("ziggart_vrm_viewport", "custom_canvas", domViewportCanvas, {
+                    serialize: false,
+                    getMinHeight: () => 240,
+                });
+                if (domW) domW.serialize = false;
+                requestAnimationFrame(() => redrawDomViewport(true));
+            }
+
+            // Redraw DOM viewport when sliders or visual mode widgets change
+            const watchedSliderWidgets = [
+                "studio_mode",
+                "pose_preset",
+                "background_mode",
+                "camera_azimuth",
+                "camera_elevation",
+                "head_yaw",
+                "head_pitch",
+                "head_roll",
+                "mouth_open_aa",
+                "eye_blink",
+                "emotion_happy",
+                "chibi_scale",
+            ];
+            for (const wName of watchedSliderWidgets) {
+                const w = getW(wName);
+                if (!w) continue;
+                const origCb = w.callback;
+                w.callback = function () {
+                    if (origCb) origCb.apply(this, arguments);
+                    if (domViewportCanvas) {
+                        redrawDomViewport(!studioState.animFrameId);
+                    }
+                };
             }
 
             const onWindowPointerUp = () => {
                 if (studioState.draggingBone || studioState.orbitDragging) {
+                    const wasDraggingBone = studioState.draggingBone;
                     studioState.draggingBone = false;
                     studioState.orbitDragging = false;
+                    if (wasDraggingBone) {
+                        ensureCaptureStudioMode();
+                    }
                     const offCtx = studioState.offscreenRenderCanvas.getContext("2d");
-                    renderAvatarScene(offCtx, 512, 512);
+                    renderAvatarScene(offCtx, 512, 512, { updateHitMap: false, stepPhysics: false });
+                    redrawDomViewport(false);
                     syncToBackend();
                 }
             };
@@ -882,7 +1179,9 @@ app.registerExtension({
 
             const origOnRemoved = this.onRemoved;
             this.onRemoved = function () {
-                studioState.liveWebcamActive = false;
+                studioState.isRemoved = true;
+                studioState.isRecording = false;
+                studioState.stopRecording?.();
                 window.removeEventListener("pointerup", onWindowPointerUp);
                 if (typeof api.removeEventListener === "function") {
                     api.removeEventListener("ziggart-avatar-loaded", onAvatarLoaded);
@@ -895,14 +1194,7 @@ app.registerExtension({
                     cancelAnimationFrame(studioState.animFrameId);
                     studioState.animFrameId = null;
                 }
-                if (studioState.mediaStream) {
-                    studioState.mediaStream.getTracks().forEach((t) => t.stop());
-                    studioState.mediaStream = null;
-                }
-                if (studioState.audioCtx && typeof studioState.audioCtx.close === "function") {
-                    studioState.audioCtx.close().catch(() => {});
-                    studioState.audioCtx = null;
-                }
+                stopLiveWebcam();
                 if (studioState.popoutWin && !studioState.popoutWin.closed) {
                     studioState.popoutWin.close();
                     studioState.popoutWin = null;

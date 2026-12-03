@@ -297,6 +297,149 @@ class AttentionDetectionAndSelectorTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Simulated kernel failure"):
                 override_strict(q, q, q, 2)
 
+    def test_global_override_delegates_to_per_model_override_and_restores_across_instances(self):
+        def orig_attn(q, k, v, heads, **kwargs):
+            return v
+
+        fake_comfy_attn = types.SimpleNamespace(
+            optimized_attention=orig_attn,
+            optimized_attention_masked=orig_attn,
+        )
+
+        with mock.patch.object(attention_nodes, "comfy_attention", fake_comfy_attn):
+            attention_nodes._ORIGINAL_GLOBAL_ATTN.clear()
+            attention_nodes._GLOBAL_OVERRIDE_OWNER = None
+            attention_nodes._GLOBAL_OVERRIDE_ACTIVE = False
+
+            node1 = attention_nodes.ZiggartAttentionSelector()
+            model1 = FakeModelPatcher()
+            model2 = FakeModelPatcher()
+
+            node1.apply_attention(model=model1, attention="basic", global_override=True)
+            patched_model2, _ = node1.apply_attention(
+                model=model2,
+                attention="pytorch",
+                sub_kernel="sdpa_math",
+                global_override=False,
+            )
+
+            called_custom = []
+
+            def custom_override(func, q, k, v, heads, **kwargs):
+                called_custom.append(func)
+                return q * 3.0
+
+            q = torch.ones((1, 4, 8), dtype=torch.float32)
+            out_model2 = fake_comfy_attn.optimized_attention(
+                q, q, q, 2,
+                transformer_options={"optimized_attention_override": custom_override},
+            )
+            self.assertEqual(len(called_custom), 1)
+            self.assertIs(called_custom[0], orig_attn)
+            self.assertTrue(torch.allclose(out_model2, q * 3.0))
+
+            # Calling via model2's patched override should also succeed without recursion
+            out_pt = fake_comfy_attn.optimized_attention(
+                q, q, q, 2,
+                transformer_options=patched_model2.model_options["transformer_options"],
+            )
+            self.assertEqual(out_pt.shape, (1, 4, 8))
+
+            # New ZiggartAttentionSelector instance with attention="auto", global_override=False restores global
+            node2 = attention_nodes.ZiggartAttentionSelector()
+            node2.apply_attention(model=model1, attention="auto", global_override=False)
+            self.assertIs(fake_comfy_attn.optimized_attention, orig_attn)
+            self.assertIs(fake_comfy_attn.optimized_attention_masked, orig_attn)
+
+    def test_transformer_options_none_does_not_raise(self):
+        node = attention_nodes.ZiggartAttentionSelector()
+        model = types.SimpleNamespace(model_options={"transformer_options": None})
+        patched, _ = node.apply_attention(model=model, attention="pytorch", global_override=False)
+        self.assertIn("optimized_attention_override", patched.model_options["transformer_options"])
+
+    def test_gqa_pytorch_and_basic_attention_match(self):
+        torch.manual_seed(1)
+        b, seq, q_heads, kv_heads, dim_head = 2, 10, 8, 2, 16
+        q_4d = torch.randn(b, q_heads, seq, dim_head, dtype=torch.float32)
+        k_4d = torch.randn(b, kv_heads, seq, dim_head, dtype=torch.float32)
+        v_4d = torch.randn(b, kv_heads, seq, dim_head, dtype=torch.float32)
+
+        with mock.patch.object(attention_nodes, "comfy_attention", None):
+            out_pt = attention_nodes._attention_pytorch_impl(
+                q_4d, k_4d, v_4d, q_heads, skip_reshape=True, skip_output_reshape=True
+            )
+            out_basic = attention_nodes._attention_basic_impl(
+                q_4d, k_4d, v_4d, q_heads, skip_reshape=True, skip_output_reshape=True
+            )
+            self.assertEqual(out_pt.shape, (b, q_heads, seq, dim_head))
+            self.assertTrue(torch.allclose(out_pt, out_basic, atol=1e-4))
+
+            # Also verify 3D skip_reshape=False GQA path
+            q_3d = q_4d.transpose(1, 2).reshape(b, seq, q_heads * dim_head)
+            k_3d = k_4d.transpose(1, 2).reshape(b, seq, kv_heads * dim_head)
+            v_3d = v_4d.transpose(1, 2).reshape(b, seq, kv_heads * dim_head)
+            out_3d = attention_nodes._attention_pytorch_impl(q_3d, k_3d, v_3d, q_heads)
+            self.assertEqual(out_3d.shape, (b, seq, q_heads * dim_head))
+
+    def test_xformers_expands_attn_bias_before_mod8_padding(self):
+        recorded_biases = []
+
+        def fake_xf(q, k, v, attn_bias=None):
+            recorded_biases.append((attn_bias.shape, attn_bias.stride()))
+            return torch.zeros_like(q)
+
+        fake_xformers = types.ModuleType("xformers")
+        fake_xformers.__version__ = "0.0.29"
+        fake_xformers_ops = types.ModuleType("xformers.ops")
+        fake_xformers_ops.memory_efficient_attention = fake_xf
+        fake_xformers.ops = fake_xformers_ops
+
+        with mock.patch.dict(sys.modules, {"xformers": fake_xformers, "xformers.ops": fake_xformers_ops}):
+            attention_nodes.detect_available_attentions(force_refresh=True)
+            b, q_len, k_len, heads, dim_head = 2, 6, 5, 4, 16
+            q = torch.randn(b, q_len, heads * dim_head, dtype=torch.float16)
+            k = torch.randn(b, k_len, heads * dim_head, dtype=torch.float16)
+            v = torch.randn(b, k_len, heads * dim_head, dtype=torch.float16)
+            # Broadcastable 2D mask (1, k_len) must expand to full (b, heads, q_len, k_len) with mod-8 stride
+            mask = torch.zeros((1, k_len), dtype=torch.float16)
+            out = attention_nodes._attention_xformers_impl(q, k, v, heads, mask=mask)
+            self.assertEqual(out.shape, (b, q_len, heads * dim_head))
+            self.assertEqual(recorded_biases[0][0], (b, heads, q_len, k_len))
+            self.assertEqual(recorded_biases[0][1][-2] % 8, 0)
+
+    def test_prepare_mask_for_sdpa_and_cached_signature_and_cudnn_guard(self):
+        # 3D mask with shape[0] == heads (4) when b=2 must NOT be reshaped into (2, 2, ...)
+        m = torch.zeros((4, 8, 8), dtype=torch.float32)
+        res = attention_nodes._prepare_mask_for_sdpa(m, b=2, heads=4, dtype=torch.float32, device=torch.device("cpu"))
+        self.assertEqual(res.shape, (4, 1, 8, 8))
+
+        # Valid b*heads=8 IS reshaped to (2, 4, 8, 8)
+        m_valid = torch.zeros((8, 8, 8), dtype=torch.float32)
+        res_valid = attention_nodes._prepare_mask_for_sdpa(
+            m_valid, b=2, heads=4, dtype=torch.float32, device=torch.device("cpu")
+        )
+        self.assertEqual(res_valid.shape, (2, 4, 8, 8))
+
+        # Memoized signature inspection in _strip_override_from_kwargs
+        attention_nodes._get_accepted_kwargs.cache_clear()
+
+        def sample_fn(q, k, v, heads, mask=None):
+            return q
+
+        with mock.patch.object(attention_nodes.inspect, "signature", wraps=attention_nodes.inspect.signature) as mock_sig:
+            clean1 = attention_nodes._strip_override_from_kwargs({"mask": None, "extra_bad": 1}, target_fn=sample_fn)
+            clean2 = attention_nodes._strip_override_from_kwargs({"mask": None, "extra_bad": 2}, target_fn=sample_fn)
+            self.assertEqual(clean1, {"mask": None})
+            self.assertEqual(clean2, {"mask": None})
+            self.assertEqual(mock_sig.call_count, 1)
+
+        # sdpa_cudnn must NOT invoke legacy torch.backends.cuda.sdp_kernel(False, False, False)
+        with mock.patch.object(attention_nodes, "detect_available_attentions", return_value={"pytorch": {"sdp_backends": {}}}), \
+            mock.patch.object(torch.backends.cuda, "sdp_kernel", create=True) as mock_legacy_sdp:
+            with attention_nodes._sdpa_kernel_context("sdpa_cudnn"):
+                pass
+            mock_legacy_sdp.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

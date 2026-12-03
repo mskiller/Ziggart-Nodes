@@ -1,10 +1,10 @@
 # Ziggart Nodes — Workflows Exemples (`example_workflows/`)
 
-Ce dossier contient **20 workflows ComfyUI prêts à charger** (`.json`, glisser-déposer directement dans ComfyUI ou accessibles depuis le menu **Workflow -> Browse Templates -> Ziggart-Nodes**) couvrant **l'intégralité des 67 nœuds Ziggart** dans tous leurs modes et cas d'usage.
+Ce dossier contient **23 workflows ComfyUI prêts à charger** (`.json`, glisser-déposer directement dans ComfyUI ou accessibles depuis le menu **Workflow -> Browse Templates -> Ziggart-Nodes**) couvrant **l'intégralité des 71 nœuds Ziggart** dans tous leurs modes et cas d'usage.
 
 ---
 
-## Liste des 20 Workflows et des Usages Couverts
+## Liste des 23 Workflows et des Usages Couverts
 
 ### 1. [`01_Wildcards_3_Ways_and_LoRA_Encode.json`](./01_Wildcards_3_Ways_and_LoRA_Encode.json)
 Tour complet des **5 nœuds de génération par Wildcards** et de leurs différents modes :
@@ -244,6 +244,30 @@ Pipeline complet de **Templates Éditables par Modèle VLM pour Krea 2 (`Qwen3-V
   - `Qwen3.5-9B` (`thinking_mode = False`, `detail_level = "medium"`) relié en 1 seul câble `prompt_bundle` à `ZiggartGGUFVisionPrompt` $\rightarrow$ `ZiggartGGUFVisionPromptChatGate` $\rightarrow$ `CLIPTextEncode` $\rightarrow$ `KSampler` $\rightarrow$ `SaveImage`.
 - **Branche B (Câblage Individuel, Thinking)** :
   - `Gemma-4-12B` (`thinking_mode = True`, `detail_level = "detailed"`, `extra_instructions`) relié fil par fil à un second `ZiggartGGUFVisionPrompt` avec ses paramètres officiels (`temperature = 1.0`, `top_p = 0.95`, `top_k = 64`, `repeat_penalty = 1.05`, `max_tokens = 4096`).
+
+---
+
+### 21. [`21_Studio_Alpha_Matte_Depth_PBR_and_Semantic_Foil_Plates.json`](./21_Studio_Alpha_Matte_Depth_PBR_and_Semantic_Foil_Plates.json)
+Pipeline complet **Studio Assets (`Ziggart/Detector`, `Ziggart/3D`, `Ziggart/Detailer`)** pour *Trading Card Creator*, *Comic Book Creator* & *3D Prep* :
+- **`ZiggartAlphaMatteAndCutout`** : Dégrossit les découpes personnage/carte via **BiRefNet GPU** (avec fallback rapide GPU contour-saliency), applique un défrangeage des bordures (`defringe_strength`), et exporte `rgba_image`, `rgb_defringed`, `alpha_mask`, et `subject_bbox_json`.
+- **`ZiggartDepthNormalPBRMaps`** : Génère en GPU les cartes alignées `depth_map`, `normal_map`, `roughness_map`, `metallic_map`, et `ao_map` (avec patch `enable_seamless_tiling` optionnel sur `MODEL`).
+- **`ZiggartSemanticFoilAndFinishPlates`** : Produit les plaques de finition `foil_mask`, `spot_uv_mask`, et `emboss_mask` calibrées en couverture avec prévisualisation superposée.
+
+---
+
+### 22. [`22_Krea2_Reference_Lock_Character_and_Style_Consistency.json`](./22_Krea2_Reference_Lock_Character_and_Style_Consistency.json)
+Pipeline **Verrouillage Hybride d'Identité & Style Krea2 (`Ziggart/Krea2 Prompt Director`)** :
+- **`ZiggartKrea2ReferenceLock`** : Combine l'injection native **`reference_latents`** (VAE / `ReferenceLatent` auto-détecté), l'extraction cachée **VLM Visual DNA** (SHA-256), un hook **LoRA** optionnel, et la sortie **`ZIGGART_STYLE_REF`** câblée dans **`ZiggartColorAndFrequencyMatcher`** après `VAEDecode` pour verrouiller les visages, tenues et palettes d'une planche BD ou d'une faction complète de cartes.
+
+---
+
+### 23. [`23_Batch_Quality_Loop_Critic_SelfHeal_and_Alpha_Upscaler.json`](./23_Batch_Quality_Loop_Critic_SelfHeal_and_Alpha_Upscaler.json)
+Pipeline **Qualité Batch Automatisée (`Phase 4 / v1.15.0`)** pour *Deck Factory* et *Comic Batch* :
+- **`ZiggartVLMImageCritic`** : Évalue un lot complet en mode `contact_sheet_single_pass` (jusqu'à 9 vignettes numérotées par passe VLM sans rechargement) et émet `critique_report` (`passing_frame_indices` / `failing_frame_indices`).
+- **`ZiggartClosedLoopSelfHealingDetailer`** (`batch_skip_passing = True`, `critic_report_json` câblé) : Ignore automatiquement les cartes/planches réussies et ne corrige que les images défectueuses en 1 passe Krea2.
+- **`ZiggartAlphaMatteAndCutout` → `ZiggartSmartTileUpscaler`** (`alpha_aware = True`, `only_frame_indices` câblé sur `critique_report`) : Préserve les découpes RGBA défrangées et n'applique le raffinement par tuiles Krea2 que sur les images en échec.
+
+
 
 
 
