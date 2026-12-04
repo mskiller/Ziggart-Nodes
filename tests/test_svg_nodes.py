@@ -234,3 +234,114 @@ def test_svg_saver_and_preview_node(tmp_path):
     assert preview_items[0]["background"] == "dark"
     assert preview_items[0]["viewBox"] == "0 0 100 50"
     assert base64.b64decode(preview_items[0]["svg_b64"]).decode("utf-8") == sample_svg
+
+
+def test_get_text_encoders_dirs_sanitizes_yaml_comments_and_prefers_text_encoders():
+    _, _, backend = _get_modules()
+    fake_fp = SimpleNamespace(
+        get_folder_paths=lambda _k: [
+            r"E:\New_ComfyUI\models\clip\  # legacy location still supported",
+            r"E:\New_ComfyUI\models\text_encoders\   # preferred dir",
+            r"E:\New_ComfyUI\models\clip",
+        ]
+    )
+    with patch.object(backend, "_folder_paths", fake_fp):
+        dirs = backend.get_text_encoders_dirs()
+    assert dirs[0].endswith("text_encoders\\") or dirs[0].endswith("text_encoders")
+    assert all("#" not in d for d in dirs)
+    assert len(dirs) == 2
+
+
+def test_should_pin_on_gpu_and_vram_cleanup_tiers():
+    _, svg_nodes, backend = _get_modules()
+
+    fake_mm_high = SimpleNamespace(
+        get_free_memory=lambda _d: 10 * 1024**3,
+        get_total_memory=lambda _d: 16 * 1024**3,
+    )
+    with patch.object(backend, "_comfy_mm", fake_mm_high):
+        assert backend._should_pin_on_gpu(True, SimpleNamespace(type="cuda")) is True
+        assert backend._should_pin_on_gpu(False, SimpleNamespace(type="cuda")) is False
+        assert backend._should_pin_on_gpu(True, SimpleNamespace(type="cpu")) is False
+
+    fake_mm_low = SimpleNamespace(
+        get_free_memory=lambda _d: 4 * 1024**3,
+        get_total_memory=lambda _d: 8 * 1024**3,
+    )
+    with patch.object(backend, "_comfy_mm", fake_mm_low):
+        assert backend._should_pin_on_gpu(True, SimpleNamespace(type="cuda")) is False
+
+    # _post_inference_vram_cleanup only flushes on low_8gb AND unload_other_models=True
+    fake_comfy_mm = MagicMock()
+    with patch.object(svg_nodes, "comfy_mm", fake_comfy_mm):
+        with patch.object(svg_nodes, "detect_gpu_vram_info", return_value={"resolved_tier": "balanced_16gb"}):
+            svg_nodes._post_inference_vram_cleanup(unload_other_models=True)
+            fake_comfy_mm.soft_empty_cache.assert_not_called()
+
+        with patch.object(svg_nodes, "detect_gpu_vram_info", return_value={"resolved_tier": "low_8gb"}):
+            svg_nodes._post_inference_vram_cleanup(unload_other_models=False)
+            fake_comfy_mm.soft_empty_cache.assert_not_called()
+
+            svg_nodes._post_inference_vram_cleanup(unload_other_models=True)
+            fake_comfy_mm.soft_empty_cache.assert_called_once()
+
+
+def test_generate_svg_text_stream_preview_toggle():
+    _, svg_nodes, _ = _get_modules()
+
+    fake_clip = MagicMock()
+    fake_clip.generate.return_value = [1, 2, 3]
+    fake_clip.decode.return_value = "<svg></svg>"
+    fake_server = SimpleNamespace(client_id="client-1", send_progress_text=MagicMock())
+    fake_ps = SimpleNamespace(instance=fake_server)
+
+    with patch.object(svg_nodes, "PromptServer", fake_ps), patch.object(
+        svg_nodes, "stream_generated_tokens"
+    ) as mock_stream:
+        # Default stream_preview=False must bypass stream_generated_tokens completely
+        svg_nodes._generate_svg_text(fake_clip, {}, "node-1", 512, 512, stream_preview=False)
+        mock_stream.assert_not_called()
+
+        # stream_preview=True enters stream_generated_tokens
+        svg_nodes._generate_svg_text(fake_clip, {}, "node-1", 512, 512, stream_preview=True)
+        mock_stream.assert_called_once()
+
+
+def test_loader_and_converter_new_speed_inputs_and_fast_preset():
+    _, svg_nodes, backend = _get_modules()
+
+    loader_inputs = svg_nodes.ZiggartUnlimitedSVGLoader.INPUT_TYPES()
+    assert "keep_on_gpu" in loader_inputs["optional"]
+    assert "compile_mode" in loader_inputs["optional"]
+    assert loader_inputs["optional"]["keep_on_gpu"][1]["default"] is True
+    assert loader_inputs["optional"]["compile_mode"][1]["default"] == "off"
+
+    conv_inputs = svg_nodes.ZiggartImageToSVG.INPUT_TYPES()
+    assert "stream_preview" in conv_inputs["optional"]
+    assert conv_inputs["optional"]["stream_preview"][1]["default"] is False
+    assert "simplify_colors" in conv_inputs["optional"]
+    assert conv_inputs["optional"]["simplify_colors"][1]["default"] == 0
+    assert "Fast Icon / Emblem (temp 0.0)" in svg_nodes.SAMPLING_PRESETS
+    assert svg_nodes.SAMPLING_PRESETS["Fast Icon / Emblem (temp 0.0)"]["max_length_cap"] == 4096
+
+    # simplify_image_colors(x, 0) is a fast no-op
+    sentinel = object()
+    assert backend.simplify_image_colors(sentinel, 0) is sentinel
+
+
+def test_maybe_compile_decoder_handles_off_and_in_place_compile():
+    _, _, backend = _get_modules()
+
+    decoder = MagicMock()
+    clip = SimpleNamespace(
+        cond_stage_model=SimpleNamespace(
+            unlimited_svg=SimpleNamespace(transformer=SimpleNamespace(model=decoder))
+        )
+    )
+    fake_torch = SimpleNamespace(compile=MagicMock())
+    with patch.object(backend, "torch", fake_torch):
+        assert backend._maybe_compile_decoder(clip, "off") is False
+        decoder.compile.assert_not_called()
+
+        assert backend._maybe_compile_decoder(clip, "reduce-overhead") is True
+        decoder.compile.assert_called_once_with(mode="reduce-overhead", dynamic=True)

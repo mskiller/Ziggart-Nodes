@@ -35,6 +35,7 @@ except Exception:  # pragma: no cover - allows pure-Python utility imports witho
     F = None  # type: ignore[assignment]
 
 try:
+    import comfy.model_management as _comfy_mm
     import comfy.ops as _comfy_ops
     from comfy import sd1_clip as _sd1_clip
     from comfy.clip_model import CLIPEncoder as _CLIPEncoder
@@ -53,6 +54,7 @@ try:
 
     _HAS_COMFY_BACKEND = True
 except Exception:  # pragma: no cover - allows standalone pytest execution outside ComfyUI
+    _comfy_mm = None  # type: ignore[assignment]
     _comfy_ops = None  # type: ignore[assignment]
     _sd1_clip = None  # type: ignore[assignment]
     _CLIPEncoder = None  # type: ignore[assignment]
@@ -129,6 +131,42 @@ def pad_image(image: Any, size: int = IMAGE_SIZE) -> Any:
     canvas = torch.full((img.shape[0], 3, size, size), 127 / 255, device=img.device, dtype=img.dtype)
     canvas[:, :, y : y + height, x : x + width] = img
     return canvas * 2.0 - 1.0
+
+
+def simplify_image_colors(image: Any, num_colors: int = 0) -> Any:
+    """Optionally denoise and median-cut quantize an NHWC [0, 1] RGB tensor to reduce SVG token count."""
+    colors = int(num_colors or 0)
+    if colors <= 0:
+        return image
+    if torch is None:
+        raise RuntimeError("PyTorch is required for simplify_image_colors().")
+    colors = max(2, min(256, colors))
+
+    try:
+        import numpy as np
+        from PIL import Image, ImageFilter
+    except ImportError as exc:  # pragma: no cover
+        logging.warning("[Ziggart Unlimited-SVG] Pillow/numpy unavailable; skipping simplify_colors: %s", exc)
+        return image
+
+    rgb = image[..., :3]
+    device = rgb.device
+    dtype = rgb.dtype
+    arr = torch.clamp(rgb.detach().float().cpu() * 255.0, 0.0, 255.0).round().to(torch.uint8).numpy()
+
+    out_frames = []
+    for i in range(arr.shape[0]):
+        pil_img = Image.fromarray(arr[i], mode="RGB")
+        pil_img = pil_img.filter(ImageFilter.MedianFilter(size=3))
+        quantized = pil_img.quantize(
+            colors=colors,
+            method=Image.Quantize.MEDIANCUT,
+            dither=Image.Dither.NONE,
+        ).convert("RGB")
+        out_frames.append(np.asarray(quantized, dtype=np.float32) / 255.0)
+
+    stacked = np.stack(out_frames, axis=0)
+    return torch.from_numpy(stacked).to(device=device, dtype=dtype)
 
 
 def apply_white_mask(image: Any, mask: Any, invert_mask: bool = False) -> Any:
@@ -298,14 +336,25 @@ def wrap_comfy_svg(svg_texts: list[str]) -> Any:
 
 
 def get_text_encoders_dirs() -> list[str]:
-    """Return ComfyUI `text_encoders` directories, falling back to a local cache directory."""
+    """Return sanitized ComfyUI `text_encoders` directories, preferring `text_encoders/` over legacy `clip/`."""
+    raw_paths: list[str] = []
     if _folder_paths is not None:
         try:
-            paths = list(_folder_paths.get_folder_paths("text_encoders") or [])
-            if paths:
-                return paths
+            raw_paths = list(_folder_paths.get_folder_paths("text_encoders") or [])
         except Exception:
-            pass
+            raw_paths = []
+    cleaned: list[str] = []
+    for p in raw_paths:
+        # Guard against inline YAML comments parsed into folder_paths entries
+        s = re.split(r"\s+#", str(p), maxsplit=1)[0].strip()
+        if s:
+            s = os.path.normpath(s)
+            if s not in cleaned:
+                cleaned.append(s)
+    # Prefer dedicated text_encoders/ directory over legacy clip/
+    cleaned.sort(key=lambda d: (0 if Path(d).name.lower() == "text_encoders" else 1))
+    if cleaned:
+        return cleaned
     fallback = Path(__file__).resolve().parent / ".cache" / "text_encoders"
     fallback.mkdir(parents=True, exist_ok=True)
     return [str(fallback)]
@@ -722,7 +771,7 @@ if _HAS_COMFY_BACKEND and torch is not None and nn is not None:
             def __init__(self, device="cpu", dtype=None, model_options=None):
                 opts = (model_options or {}).copy()
                 opts["custom_operations"] = _comfy_ops.mixed_precision_ops(
-                    {}, dtype_llama, full_precision_mm=True
+                    {}, dtype_llama, full_precision_mm=False
                 )
                 super().__init__(device=device, dtype=dtype_llama, model_options=opts)
 
@@ -747,7 +796,72 @@ def validate_unlimited_svg_state_dict(sd: dict[str, Any]) -> None:
         )
 
 
-def load_unlimited_svg_clip(path: str) -> Any:
+_KEEP_ON_GPU_MIN_FREE_BYTES = 9 * 1024**3
+_KEEP_ON_GPU_MIN_TOTAL_BYTES = int(11.5 * 1024**3)
+VALID_COMPILE_MODES = ("off", "default", "reduce-overhead")
+
+
+def _should_pin_on_gpu(keep_on_gpu: bool, device: Any) -> bool:
+    """Return True when weights should be pinned on GPU (avoiding dynamic CPU<->GPU staging)."""
+    if not keep_on_gpu or device is None:
+        return False
+    dev_type = getattr(device, "type", str(device))
+    if str(dev_type).lower() == "cpu":
+        return False
+    free_bytes = 0
+    total_bytes = 0
+    if _comfy_mm is not None:
+        try:
+            free_bytes = int(_comfy_mm.get_free_memory(device) or 0)
+        except Exception:
+            free_bytes = 0
+        try:
+            total_bytes = int(_comfy_mm.get_total_memory(device) or 0)
+        except Exception:
+            total_bytes = 0
+    if free_bytes == 0 and total_bytes == 0 and torch is not None and torch.cuda.is_available():
+        try:
+            free_bytes, total_bytes = torch.cuda.mem_get_info()
+        except Exception:
+            pass
+    if free_bytes >= _KEEP_ON_GPU_MIN_FREE_BYTES:
+        return True
+    if total_bytes >= _KEEP_ON_GPU_MIN_TOTAL_BYTES:
+        return True
+    return False
+
+
+def _maybe_compile_decoder(clip: Any, compile_mode: str) -> bool:
+    """Compile the loaded DeepseekDecoder in-place when requested (after state_dict load)."""
+    mode = (compile_mode or "off").strip().lower()
+    if mode == "off" or torch is None or not hasattr(torch, "compile"):
+        return False
+    if mode not in VALID_COMPILE_MODES:
+        logging.warning("[Ziggart Unlimited-SVG] Unknown compile_mode '%s'; skipping torch.compile.", mode)
+        return False
+    try:
+        cond_stage = getattr(clip, "cond_stage_model", None)
+        clip_model = getattr(cond_stage, "unlimited_svg", None)
+        transformer = getattr(clip_model, "transformer", None)
+        decoder = getattr(transformer, "model", None)
+        if decoder is None:
+            return False
+        if hasattr(decoder, "compile"):
+            decoder.compile(mode=mode, dynamic=True)
+        else:
+            transformer.model = torch.compile(decoder, mode=mode, dynamic=True)
+        logging.info("[Ziggart Unlimited-SVG] Enabled torch.compile(mode=%s, dynamic=True) on DeepseekDecoder.", mode)
+        return True
+    except Exception as exc:
+        logging.warning("[Ziggart Unlimited-SVG] torch.compile(%s) skipped: %s", mode, exc)
+        return False
+
+
+def load_unlimited_svg_clip(
+    path: str,
+    keep_on_gpu: bool = True,
+    compile_mode: str = "off",
+) -> Any:
     """Load `unlimited_svg.safetensors` into ComfyUI's native `comfy.sd.CLIP` wrapper."""
     if _comfy_utils is None or _comfy_sd is None:
         raise RuntimeError("ComfyUI runtime (comfy.utils, comfy.sd) is required to load Unlimited-SVG.")
@@ -772,16 +886,33 @@ def load_unlimited_svg_clip(path: str) -> Any:
         except Exception:
             pass
 
+    model_options: dict[str, Any] = {}
+    if _comfy_mm is not None:
+        try:
+            gpu_device = _comfy_mm.get_torch_device()
+            if _should_pin_on_gpu(bool(keep_on_gpu), gpu_device):
+                model_options["load_device"] = gpu_device
+                model_options["offload_device"] = gpu_device
+                logging.info(
+                    "[Ziggart Unlimited-SVG] Pinning weights on %s (keep_on_gpu=True; dynamic CPU staging disabled).",
+                    gpu_device,
+                )
+        except Exception as exc:
+            logging.debug("[Ziggart Unlimited-SVG] Could not configure keep_on_gpu: %s", exc)
+
     target = SimpleNamespace(
         params={},
         clip=build_unlimited_svg_te(model_dtype),
         tokenizer=UnlimitedSVGTokenizer,
     )
     emb_dir = _folder_paths.get_folder_paths("embeddings") if _folder_paths is not None else None
-    return _comfy_sd.CLIP(
+    clip = _comfy_sd.CLIP(
         target,
         embedding_directory=emb_dir,
         tokenizer_data=tokenizer_data,
         parameters=_comfy_utils.calculate_parameters(sd),
+        model_options=model_options,
         state_dict=[sd],
     )
+    _maybe_compile_decoder(clip, compile_mode)
+    return clip

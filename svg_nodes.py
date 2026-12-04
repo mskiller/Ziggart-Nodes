@@ -35,6 +35,7 @@ except Exception:  # pragma: no cover
 
 from .unlimited_svg_backend import (
     AUTO_DOWNLOAD_OPTION,
+    VALID_COMPILE_MODES,
     apply_white_mask,
     close_svg,
     crop_canvas,
@@ -43,6 +44,7 @@ from .unlimited_svg_backend import (
     extract_svg,
     list_text_encoder_files,
     load_unlimited_svg_clip,
+    simplify_image_colors,
     stream_generated_tokens,
     wrap_comfy_svg,
 )
@@ -52,6 +54,12 @@ from .ziggart.core.vram import detect_gpu_vram_info, release_aux_vram
 
 SAMPLING_PRESETS: dict[str, dict[str, Any]] = {
     "Diagram / Logo (temp 0.0)": {"temperature": 0.0, "top_p": 1.0, "repetition_penalty": 1.0},
+    "Fast Icon / Emblem (temp 0.0)": {
+        "temperature": 0.0,
+        "top_p": 1.0,
+        "repetition_penalty": 1.0,
+        "max_length_cap": 4096,
+    },
     "Illustration (temp 0.25)": {"temperature": 0.25, "top_p": 0.95, "repetition_penalty": 1.0},
     "Photo / Natural (temp 0.65)": {"temperature": 0.65, "top_p": 0.95, "repetition_penalty": 1.05},
     "Custom": {},
@@ -82,10 +90,12 @@ def _evict_competing_vram(unload_other_models: bool) -> None:
             logging.debug("[Ziggart Unlimited-SVG] Skipping GGUF VLM eviction: %s", exc)
 
 
-def _post_inference_vram_cleanup() -> None:
-    """Encourage ComfyUI to release temporary KV-cache buffers on lower-VRAM GPUs."""
+def _post_inference_vram_cleanup(unload_other_models: bool = True) -> None:
+    """Release temporary KV-cache buffers only on low_8gb GPUs when unload_other_models is enabled."""
+    if not unload_other_models:
+        return
     tier = detect_gpu_vram_info().get("resolved_tier", "low_8gb")
-    if tier in ("low_8gb", "balanced_16gb") and comfy_mm is not None:
+    if tier == "low_8gb" and comfy_mm is not None:
         try:
             comfy_mm.soft_empty_cache()
         except Exception:
@@ -115,14 +125,15 @@ def _generate_svg_text(
     node_id: Any,
     height: int,
     width: int,
+    stream_preview: bool = False,
     **sampling: Any,
 ) -> tuple[str, int]:
-    """Generate SVG text from `clip`, streaming throttled live previews when running in ComfyUI."""
+    """Generate SVG text from `clip`, optionally streaming throttled live previews when running in ComfyUI."""
     server = getattr(PromptServer, "instance", None) if PromptServer is not None else None
     client_id = getattr(server, "client_id", None) if server is not None else None
     token_count = 0
 
-    if node_id is None or server is None or client_id is None:
+    if not stream_preview or node_id is None or server is None or client_id is None:
         token_ids = clip.generate(tokens, **sampling)
         try:
             token_count = len(token_ids)
@@ -138,7 +149,7 @@ def _generate_svg_text(
         now = monotonic()
         if now < next_preview:
             return
-        next_preview = now + 0.25
+        next_preview = now + 1.5
         try:
             svg, _ = close_svg(clip.decode(ids))
             if svg:
@@ -235,10 +246,38 @@ class ZiggartUnlimitedSVGLoader:
                         "tooltip": "Automatically download unlimited_svg.safetensors from HuggingFace when missing.",
                     },
                 ),
-            }
+            },
+            "optional": {
+                "keep_on_gpu": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": (
+                            "Pin all weights on GPU on >=12 GB GPUs (free VRAM >= 9 GB) to avoid dynamic "
+                            "CPU<->GPU staging during token generation. Disable if tight on VRAM."
+                        ),
+                    },
+                ),
+                "compile_mode": (
+                    list(VALID_COMPILE_MODES),
+                    {
+                        "default": "off",
+                        "tooltip": (
+                            "Optional torch.compile mode for the DeepSeek MoE decoder ('default' or "
+                            "'reduce-overhead' can speed up decoding 2x-5x when Triton/Inductor is available)."
+                        ),
+                    },
+                ),
+            },
         }
 
-    def load_model(self, model_name: str, auto_download: bool = True) -> tuple[Any]:
+    def load_model(
+        self,
+        model_name: str,
+        auto_download: bool = True,
+        keep_on_gpu: bool = True,
+        compile_mode: str = "off",
+    ) -> tuple[Any]:
         if model_name == AUTO_DOWNLOAD_OPTION:
             model_path = ensure_unlimited_svg_weights(auto_download=bool(auto_download))
         else:
@@ -246,7 +285,11 @@ class ZiggartUnlimitedSVGLoader:
                 raise RuntimeError("folder_paths is unavailable; select Auto-download or run inside ComfyUI.")
             model_path = folder_paths.get_full_path_or_raise("text_encoders", model_name)
 
-        clip = load_unlimited_svg_clip(model_path)
+        clip = load_unlimited_svg_clip(
+            model_path,
+            keep_on_gpu=bool(keep_on_gpu),
+            compile_mode=str(compile_mode),
+        )
         return (clip,)
 
 
@@ -275,6 +318,7 @@ class ZiggartImageToSVG:
                         "default": "Diagram / Logo (temp 0.0)",
                         "tooltip": (
                             "0.0 is deterministic (best for logos, diagrams, CAD); "
+                            "Fast Icon / Emblem caps max_length to 4096 for crisp UI icons/emblems; "
                             "0.25 works well for illustrations; 0.65 helps photos avoid path loops."
                         ),
                     },
@@ -354,6 +398,29 @@ class ZiggartImageToSVG:
                         "tooltip": "Repetition penalty (used when preset is Custom).",
                     },
                 ),
+                "stream_preview": (
+                    "BOOLEAN",
+                    {
+                        "default": False,
+                        "tooltip": (
+                            "Stream throttled live SVG previews to the ComfyUI UI during generation "
+                            "(off by default to avoid O(N^2) CPU decode overhead on long generations)."
+                        ),
+                    },
+                ),
+                "simplify_colors": (
+                    "INT",
+                    {
+                        "default": 0,
+                        "min": 0,
+                        "max": 64,
+                        "step": 2,
+                        "tooltip": (
+                            "Optional median-cut color quantization before vectorization (0 = off; "
+                            "16-24 flattens micro-shading noise and cuts SVG token count 2x-4x)."
+                        ),
+                    },
+                ),
             },
             "hidden": {
                 "unique_id": "UNIQUE_ID",
@@ -373,6 +440,8 @@ class ZiggartImageToSVG:
         invert_mask: bool = False,
         top_p: float = 1.0,
         repetition_penalty: float = 1.0,
+        stream_preview: bool = False,
+        simplify_colors: int = 0,
         unique_id: Any = None,
     ) -> tuple[Any, str, str]:
         _evict_competing_vram(bool(unload_other_models))
@@ -380,11 +449,26 @@ class ZiggartImageToSVG:
         eff_temp, eff_top_p, eff_rep = _resolve_sampling_params(
             preset, temperature, top_p, repetition_penalty
         )
+        eff_max_length = int(max_length)
+        preset_cap = SAMPLING_PRESETS.get(preset, {}).get("max_length_cap")
+        if preset_cap is not None:
+            eff_max_length = min(eff_max_length, int(preset_cap))
 
         proc_image = apply_white_mask(image, mask, invert_mask=bool(invert_mask))
+        if int(simplify_colors or 0) > 0:
+            proc_image = simplify_image_colors(proc_image, int(simplify_colors))
+
         batch_size = int(proc_image.shape[0])
         height = int(proc_image.shape[1])
         width = int(proc_image.shape[2])
+
+        if comfy_mm is not None:
+            patcher = getattr(clip, "patcher", None)
+            if patcher is not None:
+                try:
+                    comfy_mm.load_model_gpu(patcher)
+                except Exception as exc:
+                    logging.debug("[Ziggart Unlimited-SVG] load_model_gpu skipped: %s", exc)
 
         svg_texts: list[str] = []
         total_tokens = 0
@@ -400,8 +484,9 @@ class ZiggartImageToSVG:
                     unique_id,
                     height,
                     width,
+                    stream_preview=bool(stream_preview),
                     do_sample=eff_temp > 0.0,
-                    max_length=int(max_length),
+                    max_length=eff_max_length,
                     temperature=eff_temp,
                     top_k=0,
                     top_p=eff_top_p,
@@ -415,7 +500,7 @@ class ZiggartImageToSVG:
                 total_tokens += tok_count
                 total_closed_tags += closed_tags
         finally:
-            _post_inference_vram_cleanup()
+            _post_inference_vram_cleanup(bool(unload_other_models))
 
         elapsed = round(monotonic() - t0, 2)
         svg_obj = wrap_comfy_svg(svg_texts)
@@ -429,7 +514,9 @@ class ZiggartImageToSVG:
             "temperature": eff_temp,
             "top_p": eff_top_p,
             "repetition_penalty": eff_rep,
-            "max_length": int(max_length),
+            "max_length": eff_max_length,
+            "simplify_colors": int(simplify_colors or 0),
+            "stream_preview": bool(stream_preview),
             "tokens_generated": total_tokens,
             "truncated_closed_tags": total_closed_tags,
             "svg_bytes": len(primary_svg_code.encode("utf-8")),

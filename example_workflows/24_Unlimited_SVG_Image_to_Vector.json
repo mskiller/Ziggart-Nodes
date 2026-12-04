@@ -33,7 +33,9 @@
       "properties": { "Node name for S&R": "ZiggartUnlimitedSVGLoader" },
       "widgets_values": [
         "Auto-download: unlimited_svg.safetensors (jtydhr88/Unlimited-SVG-ComfyUI)",
-        true
+        true,
+        true,
+        "off"
       ]
     },
     {
@@ -64,7 +66,9 @@
         true,
         false,
         1.0,
-        1.0
+        1.0,
+        false,
+        0
       ]
     },
     {
