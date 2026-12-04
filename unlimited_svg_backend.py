@@ -246,6 +246,116 @@ def extract_svg(text: str) -> tuple[str, int]:
     return svg, open_tags
 
 
+def ensure_svg_viewbox(svg: str, width: int, height: int) -> str:
+    """Ensure the root `<svg>` tag defines a `viewBox` so the SVG scales cleanly in browsers and editors."""
+    match = SVG_OPEN_TAG_RE.match(svg)
+    if match is None:
+        return svg
+    root = match.group()
+    if re.search(r'(?<=\s)viewBox=["\'][^"\']*["\']', root):
+        return svg
+    closing = "/>" if root.endswith("/>") else ">"
+    body = root[: -len(closing)]
+    body += f' viewBox="0 0 {int(width)} {int(height)}"'
+    return body + closing + svg[len(root) :]
+
+
+def vectorize_image_vtracer(
+    image_frame: Any,
+    mask_frame: Any = None,
+    *,
+    invert_mask: bool = False,
+    transparent_mask: bool = True,
+    colormode: str = "color",
+    hierarchical: str = "stacked",
+    mode: str = "spline",
+    filter_speckle: int = 4,
+    color_precision: int = 6,
+    layer_difference: int = 16,
+    corner_threshold: int = 60,
+    length_threshold: float = 4.0,
+    max_iterations: int = 10,
+    splice_threshold: int = 45,
+    path_precision: int = 3,
+) -> str:
+    """Vectorize a single HWC [0, 1] RGB/RGBA frame into SVG using the optional Rust `vtracer` package."""
+    try:
+        import vtracer
+    except ImportError as exc:
+        raise RuntimeError(
+            "The optional 'vtracer' package is required for ZiggartFastImageToSVG. "
+            "Install it in your ComfyUI Python environment with: pip install vtracer"
+        ) from exc
+
+    import numpy as np
+    from PIL import Image
+
+    if torch is not None and isinstance(image_frame, torch.Tensor):
+        arr = image_frame.detach().float().cpu().numpy()
+    else:
+        arr = np.asarray(image_frame, dtype=np.float32)
+
+    if arr.ndim == 4:
+        arr = arr[0]
+    if arr.ndim != 3 or arr.shape[2] < 3:
+        raise ValueError(f"Expected HWC RGB/RGBA image frame, got shape {arr.shape}.")
+
+    height, width = int(arr.shape[0]), int(arr.shape[1])
+    rgb_f = np.clip(arr[..., :3], 0.0, 1.0)
+
+    alpha_u8 = None
+    if mask_frame is not None:
+        if torch is not None and isinstance(mask_frame, torch.Tensor):
+            m = mask_frame.detach().float().cpu().numpy()
+        else:
+            m = np.asarray(mask_frame, dtype=np.float32)
+        while m.ndim > 2:
+            m = m[0]
+        m = np.clip(m, 0.0, 1.0)
+        if m.shape != (height, width):
+            m_pil = Image.fromarray((m * 255.0).round().astype(np.uint8), mode="L").resize(
+                (width, height), resample=Image.Resampling.BILINEAR
+            )
+            m = np.asarray(m_pil, dtype=np.float32) / 255.0
+        if invert_mask:
+            m = 1.0 - m
+        # ComfyUI LoadImage convention: m=1.0 is transparent background, m=0.0 is foreground
+        if transparent_mask:
+            alpha_u8 = np.clip((1.0 - m) * 255.0, 0.0, 255.0).round().astype(np.uint8)
+        else:
+            rgb_f = rgb_f * (1.0 - m[..., None]) + m[..., None]
+    elif arr.shape[2] >= 4:
+        alpha_u8 = np.clip(arr[..., 3] * 255.0, 0.0, 255.0).round().astype(np.uint8)
+
+    rgb_u8 = np.clip(rgb_f * 255.0, 0.0, 255.0).round().astype(np.uint8)
+    if alpha_u8 is not None:
+        rgba_u8 = np.concatenate([rgb_u8, alpha_u8[..., None]], axis=-1)
+        pil_img = Image.fromarray(rgba_u8, mode="RGBA")
+    else:
+        pil_img = Image.fromarray(rgb_u8, mode="RGB")
+
+    buf = BytesIO()
+    pil_img.save(buf, format="PNG")
+
+    raw_svg = vtracer.convert_raw_image_to_svg(
+        buf.getvalue(),
+        img_format="png",
+        colormode=str(colormode),
+        hierarchical=str(hierarchical),
+        mode=str(mode),
+        filter_speckle=int(filter_speckle),
+        color_precision=int(color_precision),
+        layer_difference=int(layer_difference),
+        corner_threshold=int(corner_threshold),
+        length_threshold=float(length_threshold),
+        max_iterations=int(max_iterations),
+        splice_threshold=int(splice_threshold),
+        path_precision=int(path_precision),
+    )
+    svg, _ = extract_svg(raw_svg)
+    return ensure_svg_viewbox(svg, width=width, height=height)
+
+
 def crop_canvas(svg: str, height: int, width: int, fit: bool = False) -> str:
     """Rewrite root `<svg>` viewBox/width/height from the padded 1024-unit canvas back to image aspect."""
     match = SVG_OPEN_TAG_RE.match(svg)

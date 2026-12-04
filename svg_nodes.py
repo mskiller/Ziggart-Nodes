@@ -46,6 +46,7 @@ from .unlimited_svg_backend import (
     load_unlimited_svg_clip,
     simplify_image_colors,
     stream_generated_tokens,
+    vectorize_image_vtracer,
     wrap_comfy_svg,
 )
 from .ziggart.core.manifests import build_ui_result
@@ -64,6 +65,47 @@ SAMPLING_PRESETS: dict[str, dict[str, Any]] = {
     "Photo / Natural (temp 0.65)": {"temperature": 0.65, "top_p": 0.95, "repetition_penalty": 1.05},
     "Custom": {},
 }
+
+VTRACER_PRESETS: dict[str, dict[str, Any]] = {
+    "Color Icon / Emblem": {
+        "colormode": "color",
+        "hierarchical": "stacked",
+        "mode": "spline",
+        "filter_speckle": 4,
+        "color_precision": 6,
+        "layer_difference": 16,
+        "corner_threshold": 60,
+    },
+    "B&W Foil / Spot-UV Mask": {
+        "colormode": "binary",
+        "hierarchical": "stacked",
+        "mode": "spline",
+        "filter_speckle": 6,
+        "color_precision": 6,
+        "layer_difference": 16,
+        "corner_threshold": 55,
+    },
+    "Crisp Polygon / Badge": {
+        "colormode": "color",
+        "hierarchical": "cutout",
+        "mode": "polygon",
+        "filter_speckle": 4,
+        "color_precision": 6,
+        "layer_difference": 16,
+        "corner_threshold": 60,
+    },
+    "Pixel Art": {
+        "colormode": "color",
+        "hierarchical": "cutout",
+        "mode": "none",
+        "filter_speckle": 0,
+        "color_precision": 8,
+        "layer_difference": 8,
+        "corner_threshold": 60,
+    },
+    "Custom": {},
+}
+
 
 _SAFE_PREFIX_RE = re.compile(r"[^A-Za-z0-9._/-]+")
 _VIEWBOX_RE = re.compile(r'viewBox="([^"]+)"')
@@ -525,6 +567,233 @@ class ZiggartImageToSVG:
         return (svg_obj, primary_svg_code, json.dumps(stats, indent=2))
 
 
+class ZiggartFastImageToSVG:
+    """Ultra-fast (<0.3s) zero-VRAM CPU Image-to-SVG vectorizer using optional Rust `vtracer`."""
+
+    CATEGORY = "Ziggart/Vector"
+    FUNCTION = "convert"
+    RETURN_TYPES = ("SVG", "STRING", "STRING")
+    RETURN_NAMES = ("svg", "svg_code", "stats_json")
+    DESCRIPTION = (
+        "Ultra-fast (<0.3s), zero-VRAM CPU vectorization using VTracer (Rust). "
+        "Ideal for flat icons, emblems, set symbols, badges, and B&W foil/spot-UV print masks "
+        "without swapping GPU models. Requires optional `pip install vtracer`."
+    )
+
+    @classmethod
+    def INPUT_TYPES(cls) -> dict[str, Any]:
+        return {
+            "required": {
+                "image": ("IMAGE",),
+                "preset": (
+                    list(VTRACER_PRESETS.keys()),
+                    {
+                        "default": "Color Icon / Emblem",
+                        "tooltip": (
+                            "Color Icon / Emblem for flat symbols & medallions; "
+                            "B&W Foil / Spot-UV Mask for monochrome print masks; "
+                            "Crisp Polygon / Badge for geometric art; Pixel Art for crisp pixel blocks."
+                        ),
+                    },
+                ),
+            },
+            "optional": {
+                "mask": (
+                    "MASK",
+                    {
+                        "tooltip": (
+                            "Optional transparency mask (Load Image convention: 1.0 = transparent). "
+                            "Enable invert_mask for foreground masks like ZiggartAlphaMatteAndCutout."
+                        ),
+                    },
+                ),
+                "invert_mask": (
+                    "BOOLEAN",
+                    {
+                        "default": False,
+                        "tooltip": "Invert mask polarity (enable for foreground alpha masks).",
+                    },
+                ),
+                "transparent_mask": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": (
+                            "Keep masked-out background transparent in the SVG (no background rectangle). "
+                            "Disable to composite masked areas onto white."
+                        ),
+                    },
+                ),
+                "simplify_colors": (
+                    "INT",
+                    {
+                        "default": 0,
+                        "min": 0,
+                        "max": 64,
+                        "step": 2,
+                        "tooltip": "Optional median-cut color quantization before tracing (0 = off; 8-24 for cleaner flat shapes).",
+                    },
+                ),
+                "colormode": (
+                    ["color", "binary"],
+                    {
+                        "default": "color",
+                        "tooltip": "Used when preset is Custom: 'color' for multi-color SVG, 'binary' for B&W masks.",
+                    },
+                ),
+                "hierarchical": (
+                    ["stacked", "cutout"],
+                    {
+                        "default": "stacked",
+                        "tooltip": "Used when preset is Custom: 'stacked' layers shapes cleanly without gaps; 'cutout' avoids overlap.",
+                    },
+                ),
+                "mode": (
+                    ["spline", "polygon", "none"],
+                    {
+                        "default": "spline",
+                        "tooltip": "Used when preset is Custom: 'spline' (smooth curves), 'polygon', or 'none' (pixel blocks).",
+                    },
+                ),
+                "filter_speckle": (
+                    "INT",
+                    {
+                        "default": 4,
+                        "min": 0,
+                        "max": 64,
+                        "step": 1,
+                        "tooltip": "Discard patches smaller than this pixel threshold (used when preset is Custom).",
+                    },
+                ),
+                "color_precision": (
+                    "INT",
+                    {
+                        "default": 6,
+                        "min": 1,
+                        "max": 8,
+                        "step": 1,
+                        "tooltip": "Significant bits per RGB channel (1-8; lower merges similar shades; used when preset is Custom).",
+                    },
+                ),
+                "layer_difference": (
+                    "INT",
+                    {
+                        "default": 16,
+                        "min": 1,
+                        "max": 128,
+                        "step": 1,
+                        "tooltip": "Color difference threshold between layers (used when preset is Custom).",
+                    },
+                ),
+                "corner_threshold": (
+                    "INT",
+                    {
+                        "default": 60,
+                        "min": 0,
+                        "max": 180,
+                        "step": 1,
+                        "tooltip": "Minimum angle (degrees) to keep a sharp corner instead of smoothing (used when preset is Custom).",
+                    },
+                ),
+                "path_precision": (
+                    "INT",
+                    {
+                        "default": 3,
+                        "min": 1,
+                        "max": 8,
+                        "step": 1,
+                        "tooltip": "Decimal precision for SVG path coordinates.",
+                    },
+                ),
+            },
+        }
+
+    def convert(
+        self,
+        image: Any,
+        preset: str = "Color Icon / Emblem",
+        mask: Any = None,
+        invert_mask: bool = False,
+        transparent_mask: bool = True,
+        simplify_colors: int = 0,
+        colormode: str = "color",
+        hierarchical: str = "stacked",
+        mode: str = "spline",
+        filter_speckle: int = 4,
+        color_precision: int = 6,
+        layer_difference: int = 16,
+        corner_threshold: int = 60,
+        path_precision: int = 3,
+    ) -> tuple[Any, str, str]:
+        spec = VTRACER_PRESETS.get(preset, {})
+        eff_colormode = str(spec.get("colormode", colormode))
+        eff_hierarchical = str(spec.get("hierarchical", hierarchical))
+        eff_mode = str(spec.get("mode", mode))
+        eff_speckle = int(spec.get("filter_speckle", filter_speckle))
+        eff_color_prec = int(spec.get("color_precision", color_precision))
+        eff_layer_diff = int(spec.get("layer_difference", layer_difference))
+        eff_corner = int(spec.get("corner_threshold", corner_threshold))
+
+        proc_image = image
+        if int(simplify_colors or 0) > 0:
+            proc_image = simplify_image_colors(proc_image, int(simplify_colors))
+
+        batch_size = int(proc_image.shape[0])
+        height = int(proc_image.shape[1])
+        width = int(proc_image.shape[2])
+
+        svg_texts: list[str] = []
+        t0 = monotonic()
+        for i in range(batch_size):
+            m_frame = None
+            if mask is not None:
+                m_ndim = getattr(mask, "ndim", 0)
+                if m_ndim == 2:
+                    m_frame = mask
+                elif m_ndim >= 3:
+                    m_frame = mask[min(i, int(mask.shape[0]) - 1)]
+            svg_text = vectorize_image_vtracer(
+                proc_image[i],
+                mask_frame=m_frame,
+                invert_mask=bool(invert_mask),
+                transparent_mask=bool(transparent_mask),
+                colormode=eff_colormode,
+                hierarchical=eff_hierarchical,
+                mode=eff_mode,
+                filter_speckle=eff_speckle,
+                color_precision=eff_color_prec,
+                layer_difference=eff_layer_diff,
+                corner_threshold=eff_corner,
+                path_precision=int(path_precision),
+            )
+            svg_texts.append(svg_text)
+
+        elapsed = round(monotonic() - t0, 4)
+        svg_obj = wrap_comfy_svg(svg_texts)
+        primary_svg_code = svg_texts[0] if svg_texts else ""
+
+        stats = {
+            "backend": "vtracer",
+            "batch_size": batch_size,
+            "width": width,
+            "height": height,
+            "preset": preset,
+            "colormode": eff_colormode,
+            "hierarchical": eff_hierarchical,
+            "mode": eff_mode,
+            "filter_speckle": eff_speckle,
+            "color_precision": eff_color_prec,
+            "layer_difference": eff_layer_diff,
+            "corner_threshold": eff_corner,
+            "path_precision": int(path_precision),
+            "simplify_colors": int(simplify_colors or 0),
+            "transparent_mask": bool(transparent_mask),
+            "svg_bytes": len(primary_svg_code.encode("utf-8")),
+            "elapsed_sec": elapsed,
+        }
+        return (svg_obj, primary_svg_code, json.dumps(stats, indent=2))
+
+
 class ZiggartSVGSaverAndPreview:
     """Save SVG output to disk and render a crisp browser-native preview without Cairo dependencies."""
 
@@ -660,11 +929,13 @@ class ZiggartSVGSaverAndPreview:
 NODE_CLASS_MAPPINGS = {
     "ZiggartUnlimitedSVGLoader": ZiggartUnlimitedSVGLoader,
     "ZiggartImageToSVG": ZiggartImageToSVG,
+    "ZiggartFastImageToSVG": ZiggartFastImageToSVG,
     "ZiggartSVGSaverAndPreview": ZiggartSVGSaverAndPreview,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
     "ZiggartUnlimitedSVGLoader": "Ziggart Unlimited-SVG Loader",
     "ZiggartImageToSVG": "Ziggart Image to SVG (Unlimited-SVG)",
+    "ZiggartFastImageToSVG": "Ziggart Fast Image to SVG (VTracer)",
     "ZiggartSVGSaverAndPreview": "Ziggart SVG Saver & Preview",
 }

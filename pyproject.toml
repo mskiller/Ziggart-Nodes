@@ -27,12 +27,14 @@ readme = "README.md"
     "scipy>=1.11.0",
 ]
 dev = ["pytest>=7.0.0"]
+vector = ["vtracer>=0.6.11"]
 all = [
     "trimesh>=4.0.0",
     "pygltflib>=1.16.0",
     "omegaconf>=2.3.0",
     "safetensors>=0.4.0",
     "scipy>=1.11.0",
+    "vtracer>=0.6.11",
     "pytest>=7.0.0",
 ]
 

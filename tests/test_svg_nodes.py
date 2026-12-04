@@ -32,6 +32,7 @@ def test_svg_nodes_registered_in_package():
     expected = {
         "ZiggartUnlimitedSVGLoader": "Ziggart Unlimited-SVG Loader",
         "ZiggartImageToSVG": "Ziggart Image to SVG (Unlimited-SVG)",
+        "ZiggartFastImageToSVG": "Ziggart Fast Image to SVG (VTracer)",
         "ZiggartSVGSaverAndPreview": "Ziggart SVG Saver & Preview",
     }
     for key, display in expected.items():
@@ -43,6 +44,7 @@ def test_svg_nodes_registered_in_package():
 
     assert pkg.NODE_CLASS_MAPPINGS["ZiggartUnlimitedSVGLoader"].RETURN_TYPES == ("CLIP",)
     assert pkg.NODE_CLASS_MAPPINGS["ZiggartImageToSVG"].RETURN_TYPES == ("SVG", "STRING", "STRING")
+    assert pkg.NODE_CLASS_MAPPINGS["ZiggartFastImageToSVG"].RETURN_TYPES == ("SVG", "STRING", "STRING")
     assert pkg.NODE_CLASS_MAPPINGS["ZiggartSVGSaverAndPreview"].OUTPUT_NODE is True
 
 
@@ -345,3 +347,79 @@ def test_maybe_compile_decoder_handles_off_and_in_place_compile():
 
         assert backend._maybe_compile_decoder(clip, "reduce-overhead") is True
         decoder.compile.assert_called_once_with(mode="reduce-overhead", dynamic=True)
+
+
+def test_ensure_svg_viewbox_adds_missing_viewbox_and_preserves_existing():
+    _, _, backend = _get_modules()
+
+    no_vb = '<svg version="1.1" xmlns="http://www.w3.org/2000/svg" width="512" height="256"><path d="M0 0"/></svg>'
+    with_vb = backend.ensure_svg_viewbox(no_vb, 512, 256)
+    assert 'viewBox="0 0 512 256"' in with_vb
+
+    already = '<svg viewBox="0 0 100 100" width="512" height="256"><rect/></svg>'
+    assert backend.ensure_svg_viewbox(already, 512, 256) == already
+
+
+def test_fast_image_to_svg_vtracer_missing_package_gives_clear_error():
+    import numpy as np
+
+    _, svg_nodes, _ = _get_modules()
+    node = svg_nodes.ZiggartFastImageToSVG()
+    img = np.zeros((1, 32, 32, 3), dtype=np.float32)
+
+    with patch.dict(sys.modules, {"vtracer": None}):
+        with pytest.raises(RuntimeError, match="pip install vtracer"):
+            node.convert(image=img)
+
+
+def test_fast_image_to_svg_vtracer_end_to_end_presets_and_transparent_mask():
+    import numpy as np
+    from PIL import Image
+
+    _, svg_nodes, backend = _get_modules()
+    captured: dict[str, object] = {}
+
+    def fake_convert(raw_bytes, **kwargs):
+        captured["bytes"] = raw_bytes
+        captured["kwargs"] = kwargs
+        return (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<svg version="1.1" xmlns="http://www.w3.org/2000/svg" width="64" height="32">'
+            '<path d="M0 0 L10 10 Z" fill="#000000"/></svg>'
+        )
+
+    fake_vtracer = SimpleNamespace(convert_raw_image_to_svg=fake_convert)
+    node = svg_nodes.ZiggartFastImageToSVG()
+    img = np.ones((1, 32, 64, 3), dtype=np.float32) * 0.5
+    # Top half transparent (mask=1.0), bottom half opaque (mask=0.0)
+    mask = np.zeros((1, 32, 64), dtype=np.float32)
+    mask[:, :16, :] = 1.0
+
+    with patch.dict(sys.modules, {"vtracer": fake_vtracer}):
+        svg_obj, svg_code, stats_json = node.convert(
+            image=img,
+            preset="B&W Foil / Spot-UV Mask",
+            mask=mask,
+            invert_mask=False,
+            transparent_mask=True,
+        )
+
+    # Preset resolved to binary mode and viewBox was injected automatically
+    assert captured["kwargs"]["colormode"] == "binary"
+    assert captured["kwargs"]["mode"] == "spline"
+    assert 'viewBox="0 0 64 32"' in svg_code
+    assert backend.extract_svg_text_from_input(svg_obj=svg_obj) == svg_code
+
+    # Verify PNG passed to vtracer has RGBA alpha channel with top row alpha=0 and bottom row alpha=255
+    decoded = Image.open(BytesIO(captured["bytes"]))
+    assert decoded.mode == "RGBA"
+    assert decoded.size == (64, 32)
+    assert decoded.getpixel((0, 0))[3] == 0
+    assert decoded.getpixel((0, 31))[3] == 255
+
+    stats = json.loads(stats_json)
+    assert stats["backend"] == "vtracer"
+    assert stats["colormode"] == "binary"
+    assert stats["width"] == 64
+    assert stats["height"] == 32
+    assert stats["transparent_mask"] is True
