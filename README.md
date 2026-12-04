@@ -1,6 +1,6 @@
 # Ziggart Nodes for ComfyUI (`v1.15.1`)
 
-A complete collection of **71 local, in-process & API-hybrid ComfyUI nodes** plus a **direct OpenAI-compatible HTTP/SSE VLM & Studio Discovery API (`/ziggart/v1/chat/completions`, `/ziggart/capabilities`, `/ziggart/artifacts/*`)** combining:
+A complete collection of **74 local, in-process & API-hybrid ComfyUI nodes** plus a **direct OpenAI-compatible HTTP/SSE VLM & Studio Discovery API (`/ziggart/v1/chat/completions`, `/ziggart/capabilities`, `/ziggart/artifacts/*`)** combining:
 - **Zero-Freeze 700+ MB Wildcard & Canonical Theme Engines** (Way A + Way C architectures + **`🎲 Pre-Generate Prompt (Test Without Queue)`** UI button + Token Inspector/Compressor)
 - **Krea2 (`Qwen3VL-4B` CLIP) Prompt Director & Regional Conditioning Suite** (Modular & All-in-One Theme/Universe context, Trio/Ensemble Director, Interactive 2D Spatial Layout BBox Designer, Regional Conditioning Composer, Head-to-Toe 28-Section Anatomy Character Creator with per-section `[None]` & View Presets, 1:1 Character-Outfit linking, and automatic 9-zone Outfit $\rightarrow$ Anatomy occlusion filtering)
 - **GGUF & OpenAI-Compatible Vision-Language Models (VLMs)** via `llama-cpp-python` (automatic GGUF architecture inspection & handler dispatch across **Qwen2.5/3/3.5-VL**, **Ornith-1.5-9B**, **Gemma 4**, **Inkling-2-Mini** `inkling2_loop`, `[None (Text-Only LLM)]` mode, `kv_cache_type` `f16`/`q8_0`/`q4_0`, `n_batch`, **Prefix KV-Cached Batch Vision**, and JSON-schema `response_format` reliability), **GGUF Vision Prompt Templates (Krea2)** (`ZiggartGGUFVisionPromptTemplates` — 19 prebuilt editable VLM templates with Thinking/Non-Thinking mode, recommended `temperature`/`top_p`/`top_k`, penalties, `max_tokens`/`context_size`, and 1-wire `prompt_bundle` for Krea 2 `Qwen3-VL-4B`), **Managed Local `llama-server` Fallback** (with automatic `ggml-org/llama.cpp` `b12774+` Windows CUDA binary download into gitignored `bin/llama.cpp/`), or **OpenAI-Compatible HTTP Endpoints** (`ZiggartOpenAIVLMLoader` for Ollama, LM Studio, `llama-server`, vLLM, and OpenAI APIs), **Streaming Interactive Vision Prompt Review & Multi-Turn Chat Gate** (live token streaming, **Stop**, **Reset Context**, **Diff**, and **Region-Pinning** crop zoom), **Single-Load Batch Folder Vision Captioner** (`ZiggartBatchFolderVisionCaptioner` with presets, verbosity & `.ziggart_batch_manifest.json` resume), **Iterative Vision Prompt Reviser & Gate**, **Folder Image Batch & Queue Loader** (1-click `"▶️ Queue All Remaining Images (1-by-1)"`), **Vision Single-Line TXT & Wildcard Saver** (`1 prompt = 1 line`, `0 empty lines`), and **Dataset Caption Curator & Trigger Injector** (LoRA trigger injection, VLM boilerplate stripping, token budget QA & visual contact sheet)
@@ -10,10 +10,11 @@ A complete collection of **71 local, in-process & API-hybrid ComfyUI nodes** plu
 - **3D VRM Avatar, HairDeck & Live Webcam Mocap ("Replace Me!") Suite (`Ziggart/3D/Avatar`)**: One-time automatic model downloader & permanent disk cache (`ComfyUI/models/3d/ziggart_avatars/`), 2D Canonical T-Pose & Hair Splitter, **HairDeck** 3D Hair Cards & Spring-Bone physics generator, 25-Bone VRM Humanoid Auto-Rigger, 20-Morph Facial BlendShape & Viseme Builder, VRM 1.0 / 0.x Assembler, Fun Physics/Props/Emote Configurator, and **Interactive 3D VRM Pose Editor & 60 FPS Live Webcam Mocap Studio**
 - **FlowHMR 3D Video & Webcam Mocap Pipeline (`Ziggart/3D/Mocap`)**: Recover physically plausible 3D motion from loaded video or live webcams via **FlowHMR** (0.46B generative flow matching with GRPO physics reinforcement learning), featuring 52 SMPL-H joint to 25-bone VRM Humanoid retargeting, ground contact locking ($Y \ge 0$), temporal EMA smoothing, synchronized multi-pass video generation (`RGB`, `MASK`, `DEPTH`, `NORMAL`, `OPENPOSE`), and full 17-joint `.bvh` (54 channels/frame), `.npz`, and `.json` export
 - **Dynamic System Attention Selector (`Ziggart/Model`)**: Startup detection and per-model/global switching across **SageAttention**, **FlashAttention (v2/v3)**, **xFormers**, **PyTorch SDPA** (`flash`, `mem_efficient`, `cudnn`, `math`), **Sub-Quad**, **Split**, and **Basic** attention
+- **Unlimited-SVG Image-to-SVG Vectorization Suite (`Ziggart/Vector`)**: Zero-dependency native ComfyUI `CLIP` loader with HuggingFace auto-download (`jtydhr88/Unlimited-SVG-ComfyUI`), Image-to-SVG vectorization (`baidu/Unlimited-SVG`) with optional alpha-mask white compositing (`Load Image` or `ZiggartAlphaMatteAndCutout`), sampling presets, live token streaming, automatic XML truncation recovery, and a sandboxed browser-native SVG Saver & Preview node (no Cairo/resvg required)
 
 ---
 
-## Included Nodes (71 Nodes)
+## Included Nodes (74 Nodes)
 
 | Display Name | Internal Class | Category | Purpose |
 | :--- | :--- | :--- | :--- |
@@ -88,6 +89,9 @@ A complete collection of **71 local, in-process & API-hybrid ComfyUI nodes** plu
 | **Ziggart Depth, Normal & PBR Map Baker (GPU)** | `ZiggartDepthNormalPBRMaps` | `Ziggart/3D` | Unified GPU baker for `depth_map`, tangent `normal_map`, `roughness_map`, `metallic_map`, and `ao_map`, plus optional circular Conv2d `MODEL` cloning (`enable_seamless_tiling`) for tileable textures. |
 | **Ziggart Semantic Foil, Spot-UV & Emboss Plates** | `ZiggartSemanticFoilAndFinishPlates` | `Ziggart/Detailer` | Produces registration-aligned `foil_mask`, `spot_uv_mask`, and `emboss_mask` plates combining optional `WeVisOne-VL` + contour matting with GPU specular/relief cues and coverage calibration. |
 | **Ziggart Krea2 Reference & Style Lock (Hybrid)** | `ZiggartKrea2ReferenceLock` | `Ziggart/Krea2 Prompt Director` | Hybrid multi-layer character & faction consistency lock combining VAE `reference_latents`, cached VLM Visual DNA prompt anchoring, optional LoRA stacking, and `ZIGGART_STYLE_REF` for Reinhard color locking. |
+| **Ziggart Unlimited-SVG Loader** | `ZiggartUnlimitedSVGLoader` | `Ziggart/Vector` | Loads Baidu Unlimited-SVG (`jtydhr88/Unlimited-SVG-ComfyUI` single-file `unlimited_svg.safetensors`) as a standard ComfyUI `CLIP` with optional HuggingFace Hub auto-download into `ComfyUI/models/text_encoders/`. |
+| **Ziggart Image to SVG (Unlimited-SVG)** | `ZiggartImageToSVG` | `Ziggart/Vector` | Vectorizes an `IMAGE` (and optional `MASK` from `Load Image` or `ZiggartAlphaMatteAndCutout`) into layered, editable `SVG` + `svg_code` + `stats_json` with presets, VRAM eviction, live streaming preview, and XML auto-closing. |
+| **Ziggart SVG Saver & Preview** | `ZiggartSVGSaverAndPreview` | `Ziggart/Vector` | Saves `.svg` files to ComfyUI's output directory, logs artifact manifests, and renders a crisp sandboxed browser-native SVG preview widget with background toggle, clipboard copy, and download (zero Cairo dependencies). |
 
 ---
 
@@ -1100,7 +1104,7 @@ A complete monocular video-to-mocap and live webcam animation pipeline built on 
 
 ### Ready-to-Load Example Workflows (`example_workflows/`)
 
-All **71 Ziggart nodes** and their distinct operating modes are provided as **22 ready-to-load ComfyUI workflow JSON files** inside [`example_workflows/`](./example_workflows/README.md) (drag-and-drop directly onto the ComfyUI canvas or open via **Workflow → Browse Templates → Ziggart-Nodes**):
+All **74 Ziggart nodes** and their distinct operating modes are provided as **24 ready-to-load ComfyUI workflow JSON files** inside [`example_workflows/`](./example_workflows/README.md) (drag-and-drop directly onto the ComfyUI canvas or open via **Workflow → Browse Templates → Ziggart-Nodes**):
 
 | Workflow File | Featured Ziggart Nodes | Covered Usage Modes |
 | :--- | :--- | :--- |
@@ -1126,6 +1130,8 @@ All **71 Ziggart nodes** and their distinct operating modes are provided as **22
 | [`20_VLM_Prompt_Templates_Krea2_and_Vision_Pipeline.json`](./example_workflows/20_VLM_Prompt_Templates_Krea2_and_Vision_Pipeline.json) | `ZiggartGGUFVisionPromptTemplates`, `ZiggartGGUFVisionPrompt`, `ZiggartGGUFVLMLoader`, `ZiggartGGUFVisionPromptChatGate` | Editable per-VLM System/User Prompt & official sampling presets (`19` models, Thinking vs Non-Thinking, `detail_level`) wired via **1-wire `prompt_bundle`** (`Qwen3.5-9B` Non-Thinking → Vision Prompt → Chat Gate → KSampler) and **individual wires** (`Gemma-4-12B` Thinking). |
 | [`21_Studio_Alpha_Matte_Depth_PBR_and_Semantic_Foil_Plates.json`](./example_workflows/21_Studio_Alpha_Matte_Depth_PBR_and_Semantic_Foil_Plates.json) | `ZiggartAlphaMatteAndCutout`, `ZiggartDepthNormalPBRMaps`, `ZiggartSemanticFoilAndFinishPlates` | GPU BiRefNet/contour RGBA cutout + edge defringe, aligned Depth/Tangent-Normal/Roughness/Metallic/AO baking, and registration-aligned Foil/Spot-UV/Emboss plates. |
 | [`22_Krea2_Reference_Lock_Character_and_Style_Consistency.json`](./example_workflows/22_Krea2_Reference_Lock_Character_and_Style_Consistency.json) | `ZiggartKrea2ReferenceLock`, `ZiggartColorAndFrequencyMatcher`, `ZiggartGGUFVLMLoader` | Hybrid Krea2 Reference & Style Lock combining VAE `reference_latents`, cached VLM Visual DNA, optional LoRA hook, and post-pass Reinhard palette locking. |
+| [`23_Batch_Quality_Loop_Critic_SelfHeal_and_Alpha_Upscaler.json`](./example_workflows/23_Batch_Quality_Loop_Critic_SelfHeal_and_Alpha_Upscaler.json) | `ZiggartVLMImageCritic`, `ZiggartClosedLoopSelfHealingDetailer`, `ZiggartAlphaMatteAndCutout`, `ZiggartSmartTileUpscaler` | Automated batch quality loop (`contact_sheet_single_pass` scoring, `batch_skip_passing` self-healing, and alpha-aware selective tile upscaling). |
+| [`24_Unlimited_SVG_Image_to_Vector.json`](./example_workflows/24_Unlimited_SVG_Image_to_Vector.json) | `ZiggartUnlimitedSVGLoader`, `ZiggartImageToSVG`, `ZiggartSVGSaverAndPreview` | Zero-dependency native ComfyUI Image-to-SVG vectorization (`baidu/Unlimited-SVG` via `jtydhr88/Unlimited-SVG-ComfyUI`) with optional alpha-mask compositing, presets, live token streaming, and sandboxed browser-native SVG preview. |
 
 ---
 
@@ -1137,7 +1143,7 @@ External studios (**Wildcard-LongCAT `:8901`**, **Trading Card Creator `:8902`**
 | :--- | :--- |
 | `POST /ziggart/v1/chat/completions` | OpenAI-compatible chat & multimodal vision via `MODEL_MANAGER` with grammar `response_format` (`json_schema`), SSE streaming (`stream: true`), and `keep_alive_seconds` idle unload. |
 | `POST /ziggart/vlm/unload` & `GET /ziggart/vlm/status` | Release active VLM VRAM immediately before diffusion or inspect loaded model/timer status. |
-| `GET /ziggart/capabilities` | Single-call discovery of all 71 nodes, GGUF/mmproj models, attention backends, 3D/Avatar caches, and GPU VRAM tier. |
+| `GET /ziggart/capabilities` | Single-call discovery of all 74 nodes, GGUF/mmproj models, attention backends, 3D/Avatar caches, and GPU VRAM tier. |
 | `GET /ziggart/artifacts/recent` & `GET /ziggart/artifacts/by_prompt/{prompt_id}` | Deterministic artifact/report manifests (`ziggart-artifact-manifest` WS event) replacing disk `mtime` globbing. |
 
 Side-by-side integration blueprints for all three studio apps are located in [`docs/integrations/`](./docs/integrations/):
@@ -1267,7 +1273,7 @@ pip install -e ".[3d]"
 ComfyUI/
 ├── custom_nodes/
 │   └── Ziggart-Nodes/
-│       ├── example_workflows/          <-- 23 ready-to-load ComfyUI workflow JSON templates
+│       ├── example_workflows/          <-- 24 ready-to-load ComfyUI workflow JSON templates
 │       └── wildcards/                  <-- Place Ziggart.yaml, Collection/, and .txt wildcards here
 │           ├── Ziggart.yaml
 │           ├── Collection/
@@ -1283,6 +1289,8 @@ ComfyUI/
 │   │       ├── mmproj-WeVisOne-VL-F16.gguf
 │   │       ├── Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf
 │   │       └── mmproj-Qwen2.5-VL-F16.gguf
+│   ├── text_encoders/
+│   │   └── unlimited_svg.safetensors  <-- Auto-downloaded from jtydhr88/Unlimited-SVG-ComfyUI (~6.7 GB BF16)
 │   └── diffusion_models/
 │       └── turbo.safetensors (Krea 2 Turbo)
 ```
@@ -1310,6 +1318,10 @@ ComfyUI/
   - Connect with standard ComfyUI `DiffusionModelLoader` / `UNETLoader`, `CLIPLoader`, and `VAELoader`.
 - **Vision-Language Models (for GGUF Vision Prompt, Critic, Harmonizer, Auto-Prompt & Tile Upscaler)**:
   - [Qwen2.5-VL GGUF Models](https://huggingface.co/collections/Qwen/qwen25-vl-6799bbb72b53f668d227951a)
+- **Unlimited-SVG Image-to-SVG Model (`Ziggart/Vector`)** *(auto-downloaded on first run into `ComfyUI/models/text_encoders/` or manual drop-in)*:
+  - [jtydhr88/Unlimited-SVG-ComfyUI (`unlimited_svg.safetensors`, ~6.7 GB BF16)](https://huggingface.co/jtydhr88/Unlimited-SVG-ComfyUI)
+  - [Original Model: Baidu Unlimited-SVG (`baidu/Unlimited-SVG`)](https://huggingface.co/baidu/Unlimited-SVG)
+  - Recommended presets: **Diagram / Logo (`temp 0.0`)** for logos, icons, charts, and CAD; **Illustration (`temp 0.25`)** for flat/vector art; **Photo / Natural (`temp 0.65`)** for photos to prevent path-repetition loops. Chain `ZiggartAlphaMatteAndCutout` (`alpha_mask` with `invert_mask=True`) or `Load Image` (`MASK` with `invert_mask=False`) to composite transparent areas cleanly onto white before vectorizing.
 
 ---
 
@@ -1337,6 +1349,14 @@ When `free_vram_after` is enabled, the node closes both the vision model and nat
 
 ---
 
+## Credits & Upstream Attribution
+
+- **Unlimited-SVG (`Ziggart/Vector`)**:
+  - **Baidu ERNIE Multimodal Team** for creating and open-sourcing [baidu/Unlimited-SVG](https://huggingface.co/baidu/Unlimited-SVG) (MIT License).
+  - **Terry Jia ([jtydhr88](https://github.com/jtydhr88))** for the zero-dependency native ComfyUI PyTorch/CLIP implementation in [jtydhr88/ComfyUI-UnlimitedSVG](https://github.com/jtydhr88/ComfyUI-UnlimitedSVG) (MIT License) and the single-file ComfyUI checkpoint repackaging in [jtydhr88/Unlimited-SVG-ComfyUI](https://huggingface.co/jtydhr88/Unlimited-SVG-ComfyUI), on which `unlimited_svg_backend.py` and `svg_nodes.py` are directly built.
+
+---
+
 ## License
 
-This project is licensed under the Apache 2.0 License. Model weights are subject to their respective creators' licenses (Tencent WeVisOne-VL, Krea 2 Community License, Qwen License).
+This project is licensed under the Apache 2.0 License. Model weights and adapted upstream components are subject to their respective creators' licenses (Baidu Unlimited-SVG MIT License, jtydhr88 ComfyUI-UnlimitedSVG MIT License, Tencent WeVisOne-VL, Krea 2 Community License, Qwen License).

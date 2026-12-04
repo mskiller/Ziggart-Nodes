@@ -5,6 +5,15 @@ All notable changes to **Ziggart Nodes for ComfyUI** will be documented in this 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Unlimited-SVG Image-to-SVG Vectorization Suite (`svg_nodes.py`, `unlimited_svg_backend.py`, `web/ziggart_svg_preview.js`, `example_workflows/24_Unlimited_SVG_Image_to_Vector.json`)**:
+  - **`ZiggartUnlimitedSVGLoader`** (`Ziggart/Vector`): Loads `jtydhr88/Unlimited-SVG-ComfyUI`'s single-file `unlimited_svg.safetensors` as a standard ComfyUI `CLIP` with optional HuggingFace Hub auto-download into `ComfyUI/models/text_encoders/` and zero extra Python dependencies.
+  - **`ZiggartImageToSVG`** (`Ziggart/Vector`): Converts `IMAGE` (with optional `MASK` + `invert_mask` for `Load Image` or `ZiggartAlphaMatteAndCutout`) into native `SVG`, `svg_code`, and `stats_json` with Diagram/Illustration/Photo sampling presets, `ziggart/core/vram.py` + `MODEL_MANAGER` VRAM eviction, throttled live token streaming, `viewBox` aspect restoration, and hardened XML truncation recovery.
+  - **`ZiggartSVGSaverAndPreview`** (`Ziggart/Vector`): Saves `.svg` files to ComfyUI's output directory with path-traversal confinement, records artifact manifests, and renders a sandboxed browser-native SVG preview (`<img src="data:image/svg+xml;base64,...">`) with background toggle, Copy SVG, and Download buttons (no Cairo/resvg required).
+  - Upstream attribution & MIT citations added for **Baidu ERNIE Multimodal Team** (`baidu/Unlimited-SVG`) and **Terry Jia (`jtydhr88`)** (`jtydhr88/ComfyUI-UnlimitedSVG` & `jtydhr88/Unlimited-SVG-ComfyUI`).
+
 ## [1.15.1] - 2026-12-03
 
 ### Security

@@ -1,10 +1,10 @@
 # Ziggart Nodes — Workflows Exemples (`example_workflows/`)
 
-Ce dossier contient **23 workflows ComfyUI prêts à charger** (`.json`, glisser-déposer directement dans ComfyUI ou accessibles depuis le menu **Workflow -> Browse Templates -> Ziggart-Nodes**) couvrant **l'intégralité des 71 nœuds Ziggart** dans tous leurs modes et cas d'usage.
+Ce dossier contient **24 workflows ComfyUI prêts à charger** (`.json`, glisser-déposer directement dans ComfyUI ou accessibles depuis le menu **Workflow -> Browse Templates -> Ziggart-Nodes**) couvrant **l'intégralité des 74 nœuds Ziggart** dans tous leurs modes et cas d'usage.
 
 ---
 
-## Liste des 23 Workflows et des Usages Couverts
+## Liste des 24 Workflows et des Usages Couverts
 
 ### 1. [`01_Wildcards_3_Ways_and_LoRA_Encode.json`](./01_Wildcards_3_Ways_and_LoRA_Encode.json)
 Tour complet des **5 nœuds de génération par Wildcards** et de leurs différents modes :
@@ -266,6 +266,14 @@ Pipeline **Qualité Batch Automatisée (`Phase 4 / v1.15.0`)** pour *Deck Factor
 - **`ZiggartVLMImageCritic`** : Évalue un lot complet en mode `contact_sheet_single_pass` (jusqu'à 9 vignettes numérotées par passe VLM sans rechargement) et émet `critique_report` (`passing_frame_indices` / `failing_frame_indices`).
 - **`ZiggartClosedLoopSelfHealingDetailer`** (`batch_skip_passing = True`, `critic_report_json` câblé) : Ignore automatiquement les cartes/planches réussies et ne corrige que les images défectueuses en 1 passe Krea2.
 - **`ZiggartAlphaMatteAndCutout` → `ZiggartSmartTileUpscaler`** (`alpha_aware = True`, `only_frame_indices` câblé sur `critique_report`) : Préserve les découpes RGBA défrangées et n'applique le raffinement par tuiles Krea2 que sur les images en échec.
+
+---
+
+### 24. [`24_Unlimited_SVG_Image_to_Vector.json`](./24_Unlimited_SVG_Image_to_Vector.json)
+Pipeline **Image-to-SVG Vectorisation (`Ziggart/Vector`)** basé sur **`baidu/Unlimited-SVG`** et le backend natif ComfyUI `CLIP` sans dépendance de **`jtydhr88/ComfyUI-UnlimitedSVG`** :
+- **`ZiggartUnlimitedSVGLoader`** : Charge `unlimited_svg.safetensors` (~6.7 Go BF16) en `CLIP` standard ComfyUI avec téléchargement automatique depuis `jtydhr88/Unlimited-SVG-ComfyUI` dans `ComfyUI/models/text_encoders/`.
+- **`ZiggartImageToSVG`** : Vectorise l'image (et son `MASK` transparent depuis `LoadImage` ou `ZiggartAlphaMatteAndCutout` avec `invert_mask = True`) en `SVG` natif, `svg_code` et `stats_json` avec presets (`Diagram / Logo`, `Illustration`, `Photo / Natural`), libération VRAM coordonnée, streaming temps réel et fermeture automatique des balises XML tronquées.
+- **`ZiggartSVGSaverAndPreview`** : Enregistre les fichiers `.svg` dans le dossier `output/` de ComfyUI et affiche un aperçu vectoriel natif dans le navigateur (sans dépendance Cairo/`resvg`) avec changement de fond, copie du code SVG et téléchargement direct.
 
 
 
