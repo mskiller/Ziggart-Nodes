@@ -806,6 +806,7 @@ def _safe_extract_tar_gz(archive_path: Path, dest_path: Path) -> None:
 def _verify_asset_sha256(archive_path: Path, asset: dict[str, Any]) -> None:
     digest = str(asset.get("digest") or "").strip()
     if not digest.lower().startswith("sha256:"):
+        logging.warning("Asset '%s' missing sha256 digest prefix or digest: %r", asset.get("name", archive_path.name), digest)
         return
     expected = digest.split(":", 1)[1].strip().lower()
     if not expected:
@@ -867,10 +868,11 @@ def download_official_llama_server(
     if existing:
         return existing
 
+    clean_tag = urllib.parse.quote(str(release_tag).strip(), safe="")
     api_url = (
         "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=15"
-        if release_tag in ("", "latest")
-        else f"https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/{release_tag}"
+        if clean_tag in ("", "latest")
+        else f"https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/{clean_tag}"
     )
     req = urllib.request.Request(
         api_url,
@@ -915,6 +917,12 @@ def download_official_llama_server(
         for asset in selected_assets:
             asset_name = str(asset["name"])
             asset_url = str(asset["browser_download_url"])
+            parsed_url = urllib.parse.urlparse(asset_url)
+            if parsed_url.scheme.lower() != "https":
+                raise EmbeddedLlamaError(f"Unsupported asset URL scheme (must be https): {asset_url}")
+            hostname = (parsed_url.hostname or "").lower()
+            if hostname != "github.com" and not hostname.endswith(".githubusercontent.com") and not hostname.endswith(".github.com"):
+                raise EmbeddedLlamaError(f"Unsupported asset URL hostname (must be GitHub): {asset_url}")
             archive_path = tmp_root / asset_name
             dl_req = urllib.request.Request(asset_url, headers={"User-Agent": "Ziggart-Nodes/1.10"})
             try:
@@ -1093,6 +1101,7 @@ class EmbeddedModelManager:
         self._active_requests: int = 0
         self._idle_timer: threading.Timer | None = None
         self._idle_unload_deadline: float | None = None
+        self._thread_local_stats = threading.local()
 
     def _read_stderr_tail(self, limit: int = 12) -> str:
         with self._stderr_lock:
@@ -1157,7 +1166,7 @@ class EmbeddedModelManager:
             fn = self.chat_stream if stream else self.chat
             text = fn(messages, **chat_kwargs)
             with self._lock:
-                return text, dict(self.last_stats)
+                return text, dict(getattr(self._thread_local_stats, "last", self.last_stats))
         finally:
             self.release_request(keep_alive_seconds, apply_keep_alive=loaded_or_used)
 
@@ -2255,6 +2264,7 @@ class EmbeddedModelManager:
                 self.last_stats["raw_chars"] = len(text)
                 self.last_stats["out_chars"] = len(final_text)
                 stats_snap = dict(self.last_stats)
+                self._thread_local_stats.last = dict(stats_snap)
             self._vlm_log(
                 _format_vlm_stats_line(
                     stats_snap,
@@ -2406,6 +2416,7 @@ class EmbeddedModelManager:
                 self.last_stats["raw_chars"] = len(text)
                 self.last_stats["out_chars"] = len(final_text)
                 stats_snap = dict(self.last_stats)
+                self._thread_local_stats.last = dict(stats_snap)
             self._vlm_log(
                 _format_vlm_stats_line(
                     stats_snap,

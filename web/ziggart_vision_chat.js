@@ -1213,6 +1213,9 @@ function createVisionChatController(node) {
 
     function closeModal() {
         if (!modalRefs) return;
+        if (modalRefs.refineBtn) promptSendingButtons.delete(modalRefs.refineBtn);
+        if (modalRefs.discussBtn) promptSendingButtons.delete(modalRefs.discussBtn);
+        if (modalRefs.continueBtn) promptSendingButtons.delete(modalRefs.continueBtn);
         modalRefs.cleanupThumbDrag?.();
         if (escHandler) {
             window.removeEventListener("keydown", escHandler, true);

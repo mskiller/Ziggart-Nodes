@@ -1135,7 +1135,7 @@ class BugFixRegressionTests(unittest.TestCase):
                 metadata={"format": "direct3d-v3-w8g32", "group": "32"},
             )
             with mock.patch.dict(sys.modules, _fake_direct3d_modules(sparse_dit_cls=TinyBufModel)):
-                with self.assertRaises(AssertionError):
+                with self.assertRaises(RuntimeError):
                     d3d.load_direct3d_v3_denoiser(ckpt_incomplete, {}, dtype=torch.float16, dequant_to_fp16=False)
 
         # 4. voxelize_mesh_pure_torch invokes _subdivide_large_triangles

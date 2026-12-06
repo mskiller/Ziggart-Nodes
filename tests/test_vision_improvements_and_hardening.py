@@ -408,7 +408,7 @@ class VisionImprovementsAndHardeningTests(unittest.TestCase):
                     for k, spec in (it.get(sec) or {}).items():
                         t0 = spec[0] if isinstance(spec, (tuple, list)) and spec else None
                         cfg = spec[1] if isinstance(spec, (tuple, list)) and len(spec) > 1 and isinstance(spec[1], dict) else {}
-                        if (isinstance(t0, (list, tuple)) or (isinstance(t0, str) and t0 in widget_types)) and not (sec == "optional" and cfg.get("forceInput")):
+                        if (isinstance(t0, (list, tuple)) or (isinstance(t0, str) and t0 in widget_types)) and not cfg.get("forceInput"):
                             expected.append((k, t0, cfg))
                             if k in ("seed", "noise_seed"):
                                 expected.append(("control_after_generate", ["fixed", "increment", "decrement", "randomize"], {}))

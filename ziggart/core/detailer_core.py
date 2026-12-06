@@ -132,6 +132,9 @@ def standardize_and_batch_crops(crop_list: list[torch.Tensor]) -> torch.Tensor:
         return torch.zeros((1, 64, 64, 3), dtype=torch.float32)
 
     normalized = [c if c.ndim == 4 else c.unsqueeze(0) for c in crop_list]
+    target_device = normalized[0].device
+    target_dtype = normalized[0].dtype
+    normalized = [c.to(device=target_device, dtype=target_dtype) for c in normalized]
     first_channels = normalized[0].shape[-1]
     if not all(c.shape[-1] == first_channels for c in normalized):
         normalized = [ensure_rgb_tensor(c) for c in normalized]

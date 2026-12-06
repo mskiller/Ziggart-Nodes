@@ -20,7 +20,7 @@
       "mode": 0,
       "inputs": [],
       "outputs": [],
-      "title": "Guide — Workflow 17 : Interactive Vision Prompt Review & Multi-Turn Chat Gate",
+      "title": "Guide \u2014 Workflow 17 : Interactive Vision Prompt Review & Multi-Turn Chat Gate",
       "properties": {
         "Node name for S&R": "Note"
       },
@@ -280,7 +280,6 @@
         "Node name for S&R": "ZiggartGGUFVisionPromptChatGate"
       },
       "widgets_values": [
-        "always_pause",
         "always_pause",
         true,
         true,

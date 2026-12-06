@@ -249,7 +249,10 @@ def detect_objects_with_vlm(
             MODEL_MANAGER.unload()
 
     if hasattr(frame_image, "shape"):
-        h, w = int(frame_image.shape[0]), int(frame_image.shape[1])
+        if len(frame_image.shape) >= 4:
+            h, w = int(frame_image.shape[1]), int(frame_image.shape[2])
+        else:
+            h, w = int(frame_image.shape[0]), int(frame_image.shape[1])
     elif hasattr(frame_image, "size"):
         w, h = int(frame_image.size[0]), int(frame_image.size[1])
     else:

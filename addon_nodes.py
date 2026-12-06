@@ -1654,15 +1654,27 @@ class ZiggartStitchByBBox:
             resized_crop = resized_crop.to(device=out_image.device, dtype=out_image.dtype)
             if (
                 isinstance(custom_crop_masks, torch.Tensor)
-                and custom_crop_masks.ndim == 3
-                and idx < custom_crop_masks.shape[0]
+                and custom_crop_masks.ndim in (2, 3)
             ):
-                cm = custom_crop_masks[idx : idx + 1].unsqueeze(1).float()
-                if cm.shape[2] != ch or cm.shape[3] != cw:
-                    cm = F.interpolate(cm, size=(ch, cw), mode="bilinear", align_corners=False)
-                feather_m = cm.squeeze(0).squeeze(0).clamp(0.0, 1.0).to(
-                    device=out_image.device, dtype=out_image.dtype
-                ) * opacity
+                if custom_crop_masks.ndim == 2:
+                    cm = custom_crop_masks.unsqueeze(0).unsqueeze(1).float()
+                elif idx < custom_crop_masks.shape[0]:
+                    cm = custom_crop_masks[idx : idx + 1].unsqueeze(1).float()
+                else:
+                    cm = None
+                if cm is not None:
+                    if cm.shape[2] != ch or cm.shape[3] != cw:
+                        cm = F.interpolate(cm, size=(ch, cw), mode="bilinear", align_corners=False)
+                    feather_m = cm.squeeze(0).squeeze(0).clamp(0.0, 1.0).to(
+                        device=out_image.device, dtype=out_image.dtype
+                    ) * opacity
+                else:
+                    feather_m = (
+                        create_feathered_mask(cw, ch, feather_radius=feather_mask).to(
+                            device=out_image.device, dtype=out_image.dtype
+                        )
+                        * opacity
+                    )
             else:
                 feather_m = (
                     create_feathered_mask(cw, ch, feather_radius=feather_mask).to(
@@ -1950,8 +1962,9 @@ def _compute_tile_grid(canvas_w: int, canvas_h: int, tile_size: int, overlap: in
     """
     tw = min(canvas_w, max(64, (tile_size // 8) * 8))
     th = min(canvas_h, max(64, (tile_size // 8) * 8))
-    stride_x = max(8, tw - overlap)
-    stride_y = max(8, th - overlap)
+    actual_overlap = min(overlap, tw - max(8, tw // 4))
+    stride_x = max(8, tw - actual_overlap)
+    stride_y = max(8, th - actual_overlap)
 
     def _positions(total: int, span: int, stride: int) -> list[int]:
         if span >= total:
@@ -2832,7 +2845,10 @@ class ZiggartContourMaskRefiner:
             records = _parse_bboxes_json_payload(bboxes_json, batch_size, img_w, img_h, crop_factor)
         if not records:
             # Default to full frame if no boxes were provided
-            records = [{"frame_index": 0, "box": (0, 0, img_w, img_h), "padded_crop": (0, 0, img_w, img_h)}]
+            records = [
+                {"frame_index": i, "box": (0, 0, img_w, img_h), "padded_crop": (0, 0, img_w, img_h)}
+                for i in range(batch_size)
+            ]
 
         combined_masks = torch.zeros((batch_size, img_h, img_w), dtype=torch.float32)
         crop_masks_list: list[torch.Tensor] = []
@@ -2958,6 +2974,8 @@ def _normalize_mask_4d(
     device: torch.device,
 ) -> torch.Tensor:
     """Normalize a 2D/3D/4D mask to [B, H, W, 1] aligned to target size/device/dtype."""
+    if weight_mask is None or weight_mask.numel() == 0 or (weight_mask.ndim >= 1 and weight_mask.shape[0] == 0):
+        return torch.zeros((batch_size, height, width, 1), dtype=dtype, device=device)
     wm = weight_mask.to(device=device, dtype=dtype)
     if wm.ndim == 2:
         wm = wm.unsqueeze(0)
@@ -2990,6 +3008,8 @@ def _align_rgb_to_target(
     device: torch.device,
 ) -> torch.Tensor:
     """Convert to float32 RGB in [0, 1] and align batch, spatial size, and device to target."""
+    if tensor is None or tensor.numel() == 0 or (tensor.ndim >= 1 and tensor.shape[0] == 0):
+        return torch.zeros((target_b, target_h, target_w, 3), dtype=torch.float32, device=device)
     rgb = ensure_rgb_tensor(tensor).float().clamp(0.0, 1.0).to(device=device)
     if rgb.shape[0] == 1 and target_b > 1:
         rgb = rgb.expand(target_b, -1, -1, -1)
@@ -3033,7 +3053,7 @@ def match_color_and_frequency_tensor(
     else:
         wm_4d = torch.ones((target_b, target_h, target_w, 1), dtype=ref.dtype, device=ref.device)
 
-    denom = wm_4d.sum(dim=(1, 2), keepdim=True).clamp(min=1.0)
+    denom = wm_4d.sum(dim=(1, 2), keepdim=True).clamp(min=1e-6)
 
     if color_match_mode == "rgb_mean_std":
         orig_mean = (orig * wm_4d).sum(dim=(1, 2), keepdim=True) / denom
@@ -3655,7 +3675,10 @@ class ZiggartClosedLoopSelfHealingDetailer(ZiggartDetailerKrea2):
                         {"frame_index": f_idx, "box": (0, 0, img_w, img_h), "padded_crop": (0, 0, img_w, img_h)}
                     )
         elif not records:
-            records = [{"frame_index": 0, "box": (0, 0, img_w, img_h), "padded_crop": (0, 0, img_w, img_h)}]
+            records = [
+                {"frame_index": i, "box": (0, 0, img_w, img_h), "padded_crop": (0, 0, img_w, img_h)}
+                for i in range(batch_size)
+            ]
 
         pos_cond, neg_cond = self._encode_prompts(
             clip=clip,

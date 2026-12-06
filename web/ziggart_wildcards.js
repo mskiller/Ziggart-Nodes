@@ -363,9 +363,11 @@ app.registerExtension({
                     }
                 };
                 window.addEventListener("pointerup", onWindowPointerUp);
+                window.addEventListener("mouseup", onWindowPointerUp);
                 const origOnRemoved = this.onRemoved;
                 this.onRemoved = function () {
                     window.removeEventListener("pointerup", onWindowPointerUp);
+                    window.removeEventListener("mouseup", onWindowPointerUp);
                     if (origOnRemoved) origOnRemoved.apply(this, arguments);
                 };
 
@@ -504,6 +506,9 @@ app.registerExtension({
                             currentSeedBig = BigInt(Math.floor(Math.random() * 2147483647));
                         }
                         const maxSafe = BigInt(Number.MAX_SAFE_INTEGER);
+                        if (currentSeedBig > maxSafe) {
+                            currentSeedBig = maxSafe;
+                        }
                         const nextVal = currentSeedBig <= maxSafe ? Number(currentSeedBig) : currentSeedBig.toString();
                         setWidgetValueWithEvents(seedWidget, nextVal, currentSeedBig.toString());
                     }

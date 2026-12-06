@@ -1263,6 +1263,7 @@ pip install -e ".[3d]"
 | `ZIGGART_ALLOWED_PATH_ROOTS` | *(ComfyUI input/output/temp + Ziggart root)* | Optional semicolon/path-separator-delimited list of extra directories permitted for local file/folder/model API routes and batch loaders. |
 | `ZIGGART_ALLOW_EXTERNAL_PATHS` | `0` | Set to `1` only in trusted single-user environments to bypass host directory allowlist checks on local path APIs. |
 | `ZIGGART_ALLOW_RUNTIME_PIP` | `0` | Set to `1` to allow 3D/Avatar nodes to run `git clone` / `pip install` automatically at runtime when optional 3D SDKs are missing; disabled by default for safety. |
+| `ZIGGART_TRUST_REMOTE_CODE` | `1` *(allowlisted pipelines)* | Set to `0` (`false`/`no`) to disallow `trust_remote_code=True` when loading custom Diffusers/Transformers pipelines in 3D & Studio nodes. |
 | `ZIGGART_HEADLESS` | `0` | Set to `1` in headless/CI environments so interactive browser gates (such as `ZiggartGGUFVisionPromptChatGate`) do not block waiting on UI interaction. |
 | `ZIGGART_VRAM_POLICY` | `auto` | Tiered VRAM residency policy (`auto`, `low_8gb`, `balanced_16gb`, `keep_warm_24gb`). On 16–24 GB+ GPUs, keeps lightweight helpers (`BiRefNet`, `DepthAnythingV2`) warm alongside Krea2/VLM. |
 | `ZIGGART_API_KEY` | *(unset)* | Optional Bearer / `X-Ziggart-Api-Key` token required for remote (non-loopback) access to `/ziggart/*` HTTP endpoints when running ComfyUI with `--listen`. |

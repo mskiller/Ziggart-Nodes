@@ -546,7 +546,8 @@ def _assert_no_meta_tensors(model: Any, ckpt_path: Path) -> None:
         for name, t in (*model.named_parameters(), *model.named_buffers())
         if getattr(t, "device", None) is not None and t.device.type == "meta"
     ]
-    assert not meta_left, f"Checkpoint {ckpt_path} left uninitialized meta tensors: {meta_left[:5]}"
+    if meta_left:
+        raise RuntimeError(f"Checkpoint {ckpt_path} left uninitialized meta tensors: {meta_left[:5]}")
 
 
 def load_direct3d_v3_denoiser(
@@ -1108,6 +1109,8 @@ def scoped_direct3d_v3_shims() -> Any:
     sentinel = object()
     with _SHIM_LOCK:
         prev_flash_attn = sys.modules.get("flash_attn", sentinel)
+        prev_cudavoxelize = sys.modules.get("cudavoxelize", sentinel)
+        prev_fillhole_cpp = sys.modules.get("fillhole_cpp", sentinel)
         status = install_direct3d_v3_shims()
         try:
             yield status
@@ -1117,6 +1120,14 @@ def scoped_direct3d_v3_shims() -> Any:
                     sys.modules.pop("flash_attn", None)
                 else:
                     sys.modules["flash_attn"] = prev_flash_attn  # type: ignore[assignment]
+            if prev_cudavoxelize is sentinel:
+                sys.modules.pop("cudavoxelize", None)
+            else:
+                sys.modules["cudavoxelize"] = prev_cudavoxelize
+            if prev_fillhole_cpp is sentinel:
+                sys.modules.pop("fillhole_cpp", None)
+            else:
+                sys.modules["fillhole_cpp"] = prev_fillhole_cpp
 
 
 def mesh_patches_adaptive(
@@ -1623,6 +1634,7 @@ def sparse_dc_infer(
     local_v = torch.linalg.solve(A, b).clamp(0.0, 1.0)  # [M, 3]
 
     cell_ijk = torch.stack((cell_keys // (r * r), (cell_keys // r) % r, cell_keys % r), dim=1).float()
+    cell_ijk_int = cell_ijk.long()
     vertices = (cell_ijk + local_v) / float(r - 1) - 0.5
 
     # Emit quads for every interior grid edge (along X, Y, Z) with a sign change
@@ -1644,6 +1656,21 @@ def sparse_dc_infer(
         c3_k = c0_k - step2
         end_k = c0_k + step_axis
 
+        ijk_c0 = cell_ijk_int
+        ijk_end = torch.stack((end_k // (r * r), (end_k // r) % r, end_k % r), dim=1)
+        ijk_c1 = torch.stack((c1_k // (r * r), (c1_k // r) % r, c1_k % r), dim=1)
+        ijk_c2 = torch.stack((c2_k // (r * r), (c2_k // r) % r, c2_k % r), dim=1)
+        ijk_c3 = torch.stack((c3_k // (r * r), (c3_k // r) % r, c3_k % r), dim=1)
+
+        bounds_ok = (
+            (ijk_c0[:, axis] >= 0) & (ijk_c0[:, axis] < r - 1) &
+            (ijk_end[:, axis] >= 0) & (ijk_end[:, axis] < r) &
+            (ijk_c1[:, a1] >= 0) & (ijk_c1[:, a1] < r) &
+            (ijk_c2[:, a1] >= 0) & (ijk_c2[:, a1] < r) &
+            (ijk_c2[:, a2] >= 0) & (ijk_c2[:, a2] < r) &
+            (ijk_c3[:, a2] >= 0) & (ijk_c3[:, a2] < r)
+        )
+
         idx1 = torch.searchsorted(cell_keys, c1_k).clamp_max(m - 1)
         idx2 = torch.searchsorted(cell_keys, c2_k).clamp_max(m - 1)
         idx3 = torch.searchsorted(cell_keys, c3_k).clamp_max(m - 1)
@@ -1656,7 +1683,7 @@ def sparse_dc_infer(
         s_end = sdf[k_end_idx]
         flip = (s_start < 0.0) & (s_end >= 0.0)
         unflip = (s_start >= 0.0) & (s_end < 0.0)
-        valid_e = cells_ok & edge_ok & (flip | unflip)
+        valid_e = bounds_ok & cells_ok & edge_ok & (flip | unflip)
 
         if valid_e.any():
             v0 = torch.arange(m, device=dev, dtype=torch.long)[valid_e]
@@ -2116,7 +2143,7 @@ def _run_direct3d_v3_pipeline_stages(
     remover = None
     if needs_bg_removal:
         try:
-            remover = BackgroundRemover(local_files_only=False, **_token_kwargs(BackgroundRemover, hf_token))
+            remover = BackgroundRemover(local_files_only=not auto_download_weights, **_token_kwargs(BackgroundRemover, hf_token))
         except Exception:
             remover = None
 
@@ -2139,7 +2166,7 @@ def _run_direct3d_v3_pipeline_stages(
     encoder = DINOv3FeatureExtractor(
         **encoder_opts,
         dtype=dtype,
-        local_files_only=False,
+        local_files_only=not auto_download_weights,
         **_token_kwargs(DINOv3FeatureExtractor, hf_token),
     ).to(device)
     encoder.eval()
@@ -2167,7 +2194,7 @@ def _run_direct3d_v3_pipeline_stages(
     # 2. Sequential stage-by-stage refinement (at most 1 denoiser in VRAM at a time)
     verts_t = torch.tensor(coarse_vertices, dtype=torch.float32, device=device)
     faces_t = torch.tensor(coarse_faces, dtype=torch.int32, device=device)
-    generator = torch.Generator(device=device).manual_seed(int(seed))
+    generator = torch.Generator(device=device).manual_seed(int(seed) & 0x7FFFFFFFFFFFFFFF)
     token_counts: dict[int, int] = {}
 
     for st in active_stages:
@@ -2292,6 +2319,9 @@ def _run_direct3d_v3_pipeline_stages(
 
             tm_obj = _tm.Trimesh(vertices=ref_verts, faces=ref_faces, process=False)
             paint_tok_kw = _token_kwargs(Hunyuan3DPaintPipeline.from_pretrained, hf_token)
+            trust_remote = os.environ.get("ZIGGART_TRUST_REMOTE_CODE", "1").lower().strip()
+            if trust_remote in ("0", "false", "no"):
+                raise RuntimeError("Remote code execution via trust_remote_code=True is disabled by ZIGGART_TRUST_REMOTE_CODE environment variable.")
             with _allow_diffusers_custom_pipeline_remote_code():
                 try:
                     paint_pipe = Hunyuan3DPaintPipeline.from_pretrained(

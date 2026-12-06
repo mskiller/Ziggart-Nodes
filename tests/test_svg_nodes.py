@@ -129,7 +129,7 @@ def test_validate_state_dict_and_ensure_weights(tmp_path):
     _, _, backend = _get_modules()
 
     backend.validate_unlimited_svg_state_dict(
-        {"tokenizer_json": b"{}", "vision.sam.pos_embed": object()}
+        {"tokenizer_json": b"{}", "vision.sam.pos_embed": object(), "model.norm.weight": object()}
     )
 
     with pytest.raises(ValueError, match="Not a ComfyUI Unlimited-SVG model file"):

@@ -271,7 +271,17 @@ def analyze_outfit_occlusion(outfit_text: str, outfit_wildcard_key: str = "") ->
     which of the 9 anatomical zones are visible vs covered.
     """
     combined = f"{outfit_wildcard_key} {outfit_text}".strip()
-    if not combined or is_nude_outfit(combined):
+    if not combined:
+        allowed = {z: False for z in ANATOMY_ZONES}
+        return OutfitOcclusionReport(
+            outfit_text=outfit_text,
+            is_nude=False,
+            allowed_zones=allowed,
+            blocked_zones=ANATOMY_ZONES,
+            visible_zones=(),
+            reason_summary="No outfit specified.",
+        )
+    if is_nude_outfit(combined):
         allowed = {z: True for z in ANATOMY_ZONES}
         return OutfitOcclusionReport(
             outfit_text=outfit_text,

@@ -577,17 +577,11 @@ def _attention_flash_impl(
         k = k.to(target_dtype)
         v = v.to(target_dtype)
 
-    if skip_reshape:
-        b, _, _, dim_head = q.shape
-        q_nhd = q.transpose(1, 2).contiguous()
-        k_nhd = k.transpose(1, 2).contiguous()
-        v_nhd = v.transpose(1, 2).contiguous()
-    else:
-        b, _, dim_total = q.shape
-        dim_head = dim_total // heads
-        q_nhd = q.reshape(b, -1, heads, dim_head).contiguous()
-        k_nhd = k.reshape(b, -1, heads, dim_head).contiguous()
-        v_nhd = v.reshape(b, -1, heads, dim_head).contiguous()
+    q_4d, k_4d, v_4d, b, dim_head = _to_b_h_n_d(q, k, v, heads, skip_reshape)
+    k_4d, v_4d = _expand_kv_for_gqa(q_4d, k_4d, v_4d)
+    q_nhd = q_4d.transpose(1, 2).contiguous()
+    k_nhd = k_4d.transpose(1, 2).contiguous()
+    v_nhd = v_4d.transpose(1, 2).contiguous()
 
     if selected_name == "flash_v3":
         res = flash_fn(q_nhd, k_nhd, v_nhd, causal=False)
@@ -598,10 +592,7 @@ def _attention_flash_impl(
             res = flash_fn(q_nhd, k_nhd, v_nhd, causal=False)
     out_nhd = res[0] if isinstance(res, tuple) else res
     out_nhd = out_nhd.to(in_dtype)
-
-    if skip_output_reshape:
-        return out_nhd.transpose(1, 2)
-    return out_nhd.reshape(b, -1, heads * dim_head)
+    return _from_b_h_n_d(out_nhd.transpose(1, 2), b, heads, dim_head, skip_output_reshape)
 
 
 def _attention_xformers_impl(
@@ -621,17 +612,11 @@ def _attention_xformers_impl(
     if not callable(xf_fn):
         raise RuntimeError("xFormers is not installed or available on this system.")
 
-    if skip_reshape:
-        b, _, _, dim_head = q.shape
-        q_nhd = q.permute(0, 2, 1, 3).contiguous()
-        k_nhd = k.permute(0, 2, 1, 3).contiguous()
-        v_nhd = v.permute(0, 2, 1, 3).contiguous()
-    else:
-        b, _, dim_total = q.shape
-        dim_head = dim_total // heads
-        q_nhd = q.reshape(b, -1, heads, dim_head).contiguous()
-        k_nhd = k.reshape(b, -1, heads, dim_head).contiguous()
-        v_nhd = v.reshape(b, -1, heads, dim_head).contiguous()
+    q_4d, k_4d, v_4d, b, dim_head = _to_b_h_n_d(q, k, v, heads, skip_reshape)
+    k_4d, v_4d = _expand_kv_for_gqa(q_4d, k_4d, v_4d)
+    q_nhd = q_4d.transpose(1, 2).contiguous()
+    k_nhd = k_4d.transpose(1, 2).contiguous()
+    v_nhd = v_4d.transpose(1, 2).contiguous()
 
     attn_bias = None
     if mask is not None:
@@ -654,9 +639,7 @@ def _attention_xformers_impl(
 
     out_nhd = xf_fn(q_nhd, k_nhd, v_nhd, attn_bias=attn_bias)
 
-    if skip_output_reshape:
-        return out_nhd.permute(0, 2, 1, 3)
-    return out_nhd.reshape(b, -1, heads * dim_head)
+    return _from_b_h_n_d(out_nhd.transpose(1, 2), b, heads, dim_head, skip_output_reshape)
 
 
 def _attention_comfy_named_impl(

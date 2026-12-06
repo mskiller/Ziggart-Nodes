@@ -19,6 +19,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+import uuid
 import numpy as np
 from PIL import Image
 
@@ -215,14 +216,21 @@ def find_or_download_idol_weight(
         if downloaded_path.is_file():
             if dest_file != downloaded_path and (force_redownload or not dest_file.exists()):
                 try:
-                    shutil.copyfile(downloaded_path, dest_file)
+                    tmp_dest = dest_file.with_name(f".{dest_file.name}.{uuid.uuid4().hex[:8]}.tmp")
+                    shutil.copyfile(downloaded_path, tmp_dest)
+                    os.replace(tmp_dest, dest_file)
                 except Exception as exc:
-                    logger.warning("Failed to copy Idol weight alias '%s' -> '%s': %s", downloaded_path, dest_file, exc)
+                    logger.warning("Failed to atomically copy Idol weight alias '%s' -> '%s': %s", downloaded_path, dest_file, exc)
+                    if 'tmp_dest' in locals() and tmp_dest.exists():
+                        try:
+                            tmp_dest.unlink()
+                        except Exception:
+                            pass
             return downloaded_path if downloaded_path.exists() else dest_file
     except Exception as exc:
         logger.warning("Failed to download Idol weight '%s': %s", key, exc)
 
-    return dest_file if dest_file.is_file() else None
+    return dest_file if (not force_redownload and dest_file.is_file() and dest_file.stat().st_size > 1024) else None
 
 
 def ensure_all_idol_models_cached(
@@ -2712,22 +2720,20 @@ def _pure_torch_rasterize_uv(
 
         for start in range(0, int(b_tris.numel()), chunk_size):
             t_ids = b_tris[start : start + chunk_size]
-            bh = int(dh[t_ids].max().item())
-            bw = int(dw[t_ids].max().item())
+            for sub_t_ids, bh, bw in _iter_area_bounded_chunks(t_ids, dh, dw, chunk_size):
+                dr = torch.arange(bh, device=dev, dtype=torch.long)[None, :, None]
+                dc = torch.arange(bw, device=dev, dtype=torch.long)[None, None, :]
 
-            dr = torch.arange(bh, device=dev, dtype=torch.long)[None, :, None]
-            dc = torch.arange(bw, device=dev, dtype=torch.long)[None, None, :]
+                rows = (r_min[sub_t_ids, None, None] + dr).expand(-1, bh, bw)  # (K, bh, bw)
+                cols = (c_min[sub_t_ids, None, None] + dc).expand(-1, bh, bw)  # (K, bh, bw)
+                in_box = (rows <= r_max[sub_t_ids, None, None]) & (cols <= c_max[sub_t_ids, None, None])
 
-            rows = (r_min[t_ids, None, None] + dr).expand(-1, bh, bw)  # (K, bh, bw)
-            cols = (c_min[t_ids, None, None] + dc).expand(-1, bh, bw)  # (K, bh, bw)
-            in_box = (rows <= r_max[t_ids, None, None]) & (cols <= c_max[t_ids, None, None])
+                px = (cols.float() / float(res)).clamp(0.0, 1.0)
+                py = 1.0 - (rows.float() / float(res)).clamp(0.0, 1.0)
 
-            px = (cols.float() / float(res)).clamp(0.0, 1.0)
-            py = 1.0 - (rows.float() / float(res)).clamp(0.0, 1.0)
-
-            tv0 = v0[t_ids]
-            tv1 = v1[t_ids]
-            tv2 = v2[t_ids]
+                tv0 = v0[sub_t_ids]
+                tv1 = v1[sub_t_ids]
+                tv2 = v2[sub_t_ids]
 
             v1v2 = tv1 - tv0
             v1v3 = tv2 - tv0
@@ -3012,8 +3018,8 @@ def _install_zero_build_3d_shims(vendor_root: Path, auto_install: bool = True) -
                     import importlib as _il
 
                     _il.invalidate_caches()
-                except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
-                    pass
+                except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as exc:
+                    logger.warning("Failed to install missing 3D mesh packages via pip: %s", exc)
             else:
                 logger.warning(
                     "Runtime pip install disabled (set ZIGGART_ALLOW_RUNTIME_PIP=1 to allow). "
@@ -3048,6 +3054,8 @@ def _install_zero_build_3d_shims(vendor_root: Path, auto_install: bool = True) -
                 return self._current
 
             def add_mesh(self, mesh: _ShimMesh, name: str = "mesh") -> None:
+                if mesh is None:
+                    raise ValueError("Cannot add None mesh to _ShimMeshSet")
                 self._current = mesh
 
             def load_new_mesh(self, path: str) -> None:
@@ -3056,8 +3064,9 @@ def _install_zero_build_3d_shims(vendor_root: Path, auto_install: bool = True) -
 
                     loaded = _tm.load(path, force="mesh")
                     self._current = _ShimMesh(loaded.vertices, loaded.faces)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.error("Failed to load mesh from %s in _ShimMeshSet: %s", path, exc)
+                    raise Ziggart3DError(f"ShimMeshSet load_new_mesh failed for {path}: {exc}") from exc
 
             def save_current_mesh(self, path: str) -> None:
                 try:
@@ -3083,6 +3092,8 @@ def _install_zero_build_3d_shims(vendor_root: Path, auto_install: bool = True) -
                         cols = np.full((len(v), 3), 0.8, dtype=np.float32)
                         sv, sf, _ = decimate_mesh_vertex_clustering(v, f, cols, target_faces)
                         self._current = _ShimMesh(sv, sf)
+                else:
+                    logger.warning("ShimMeshSet received unsupported filter: %s (ignoring)", filter_name)
 
         pml_pkg = types.ModuleType("pymeshlab")
         pml_pkg.Mesh = _ShimMesh  # type: ignore[attr-defined]
@@ -3155,8 +3166,11 @@ def _install_zero_build_3d_shims(vendor_root: Path, auto_install: bool = True) -
             spec = importlib.util.spec_from_file_location("_ziggart_uv_unwrap", str(unwrap_py))
             if spec is not None and spec.loader is not None:
                 unwrap_mod = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(unwrap_mod)
-                base_unwrapper = unwrap_mod.Unwrapper
+                try:
+                    spec.loader.exec_module(unwrap_mod)
+                    base_unwrapper = unwrap_mod.Unwrapper
+                except Exception as exc:
+                    logger.warning("Failed to execute _ziggart_uv_unwrap module: %s", exc)
 
                 class PureTorchUnwrapper(base_unwrapper):  # type: ignore[misc, valid-type]
                     def _assign_faces_uv_to_atlas_index(
@@ -3213,6 +3227,8 @@ def _install_zero_build_3d_shims(vendor_root: Path, auto_install: bool = True) -
         cr_pkg.rasterize = _pure_torch_custom_rasterize  # type: ignore[attr-defined]
 
         def _cr_interpolate(col: Any, findices: Any, barycentric: Any, tri: Any) -> Any:
+            if findices.shape[0] == 0:
+                return torch.zeros((1, 0, col.shape[-1]), dtype=col.dtype, device=col.device)
             f = findices - 1 + (findices == 0).to(findices.dtype)
             vcol = col[0, tri.long()[f.long()]]
             result = barycentric.unsqueeze(-1) * vcol
@@ -3387,6 +3403,7 @@ class Ziggart3DModelManager:
         output_ply_path: Path,
         auto_download_weights: bool = True,
         prune_opacity_threshold: float = 0.05,
+        **kwargs: Any,
     ) -> tuple[Path, Image.Image, dict[str, float]]:
         with self._lock:
             self._last_idol_camera = dict(DEFAULT_IDOL_CAMERA)
@@ -3589,6 +3606,7 @@ class Ziggart3DModelManager:
                     out_dir.mkdir(parents=True, exist_ok=True)
                     pil_image.save(in_img_path, format="PNG")
 
+                    supported_args = {"image", "mode", "out"}
                     cmd = [
                         sys.executable,
                         "-m",
@@ -3600,6 +3618,10 @@ class Ziggart3DModelManager:
                         "--out",
                         str(out_dir),
                     ]
+                    # Log warning if any extra/unsupported CLI options are ignored
+                    ignored_opts = set(kwargs.keys()) - supported_args if 'kwargs' in locals() else set()
+                    if ignored_opts:
+                        logger.warning("Ignored unsupported Idol CLI options in Strategy 2: %s", sorted(ignored_opts))
                     env = os.environ.copy()
                     try:
                         proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False, timeout=600)
@@ -3666,6 +3688,7 @@ class Ziggart3DModelManager:
         output_ply_path: Path,
     ) -> tuple[Path, Path, dict[str, Any]]:
         with self._lock:
+            _ensure_backend_installed("spar3d", auto_install=_runtime_pip_allowed())
             env_updates: dict[str, str | None] = {}
             if hf_token and hf_token.strip():
                 tok = hf_token.strip()
@@ -3759,6 +3782,8 @@ class Ziggart3DModelManager:
                         mesh_obj = mesh_obj[0]
 
                     mesh_arrays = _extract_trimesh_arrays(mesh_obj)
+                    if mesh_arrays["vertices"].shape[0] == 0 or mesh_arrays["faces"].shape[0] == 0:
+                        raise Ziggart3DError("SPAR3D produced empty vertices or faces output.")
                     if hasattr(mesh_obj, "export"):
                         mesh_obj.export(str(output_glb_path))
                     else:
@@ -3830,6 +3855,7 @@ class Ziggart3DModelManager:
         output_glb_path: Path,
     ) -> tuple[Path, Image.Image, dict[str, Any]]:
         with self._lock:
+            _ensure_backend_installed("hy3dgen", auto_install=_runtime_pip_allowed())
             if custom_model_path and custom_model_path.strip():
                 repo_id = custom_model_path.strip()
                 subfolder = None
@@ -3900,8 +3926,21 @@ class Ziggart3DModelManager:
 
                     if max_faces > 0:
                         mesh_obj = FaceReducer()(mesh_obj, max_facenum=int(max_faces))
-                except Exception:
-                    pass
+                except Exception as fr_exc:
+                    logger.warning("FaceReducer failed (%s), falling back to decimate_mesh_vertex_clustering", fr_exc)
+                    try:
+                        v = getattr(mesh_obj, "vertices", None)
+                        f = getattr(mesh_obj, "faces", None)
+                        if v is not None and f is not None:
+                            va = np.asarray(v, dtype=np.float32)
+                            fa = np.asarray(f, dtype=np.int32)
+                            if len(fa) > max_faces > 0 and len(va) > 0:
+                                cols = np.full((len(va), 3), 0.8, dtype=np.float32)
+                                sv, sf, _ = decimate_mesh_vertex_clustering(va, fa, cols, max_faces)
+                                import trimesh as _tm
+                                mesh_obj = _tm.Trimesh(vertices=sv, faces=sf, process=False)
+                    except Exception as fb_exc:
+                        logger.warning("Fallback decimate_mesh_vertex_clustering also failed: %s", fb_exc)
 
                 if generate_texture:
                     # Sequential VRAM strategy: MUST unload Shape pipeline before loading Paint pipeline
@@ -3932,6 +3971,8 @@ class Ziggart3DModelManager:
                         empty_accelerator_cache()
 
                 mesh_arrays = _extract_trimesh_arrays(mesh_obj)
+                if mesh_arrays["vertices"].shape[0] == 0 or mesh_arrays["faces"].shape[0] == 0:
+                    raise Ziggart3DError("Hunyuan3D produced empty vertices or faces output.")
                 if hasattr(mesh_obj, "export"):
                     mesh_obj.export(str(output_glb_path))
                 else:
@@ -4192,6 +4233,9 @@ class ZiggartIdolImageToGaussian:
         else:
             ply_path, preprocessed_pil = run_res[0], run_res[1]
             cam_meta = getattr(THREED_MANAGER, "_last_idol_camera", None)
+
+        if not isinstance(preprocessed_pil, Image.Image):
+            preprocessed_pil = tensor_to_pil(preprocessed_pil)
 
         gsplat_data = load_gaussian_ply(ply_path)
         if float(prune_opacity_threshold) > 0.0:
@@ -4471,8 +4515,13 @@ class ZiggartSPAR3DImageToMesh:
         hf_token: str = "",
     ) -> tuple[str, dict[str, Any], str, Any]:
         pil_img = tensor_to_pil(image, mask=mask)
-        out_glb = _next_output_path(filename_prefix, "glb")
-        out_ply = _next_output_path(f"{filename_prefix}_points", "ply")
+        clean_prefix = str(filename_prefix).strip()
+        if not clean_prefix or clean_prefix.lower() in ("true", "false"):
+            clean_prefix = "ziggart_spar3d_mesh"
+        if "\x00" in clean_prefix or ":" in clean_prefix or ".." in clean_prefix:
+            clean_prefix = "ziggart_spar3d_mesh"
+        out_glb = _next_output_path(clean_prefix, "glb")
+        out_ply = _next_output_path(f"{clean_prefix}_points", "ply")
 
         glb_path, ply_path, mesh_data = THREED_MANAGER.run_spar3d(
             pil_image=pil_img,
@@ -4902,10 +4951,16 @@ class ZiggartIdolPreprocess:
         final_img = square_canvas.resize((target_size, target_size), Image.Resampling.LANCZOS)
         final_mask_img = mask_canvas.resize((target_size, target_size), Image.Resampling.LANCZOS)
         final_alpha = np.asarray(final_mask_img, dtype=np.float32) / 255.0
-        if background_color != "transparent":
+        if background_color == "transparent":
+            arr = np.asarray(final_img, dtype=np.float32) / 255.0
+            rgb = arr[..., :3]
+            alpha = arr[..., 3:4]
+            comp = rgb * alpha
+            out = np.clip(comp, 0.0, 1.0)[None, ...]
+            img_tensor = torch.from_numpy(out) if torch is not None else out
+        else:
             final_img = final_img.convert("RGB")
-
-        img_tensor = pil_to_tensor(final_img)
+            img_tensor = pil_to_tensor(final_img)
         mask_tensor = final_alpha[None, ...]
         if torch is not None:
             mask_tensor = torch.from_numpy(mask_tensor)
@@ -5261,6 +5316,8 @@ class Ziggart3DTurntableGifSaver:
                     mask_arr = mask_arr[:, 0, :, :]
                 else:
                     mask_arr = mask_arr[:, ..., 0] if mask_arr.shape[-1] < mask_arr.shape[1] else mask_arr[:, 0, :, :]
+            if mask_arr.shape[0] == 1 and n_frames > 1:
+                mask_arr = np.repeat(mask_arr, n_frames, axis=0)
 
         pil_frames: list[Image.Image] = []
         for idx in range(n_frames):
@@ -5333,43 +5390,51 @@ class Ziggart3DTurntableGifSaver:
 
 
 def _load_coarse_mesh_arrays(
-    mesh_data: dict[str, Any] | None,
+    mesh_data: dict[str, Any] | Any | None,
     mesh_path: str,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
-    """Load coarse mesh vertices, faces, and optional vertex colors from ZIGGART_MESH or a file path."""
+    """Load coarse mesh vertices, faces, and optional vertex colors from ZIGGART_MESH or a file path by delegating to load_mesh_file."""
+    mesh_dict = None
     if mesh_data is not None:
-        verts = np.asarray(mesh_data["vertices"], dtype=np.float32)
-        faces = np.asarray(mesh_data["faces"], dtype=np.int32)
-        cols = mesh_data.get("vertex_colors")
-        cols_arr = np.asarray(cols, dtype=np.float32) if cols is not None else None
-        if len(verts) == 0 or len(faces) == 0:
-            raise ValueError("Connected 'mesh_data' has no vertices or faces.")
-        if not np.isfinite(verts).all():
-            raise ValueError("Connected 'mesh_data' contains non-finite vertices.")
-        return verts, faces, cols_arr
+        if isinstance(mesh_data, dict):
+            mesh_dict = mesh_data
+        elif isinstance(mesh_data, (str, Path)):
+            mesh_dict = load_mesh_file(mesh_data)
+        elif isinstance(mesh_data, tuple):
+            mesh_dict = {"vertices": mesh_data[0], "faces": mesh_data[1], "vertex_colors": mesh_data[2] if len(mesh_data) > 2 else None}
+        else:
+            try:
+                mesh_dict = _extract_trimesh_arrays(mesh_data)
+            except Exception:
+                mesh_dict = {"vertices": getattr(mesh_data, "vertices", []), "faces": getattr(mesh_data, "faces", []), "vertex_colors": getattr(mesh_data, "vertex_colors", None)}
+    elif mesh_path and str(mesh_path).strip() and str(mesh_path).strip().lower() not in ("true", "false"):
+        clean_path = str(mesh_path).strip()
+        p = Path(clean_path).expanduser()
+        if p.is_file():
+            try:
+                import trimesh as _tm
+                raw_loaded = _tm.load(str(p), force="mesh", process=False)
+                raw_arrs = _extract_trimesh_arrays(raw_loaded)
+                raw_verts = np.asarray(raw_arrs.get("vertices", []), dtype=np.float32)
+                if len(raw_verts) > 0 and not np.isfinite(raw_verts).all():
+                    raise ValueError(f"Coarse mesh '{p}' contains non-finite vertices.")
+            except ValueError:
+                raise
+            except Exception:
+                pass
+        mesh_dict = load_mesh_file(mesh_path)
 
-    clean_path = str(mesh_path or "").strip()
-    if not clean_path or clean_path.lower() in ("true", "false"):
+    if mesh_dict is None or len(mesh_dict.get("vertices", [])) == 0:
         raise ValueError("Connect 'mesh_data' (ZIGGART_MESH) or provide a valid 'mesh_path' (.glb/.obj/.ply).")
-    p = Path(clean_path).expanduser()
-    if not p.is_file():
-        raise FileNotFoundError(f"Coarse mesh file not found: {p}")
 
-    try:
-        import trimesh as _tm  # type: ignore[import-not-found]
-
-        loaded = _tm.load(str(p), force="mesh", process=False)
-        arrs = _extract_trimesh_arrays(loaded)
-    except Exception as exc:
-        raise Ziggart3DError(f"Failed to load coarse mesh '{p}': {exc}") from exc
-
-    verts = np.asarray(arrs["vertices"], dtype=np.float32)
-    faces = np.asarray(arrs["faces"], dtype=np.int32)
-    cols_arr = arrs.get("vertex_colors")
+    verts = np.asarray(mesh_dict["vertices"], dtype=np.float32)
+    faces = np.asarray(mesh_dict["faces"], dtype=np.int32)
+    cols = mesh_dict.get("vertex_colors")
+    cols_arr = np.asarray(cols, dtype=np.float32) if cols is not None else None
     if len(verts) == 0 or len(faces) == 0:
-        raise ValueError(f"Coarse mesh '{p}' has no vertices or faces.")
+        raise ValueError("Coarse mesh has no vertices or faces.")
     if not np.isfinite(verts).all():
-        raise ValueError(f"Coarse mesh '{p}' contains non-finite vertices.")
+        raise ValueError("Coarse mesh contains non-finite vertices.")
     return verts, faces, cols_arr
 
 

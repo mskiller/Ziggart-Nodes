@@ -158,7 +158,7 @@ def _mocap_subfolder(spec: dict[str, Any], repo_id: str, custom_repo_id: str) ->
 def is_mocap_model_cached(model_key: str, custom_repo_id: str = "") -> tuple[bool, Path, dict[str, Any]]:
     """Checks if a mocap model or checkpoint is already present locally."""
     spec = MOCAP_MODEL_REGISTRY.get(model_key, {})
-    repo_id = (custom_repo_id or spec.get("repo_id") or model_key).strip()
+    repo_id = (custom_repo_id.strip() or spec.get("repo_id") or model_key).strip()
     subfolder = _mocap_subfolder(spec, repo_id, custom_repo_id)
     root = get_mocap_models_root().resolve()
     target_dir = (root / subfolder).resolve()
@@ -171,6 +171,8 @@ def is_mocap_model_cached(model_key: str, custom_repo_id: str = "") -> tuple[boo
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             if manifest.get("status") == "ready" and manifest.get("repo_id") == repo_id:
                 return True, target_dir, manifest
+            if manifest.get("status") != "ready":
+                return False, target_dir, manifest
         except Exception:
             pass
 
@@ -205,7 +207,7 @@ def is_mocap_model_cached(model_key: str, custom_repo_id: str = "") -> tuple[boo
 def download_mocap_model(model_key: str, custom_repo_id: str = "", force_recheck: bool = False) -> dict[str, Any]:
     """Downloads or verifies mocap weights in the persistent cache."""
     spec = MOCAP_MODEL_REGISTRY.get(model_key, {})
-    repo_id = (custom_repo_id or spec.get("repo_id") or model_key).strip()
+    repo_id = (custom_repo_id.strip() or spec.get("repo_id") or model_key).strip()
     subfolder = _mocap_subfolder(spec, repo_id, custom_repo_id)
     root = get_mocap_models_root().resolve()
     target_dir = (root / subfolder).resolve()
@@ -1096,11 +1098,14 @@ class ZiggartFlowHMRVideoExtractor:
         backend_used = str(raw_res.get("backend_used") or "procedural_optical_baseline")
         vrm_mocap["backend_used"] = backend_used
 
-        # Composite preview frame (guard empty batch and normalize grayscale/RGBA to 3-channel RGB)
+        # Composite preview frame (guard empty batch and normalize grayscale/2-channel/RGBA to 3-channel RGB)
         if arr.ndim == 4 and arr.shape[0] > 0:
             preview_frame = arr[0]
             if preview_frame.shape[-1] == 1:
                 preview_frame = np.repeat(preview_frame, 3, axis=-1)
+            elif preview_frame.shape[-1] == 2:
+                zeros_ch = np.zeros((*preview_frame.shape[:2], 1), dtype=preview_frame.dtype)
+                preview_frame = np.concatenate([preview_frame, zeros_ch], axis=-1)
             elif preview_frame.shape[-1] > 3:
                 preview_frame = preview_frame[..., :3]
         else:
@@ -1340,15 +1345,33 @@ def _append_gltf_animation_to_glb(
 
     for b_name in animated_bones:
         node_idx = node_name_to_idx[b_name]
+        node_obj = nodes[node_idx] if 0 <= node_idx < len(nodes) else {}
+        bind_rot = node_obj.get("rotation")
+        if isinstance(bind_rot, (list, tuple)) and len(bind_rot) == 4:
+            q_bind = np.asarray(bind_rot, dtype=np.float32)
+            # quaternion [x, y, z, w] to 3x3 rotation matrix R_bind
+            x, y, z, w = q_bind
+            xx, yy, zz = x * x, y * y, z * z
+            xy, xz, yz = x * y, x * z, y * z
+            wx, wy, wz = w * x, w * y, w * z
+            R_bind = np.array([
+                [1.0 - 2.0 * (yy + zz), 2.0 * (xy - wz), 2.0 * (xz + wy)],
+                [2.0 * (xy + wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz - wx)],
+                [2.0 * (xz - wy), 2.0 * (yz + wx), 1.0 - 2.0 * (xx + yy)]
+            ], dtype=np.float32)
+        else:
+            R_bind = np.eye(3, dtype=np.float32)
+
         quats = np.zeros((num_frames, 4), dtype=np.float32)
         for f_i in range(num_frames):
             fr = rotations_list[f_i] if f_i < len(rotations_list) and isinstance(rotations_list[f_i], dict) else {}
             rot_deg = fr.get(b_name)
             if isinstance(rot_deg, (list, tuple)) and len(rot_deg) >= 3:
                 R = euler_zyx_deg_to_rotation_matrix(float(rot_deg[0]), float(rot_deg[1]), float(rot_deg[2]))
-                q = rotation_matrix_to_quaternion(R)
             else:
-                q = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32)
+                R = np.eye(3, dtype=np.float32)
+            R_final = R_bind @ R
+            q = rotation_matrix_to_quaternion(R_final)
             if f_i > 0 and float(np.dot(q, quats[f_i - 1])) < 0.0:
                 q = -q
             quats[f_i] = q

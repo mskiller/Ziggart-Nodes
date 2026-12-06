@@ -23,6 +23,7 @@ import re
 import shutil
 import threading
 import time
+import uuid
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
@@ -239,7 +240,7 @@ def _download_hf_checkpoint(
 
     downloaded = Path(hf_hub_download(**kwargs))
     dest_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = dest_path.with_name(f".{dest_path.name}.{os.getpid()}.tmp")
+    tmp_path = dest_path.with_name(f".{dest_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     try:
         shutil.copy2(downloaded, tmp_path)
         os.replace(tmp_path, dest_path)
@@ -450,7 +451,8 @@ if nn is not None:
             self.window_size = window_size
             self.shift_size = shift_size
             self.mlp_ratio = mlp_ratio
-            assert 0 <= self.shift_size < self.window_size, "shift_size must in 0-window_size"
+            if not (0 <= self.shift_size < self.window_size):
+                raise ValueError("shift_size must in 0-window_size")
 
             self.norm1 = norm_layer(dim)
             self.attn = WindowAttention(
@@ -474,7 +476,8 @@ if nn is not None:
         def forward(self, x: torch.Tensor, mask_matrix: torch.Tensor) -> torch.Tensor:
             b, length, c = x.shape
             h, w = int(self.H), int(self.W)  # type: ignore[arg-type]
-            assert length == h * w, "input feature has wrong size"
+            if not (length == h * w):
+                raise ValueError("input feature has wrong size")
 
             shortcut = x
             x = self.norm1(x).view(b, h, w, c)
@@ -520,7 +523,8 @@ if nn is not None:
 
         def forward(self, x: torch.Tensor, h: int, w: int) -> torch.Tensor:
             b, length, c = x.shape
-            assert length == h * w, "input feature has wrong size"
+            if not (length == h * w):
+                raise ValueError("input feature has wrong size")
             x = x.view(b, h, w, c)
             if (h % 2 == 1) or (w % 2 == 1):
                 x = F.pad(x, (0, 0, 0, w % 2, 0, h % 2))

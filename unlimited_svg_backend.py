@@ -149,6 +149,9 @@ def simplify_image_colors(image: Any, num_colors: int = 0) -> Any:
         logging.warning("[Ziggart Unlimited-SVG] Pillow/numpy unavailable; skipping simplify_colors: %s", exc)
         return image
 
+    if image.shape[0] == 0:
+        return image
+
     rgb = image[..., :3]
     device = rgb.device
     dtype = rgb.dtype
@@ -171,11 +174,13 @@ def simplify_image_colors(image: Any, num_colors: int = 0) -> Any:
 
 def apply_white_mask(image: Any, mask: Any, invert_mask: bool = False) -> Any:
     """Composite masked regions onto white (1.0), supporting soft masks from LoadImage or AlphaMatte."""
-    if mask is None:
+    if mask is None or image is None or image.shape[0] == 0:
         return image
     if torch is None or F is None:
         raise RuntimeError("PyTorch is required for apply_white_mask().")
     m = mask
+    if m.shape[0] == 0:
+        return image
     if m.ndim == 2:
         m = m.unsqueeze(0)
     m = m.reshape(-1, 1, m.shape[-2], m.shape[-1]).float()
@@ -190,6 +195,9 @@ def apply_white_mask(image: Any, mask: Any, invert_mask: bool = False) -> Any:
     m = torch.clamp(m, 0.0, 1.0)
     if invert_mask:
         m = 1.0 - m
+    if image.shape[0] == 0:
+        return image
+
     rgb = image[..., :3]
     return torch.lerp(rgb, torch.ones_like(rgb), m.to(device=rgb.device, dtype=rgb.dtype))
 
@@ -898,9 +906,9 @@ else:  # pragma: no cover - placeholders when ComfyUI runtime is unavailable
 
 def validate_unlimited_svg_state_dict(sd: dict[str, Any]) -> None:
     """Validate that a loaded safetensors state_dict is a jtydhr88 ComfyUI Unlimited-SVG checkpoint."""
-    if "tokenizer_json" not in sd or "vision.sam.pos_embed" not in sd:
+    if "tokenizer_json" not in sd or "vision.sam.pos_embed" not in sd or "model.norm.weight" not in sd:
         raise ValueError(
-            "Not a ComfyUI Unlimited-SVG model file (missing 'tokenizer_json' or 'vision.sam.pos_embed'). "
+            "Not a ComfyUI Unlimited-SVG model file (missing 'tokenizer_json', 'vision.sam.pos_embed', or 'model.norm.weight'). "
             f"Use the pre-converted checkpoint from https://huggingface.co/{DEFAULT_HF_REPO_ID} "
             "(or convert raw baidu/Unlimited-SVG weights with jtydhr88's scripts/convert_weights.py)."
         )

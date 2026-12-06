@@ -12,6 +12,15 @@ except Exception:
     PromptServer = None
     web = None
 
+try:
+    from .ziggart.core.http_auth import require_local_or_token
+except Exception:  # pragma: no cover
+    try:
+        from ziggart.core.http_auth import require_local_or_token
+    except Exception:  # pragma: no cover
+        def require_local_or_token(request: Any) -> Any:
+            return None
+
 
 DETAIL_LEVELS: tuple[str, ...] = ("medium", "short", "detailed")
 
@@ -1366,5 +1375,8 @@ NODE_DISPLAY_NAME_MAPPINGS = {
 if PromptServer is not None and getattr(PromptServer, "instance", None) is not None and web is not None:
 
     @PromptServer.instance.routes.get("/ziggart/vlm_prompt_templates")
-    async def ziggart_get_vlm_prompt_templates(_request):
+    async def ziggart_get_vlm_prompt_templates(request):
+        auth_resp = require_local_or_token(request)
+        if auth_resp is not None:
+            return auth_resp
         return web.json_response(build_templates_payload())

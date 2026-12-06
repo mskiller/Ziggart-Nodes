@@ -59,9 +59,13 @@ def _import_root_module(module_name: str) -> Any:
     return importlib.import_module(module_name)
 
 
+def _should_trust_remote_code() -> bool:
+    val = os.environ.get("ZIGGART_TRUST_REMOTE_CODE", "1").strip().lower()
+    return val not in ("0", "false", "no", "off")
+
+
 # ---------------------------------------------------------------------------
 # Auxiliary Model Caches (BiRefNet, DepthAnythingV2, DepthPro) with Tiered VRAM
-# ---------------------------------------------------------------------------
 
 _AUX_LOCK = threading.Lock()
 _BIREFNET_CACHE: dict[str, Any] = {"model": None, "device": None, "source": None}
@@ -196,7 +200,7 @@ def _load_birefnet_model(
     from transformers import AutoConfig, AutoModelForImageSegmentation
 
     hf_repo = "ZhengPeng7/BiRefNet-matting"
-    base_kwargs: dict[str, Any] = {"trust_remote_code": True}
+    base_kwargs: dict[str, Any] = {"trust_remote_code": _should_trust_remote_code()}
     if hf_token.strip():
         base_kwargs["token"] = hf_token.strip()
 
@@ -218,7 +222,7 @@ def _load_birefnet_model(
                 repo_kwargs["local_files_only"] = True
             try:
                 cfg = AutoConfig.from_pretrained(hf_repo, **repo_kwargs)
-                model = AutoModelForImageSegmentation.from_config(cfg, trust_remote_code=True)
+                model = AutoModelForImageSegmentation.from_config(cfg, trust_remote_code=_should_trust_remote_code())
             except Exception:
                 model = AutoModelForImageSegmentation.from_pretrained(hf_repo, **repo_kwargs)
             state_dict = _load_single_file_state_dict(wp)
@@ -423,14 +427,14 @@ class ZiggartAlphaMatteAndCutout:
         if backend == "ben_gpu":
             alphas, backend_used = _try_ben_alpha(
                 rgb,
-                auto_download_weights=True,
+                auto_download_weights=bool(auto_download_weights),
                 hf_token=hf_token,
                 keep_model_warm=keep_model_warm,
             )
         elif backend != "contour_saliency_fallback":
             alphas, backend_used = _try_birefnet_alpha(
                 rgb,
-                auto_download_weights=bool(auto_download_weights or backend == "birefnet_gpu"),
+                auto_download_weights=bool(auto_download_weights),
                 hf_token=hf_token,
                 keep_model_warm=keep_model_warm,
             )
@@ -1133,15 +1137,21 @@ class ZiggartSemanticFoilAndFinishPlates:
                     u_vlm, u_cnt = _vlm_boxes_to_soft_mask(fr, spot_uv_targets, vlm_config)
                     e_vlm, e_cnt = _vlm_boxes_to_soft_mask(fr, emboss_targets, vlm_config)
                     vlm_counts = {"foil": f_cnt, "spot_uv": u_cnt, "emboss": e_cnt}
-                    if f_vlm is not None:
+                    if f_vlm is not None and f_cnt > 0:
                         f_vlm = f_vlm.to(device=fr.device, dtype=torch.float32)
                         sig_foil = f_vlm if detection_mode == "vlm_grounding_only" else (0.55 * f_vlm + 0.45 * sig_foil)
-                    if u_vlm is not None:
+                    elif detection_mode == "vlm_grounding_only":
+                        sig_foil = torch.zeros_like(sig_foil)
+                    if u_vlm is not None and u_cnt > 0:
                         u_vlm = u_vlm.to(device=fr.device, dtype=torch.float32)
                         sig_uv = u_vlm if detection_mode == "vlm_grounding_only" else (0.55 * u_vlm + 0.45 * sig_uv)
-                    if e_vlm is not None:
+                    elif detection_mode == "vlm_grounding_only":
+                        sig_uv = torch.zeros_like(sig_uv)
+                    if e_vlm is not None and e_cnt > 0:
                         e_vlm = e_vlm.to(device=fr.device, dtype=torch.float32)
                         sig_emboss = e_vlm if detection_mode == "vlm_grounding_only" else (0.55 * e_vlm + 0.45 * sig_emboss)
+                    elif detection_mode == "vlm_grounding_only":
+                        sig_emboss = torch.zeros_like(sig_emboss)
 
                 foil_m = _calibrate_plate_mask(sig_foil, foil_threshold, min_coverage_pct, max_coverage_pct, edge_feather_px)
                 uv_m = _calibrate_plate_mask(sig_uv, foil_threshold * 0.95, min_coverage_pct, max_coverage_pct, edge_feather_px)
@@ -1254,7 +1264,7 @@ def _extract_vlm_visual_dna(
         if ref_4d is None:
             continue
         frame = ref_4d[0]
-        arr = (ensure_rgb_tensor(frame).cpu().numpy() * 255.0).clip(0, 255).astype(np.uint8)
+        arr = (ensure_rgb_tensor(frame).float().cpu().numpy() * 255.0).clip(0, 255).astype(np.uint8)
         h_hash.update(repr(arr.shape).encode("utf-8"))
         h_hash.update(arr.tobytes())
         uris.append(nodes_mod.image_to_data_uri(frame, max_dimension=768))
@@ -1464,6 +1474,8 @@ class ZiggartKrea2ReferenceLock:
 
         if base_positive_cond is not None:
             pos_cond = copy.deepcopy(base_positive_cond)
+            dna_info["base_positive_cond_overrode_prompt"] = True
+            logging.info("[Ziggart Krea2RefLock] base_positive_cond provided; overriding VLM DNA / compiled prompt text injection.")
         else:
             pos_cond = _encode_clip_prompt(clip, compiled_prompt)
         neg_cond = _encode_clip_prompt(clip, (negative_prompt or "").strip())

@@ -170,8 +170,10 @@ def _resolve_model_config_for_request(
             if hasattr(manager, "get_active_config")
             else getattr(manager, "_config", None)
         )
-        if isinstance(cur_cfg, model_cls):
-            label = os.path.basename(cur_cfg.model_path) if cur_cfg.model_path else (cur_cfg.api_model or "active")
+        if cur_cfg is not None and (isinstance(cur_cfg, model_cls) or hasattr(cur_cfg, "model_path") or hasattr(cur_cfg, "api_model")):
+            model_path_val = getattr(cur_cfg, "model_path", None)
+            api_model_val = getattr(cur_cfg, "api_model", "active")
+            label = os.path.basename(model_path_val) if model_path_val else (api_model_val or "active")
             return cur_cfg, label
         if manager.is_loaded():
             return None, "active"
@@ -252,17 +254,17 @@ async def vlm_chat_completions_handler(request: Any) -> Any:
     try:
         response_format = _normalize_response_format(data.get("response_format"), embedded_mod)
         cfg, model_label = _resolve_model_config_for_request(data, embedded_mod, nodes_mod)
-        temperature = float(_opt_float(data, "temperature", 0.2))  # type: ignore[arg-type]
+        temperature = max(0.0, float(_opt_float(data, "temperature", 0.2)))  # type: ignore[arg-type]
         top_p = float(_opt_float(data, "top_p", 0.9))  # type: ignore[arg-type]
         top_k = int(_opt_int(data, "top_k", 40))  # type: ignore[arg-type]
         min_p = _opt_float(data, "min_p", None)
         repeat_penalty = _opt_float(data, "repeat_penalty", None)
         presence_penalty = _opt_float(data, "presence_penalty", None)
-        max_tokens = int(_opt_int(data, "max_tokens", 1024))  # type: ignore[arg-type]
+        max_tokens = max(1, int(_opt_int(data, "max_tokens", 1024)))  # type: ignore[arg-type]
         seed = int(_opt_int(data, "seed", -1))  # type: ignore[arg-type]
         stream = _opt_bool(data, "stream", False)
         enable_thinking = _opt_bool(data, "enable_thinking", False)
-        keep_alive_seconds = float(_opt_float(data, "keep_alive_seconds", 300.0))  # type: ignore[arg-type]
+        keep_alive_seconds = max(0.0, float(_opt_float(data, "keep_alive_seconds", 300.0)))  # type: ignore[arg-type]
         unload_comfy_models = _opt_bool(data, "unload_comfy_models", True)
     except (ValueError, TypeError) as exc:
         return web.json_response({"ok": False, "error": str(exc)}, status=400)
@@ -390,7 +392,7 @@ async def vlm_chat_completions_handler(request: Any) -> Any:
                 await resp.write(b"data: [DONE]\n\n")
                 break
         await resp.write_eof()
-    except (ConnectionResetError, asyncio.CancelledError):
+    except (ConnectionResetError, asyncio.CancelledError, ConnectionError):
         stop_event.set()
     finally:
         stop_event.set()

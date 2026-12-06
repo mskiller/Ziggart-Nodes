@@ -1781,7 +1781,7 @@ def _trim_messages_to_budget(
     max_tokens: int,
 ) -> list[dict[str, Any]]:
     """
-    Keeps system prompt + initial visual user turn + most recent follow-up turns
+    Keeps system prompt + initial assistant/user turns + most recent follow-up turns
     within the model's context budget so multi-turn chats never overflow n_ctx.
     """
     budget = max(512, int(context_size) - max(64, int(max_tokens)) - 256)
@@ -1789,7 +1789,11 @@ def _trim_messages_to_budget(
     anchor = 0
     while anchor < len(trimmed) and trimmed[anchor].get("role") == "system":
         anchor += 1
+    while anchor < len(trimmed) and trimmed[anchor].get("role") == "assistant":
+        anchor += 1
     if anchor < len(trimmed) and trimmed[anchor].get("role") == "user":
+        anchor += 1
+    while anchor < len(trimmed) and trimmed[anchor].get("role") == "assistant":
         anchor += 1
     while _estimate_messages_tokens(trimmed) > budget and len(trimmed) > anchor + 2:
         # Remove oldest post-initial turn (prefer removing user+assistant pair)
@@ -3106,9 +3110,22 @@ def _is_loopback_host(host: str) -> bool:
 def _is_remote_http_request(request: Any) -> bool:
     """
     Returns True if an HTTP request originates from a non-loopback client.
-    Never trusts spoofed X-Forwarded-For headers from non-loopback peers, and treats
-    forwarded non-loopback client IPs behind a local proxy as remote.
+    Delegates to is_loopback_request from .ziggart.core.http_auth with standalone fallback.
     """
+    try:
+        from .ziggart.core.http_auth import is_loopback_request
+    except ImportError:
+        try:
+            from ziggart.core.http_auth import is_loopback_request
+        except ImportError:
+            is_loopback_request = None
+
+    if is_loopback_request is not None:
+        try:
+            return not is_loopback_request(request)
+        except Exception:
+            pass
+
     if request is None:
         return True
     remote = str(getattr(request, "remote", "") or "").strip()

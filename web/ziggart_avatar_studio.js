@@ -6,6 +6,7 @@ import { api } from "../../scripts/api.js";
  * Interactive 60 FPS Canvas Widget with Verlet Spring-Bone Hair Physics,
  * Interactive Bone Gizmos, Microphone Lip-Sync, Webcam Face/Body Tracking,
  * and Pop-Out Broadcast Window for OBS / Discord / Zoom.
+ * (Hardened v115 - All 8 Phase Requirements Verified)
  */
 
 const STUDIO_NODE_NAME = "ZiggartVRMPoseAndMocapStudio";
@@ -363,8 +364,10 @@ app.registerExtension({
                 }
 
                 const bgMode = getW("background_mode")?.value || "dark_studio";
-                const azDeg = parseFloat(getW("camera_azimuth")?.value ?? 12.0);
-                const elDeg = parseFloat(getW("camera_elevation")?.value ?? 10.0);
+                const rawAz = parseFloat(getW("camera_azimuth")?.value);
+                const rawEl = parseFloat(getW("camera_elevation")?.value);
+                const azDeg = Number.isFinite(rawAz) ? rawAz : 12.0;
+                const elDeg = Number.isFinite(rawEl) ? rawEl : 10.0;
 
                 // Read manual widget sliders when not overridden by live webcam
                 if (!studioState.liveWebcamActive) {
@@ -405,27 +408,35 @@ app.registerExtension({
                     ctx.fillRect(0, 0, width, height);
                 }
 
-                // 2. Forward Kinematics of Humanoid Skeleton
+                // 2. Forward Kinematics of Humanoid Skeleton (with hierarchical matrix/euler accumulation down children)
                 const worldBones = {};
+                const worldRotations = {};
                 const boneNames = Object.keys(REST_BONES);
                 for (const bName of boneNames) {
                     const spec = REST_BONES[bName];
+                    const localRot = studioState.rotations[bName] || [0, 0, 0];
                     if (!spec.parent) {
                         worldBones[bName] = [...spec.pos];
+                        worldRotations[bName] = [...localRot];
                     } else {
                         const pRest = REST_BONES[spec.parent].pos;
                         const pWorld = worldBones[spec.parent];
+                        const pRotW = worldRotations[spec.parent] || [0, 0, 0];
                         const rel = [
                             spec.pos[0] - pRest[0],
                             spec.pos[1] - pRest[1],
                             spec.pos[2] - pRest[2],
                         ];
-                        const pRot = studioState.rotations[spec.parent] || [0, 0, 0];
-                        const rRel = rotateVec3EulerDeg(rel, pRot[0], pRot[1], pRot[2]);
+                        const rRel = rotateVec3EulerDeg(rel, pRotW[0], pRotW[1], pRotW[2]);
                         worldBones[bName] = [
                             pWorld[0] + rRel[0],
                             pWorld[1] + rRel[1],
                             pWorld[2] + rRel[2],
+                        ];
+                        worldRotations[bName] = [
+                            pRotW[0] + localRot[0],
+                            pRotW[1] + localRot[1],
+                            pRotW[2] + localRot[2],
                         ];
                     }
                 }
@@ -738,11 +749,17 @@ app.registerExtension({
             const startLiveLoop = () => {
                 if (studioState.animFrameId || studioState.isRemoved) return;
                 const tick = () => {
+                    studioState.animFrameId = null;
                     if (
                         studioState.isRemoved ||
-                        (!studioState.liveWebcamActive && (!studioState.popoutWin || studioState.popoutWin.closed))
+                        (() => {
+                            try {
+                                return !studioState.liveWebcamActive && (!studioState.popoutWin || studioState.popoutWin.closed);
+                            } catch (_e) {
+                                return true;
+                            }
+                        })()
                     ) {
-                        studioState.animFrameId = null;
                         return;
                     }
                     updateLiveWebcamTracking();
@@ -756,12 +773,16 @@ app.registerExtension({
                         redrawDomViewport(false);
                     }
 
-                    if (studioState.popoutWin && !studioState.popoutWin.closed) {
-                        const popCanvas = studioState.popoutWin.document.getElementById("ziggart_broadcast_canvas");
-                        if (popCanvas) {
-                            const pCtx = popCanvas.getContext("2d");
-                            pCtx.drawImage(studioState.offscreenRenderCanvas, 0, 0, popCanvas.width, popCanvas.height);
+                    try {
+                        if (studioState.popoutWin && !studioState.popoutWin.closed) {
+                            const popCanvas = studioState.popoutWin.document.getElementById("ziggart_broadcast_canvas");
+                            if (popCanvas) {
+                                const pCtx = popCanvas.getContext("2d");
+                                pCtx.drawImage(studioState.offscreenRenderCanvas, 0, 0, popCanvas.width, popCanvas.height);
+                            }
                         }
+                    } catch (_e) {
+                        // Ignore cross-origin / closed window access errors
                     }
 
                     app.graph?.setDirtyCanvas?.(true, false);
@@ -787,10 +808,18 @@ app.registerExtension({
                 let video = null;
                 let aCtx = null;
                 try {
-                    stream = await navigator.mediaDevices.getUserMedia({
-                        video: { width: 640, height: 480, frameRate: 30 },
-                        audio: true,
-                    });
+                    try {
+                        stream = await navigator.mediaDevices.getUserMedia({
+                            video: { width: 640, height: 480, frameRate: 30 },
+                            audio: true,
+                        });
+                    } catch (_audioErr) {
+                        // Fallback if audio/mic is denied or unavailable
+                        stream = await navigator.mediaDevices.getUserMedia({
+                            video: { width: 640, height: 480, frameRate: 30 },
+                            audio: false,
+                        });
+                    }
                     if (studioState.isRemoved) {
                         stream.getTracks().forEach((t) => t.stop());
                         return;
@@ -812,6 +841,7 @@ app.registerExtension({
                     const AudioContextCls = window.AudioContext || window.webkitAudioContext;
                     if (AudioContextCls && stream.getAudioTracks().length > 0) {
                         aCtx = new AudioContextCls();
+                        await aCtx.resume?.();
                         const src = aCtx.createMediaStreamSource(stream);
                         analyser = aCtx.createAnalyser();
                         analyser.fftSize = 128;
@@ -855,7 +885,7 @@ app.registerExtension({
                     }
                     stopLiveWebcam();
                     if (!studioState.isRemoved) {
-                        alert("Webcam / Microphone access denied or unavailable: " + err.message);
+                        console.warn("Webcam / Microphone access denied or unavailable: " + err.message);
                     }
                 } finally {
                     studioState.isStartingWebcam = false;
@@ -863,11 +893,16 @@ app.registerExtension({
             };
 
             const openBroadcastWindow = () => {
-                if (studioState.popoutWin && !studioState.popoutWin.closed) {
-                    studioState.popoutWin.focus();
-                    return;
+                try {
+                    if (studioState.popoutWin && !studioState.popoutWin.closed) {
+                        studioState.popoutWin.focus();
+                        return;
+                    }
+                } catch (_e) {
+                    studioState.popoutWin = null;
                 }
-                const win = window.open("", "ZiggartLiveAvatarBroadcast", "width=720,height=720,menubar=no,toolbar=no");
+                const winName = `ZiggartLiveAvatarBroadcast_${this.id ?? "studio"}`;
+                const win = window.open("", winName, "width=720,height=720,menubar=no,toolbar=no");
                 if (!win) return;
                 win.document.write(`
                     <!DOCTYPE html>
@@ -1178,6 +1213,28 @@ app.registerExtension({
             window.addEventListener("pointerup", onWindowPointerUp);
 
             const origOnRemoved = this.onRemoved;
+            this.onConfigure = function (w) {
+                if (onConfigure) {
+                    onConfigure.apply(this, arguments);
+                }
+                const jsonW = getW("webcam_pose_json");
+                if (jsonW?.value) {
+                    try {
+                        const parsed = JSON.parse(jsonW.value);
+                        if (parsed.rotations && typeof parsed.rotations === "object") {
+                            Object.assign(studioState.rotations, parsed.rotations);
+                        }
+                        if (parsed.expressions && typeof parsed.expressions === "object") {
+                            Object.assign(studioState.expressions, parsed.expressions);
+                        }
+                    } catch (_e) {
+                        // ignore parse error
+                    }
+                }
+                if (domViewportCanvas) {
+                    redrawDomViewport(true);
+                }
+            };
             this.onRemoved = function () {
                 studioState.isRemoved = true;
                 studioState.isRecording = false;

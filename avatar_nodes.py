@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -144,18 +145,25 @@ def is_model_cached_locally(model_key: str, custom_repo_id: str = "") -> tuple[b
     Returns (is_cached, target_dir, manifest_dict).
     """
     spec = AVATAR_MODEL_REGISTRY.get(model_key, {})
-    repo_id = (custom_repo_id or spec.get("repo_id") or model_key).strip()
-    subfolder = spec.get("subfolder") or repo_id.replace("/", "_")
-    target_dir = get_avatar_models_root() / subfolder
+    repo_id = (custom_repo_id.strip() or spec.get("repo_id") or model_key).strip()
+    sub_raw = (custom_repo_id.strip() and f"custom_{re.sub(r'[^A-Za-z0-9._-]+', '_', custom_repo_id.strip())}") or (spec.get("subfolder") or re.sub(r'[^A-Za-z0-9._-]+', '_', repo_id))
+    subfolder = re.sub(r"[^A-Za-z0-9._-]+", "_", sub_raw)
+    root = get_avatar_models_root()
+    target_dir = (root / subfolder).resolve()
+    if not target_dir.is_relative_to(root.resolve()):
+        target_dir = root / subfolder
     manifest_path = target_dir / ".ziggart_cached_manifest.json"
 
     if manifest_path.is_file():
         try:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if manifest.get("status") != "ready":
+                return False, target_dir, {}
             if manifest.get("status") == "ready" and manifest.get("repo_id") == repo_id:
                 return True, target_dir, manifest
         except Exception:
             pass
+        return False, target_dir, {}
 
     # Also recognize already-populated directories containing weights (.safetensors, .pth, .ckpt, .bin, .onnx)
     if target_dir.is_dir():
@@ -200,15 +208,15 @@ def ensure_avatar_model_cached(
     If already cached and force_redownload=False, returns immediately in <1ms without network traffic.
     """
     spec = AVATAR_MODEL_REGISTRY.get(model_key, {})
-    repo_id = (custom_repo_id or spec.get("repo_id") or model_key).strip()
+    repo_id = (custom_repo_id.strip() or spec.get("repo_id") or model_key).strip()
 
     if not force_redownload:
-        cached, target_dir, manifest = is_model_cached_locally(model_key, repo_id)
+        cached, target_dir, manifest = is_model_cached_locally(model_key, custom_repo_id)
         if cached:
             manifest["cache_hit"] = True
             return manifest
     else:
-        _, target_dir, _ = is_model_cached_locally(model_key, repo_id)
+        _, target_dir, _ = is_model_cached_locally(model_key, custom_repo_id)
 
     target_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = target_dir / ".ziggart_cached_manifest.json"
@@ -226,7 +234,13 @@ def ensure_avatar_model_cached(
 
     # Also ensure the git wrapper/code repo is cloned in .cache/vendor_3d if specified
     git_repo = spec.get("git_repo", "")
-    vendor_dir = Path(__file__).resolve().parent / ".cache" / "vendor_3d" / (spec.get("subfolder") or model_key)
+    vendor_sub_raw = (custom_repo_id.strip() and f"custom_{re.sub(r'[^A-Za-z0-9._-]+', '_', custom_repo_id.strip())}") or (spec.get("subfolder") or model_key)
+    vendor_sub = re.sub(r"[^A-Za-z0-9._-]+", "_", vendor_sub_raw)
+    vendor_root = (Path(__file__).resolve().parent / ".cache" / "vendor_3d").resolve()
+    vendor_dir = (vendor_root / vendor_sub).resolve()
+    if not vendor_dir.is_relative_to(vendor_root):
+        vendor_dir = vendor_root / vendor_sub
+
     vendor_clone_notice: str | None = None
     if git_repo and not (vendor_dir / ".git").exists():
         if os.environ.get("ZIGGART_ALLOW_RUNTIME_PIP", "").strip() == "1":
@@ -748,16 +762,17 @@ def _try_neural_auto_rig(
     else:
         candidates = ("make_it_animatable", "unirig")
 
-    vendor_root = Path(__file__).resolve().parent / ".cache" / "vendor_3d"
+    vendor_root = (Path(__file__).resolve().parent / ".cache" / "vendor_3d").resolve()
     for candidate in candidates:
         cached, model_dir, _manifest = is_model_cached_locally(candidate)
         if not cached:
             continue
 
-        vendor_dir = vendor_root / candidate
-        for p_dir in (vendor_dir, model_dir):
-            if p_dir.is_dir() and str(p_dir) not in sys.path:
-                sys.path.insert(0, str(p_dir))
+        vendor_dir = (vendor_root / candidate).resolve()
+        if not vendor_dir.is_relative_to(vendor_root):
+            vendor_dir = vendor_root / candidate
+        if vendor_dir.is_dir() and str(vendor_dir) not in sys.path:
+            sys.path.insert(0, str(vendor_dir))
 
         engine_tag = "make_it_animatable_neural" if candidate == "make_it_animatable" else "unirig_neural"
 
@@ -787,7 +802,8 @@ def _try_neural_auto_rig(
                     if candidate == "make_it_animatable":
                         infer_kwargs["temperature"] = float(temperature)
                     res = infer_fn(**infer_kwargs)
-                    if isinstance(res, dict) and "joints_0" in res and "weights_0" in res and "bone_positions" in res:
+                    req_keys = ("vertices", "faces", "bone_names", "bone_parents", "local_translations")
+                    if isinstance(res, dict) and all(k in res for k in req_keys) and "joints_0" in res and "weights_0" in res and "bone_positions" in res:
                         out = dict(res)
                         out["engine_used"] = engine_tag
                         out["rig_backend_used"] = rig_backend
@@ -802,13 +818,10 @@ def _try_neural_auto_rig(
             else ("run.py", "infer.py", "launch/inference.py")
         )
         script_path: Path | None = None
-        for base_dir in (vendor_dir, model_dir):
-            for rel in script_rel_paths:
-                cand_script = base_dir / rel
-                if cand_script.is_file():
-                    script_path = cand_script
-                    break
-            if script_path is not None:
+        for rel in script_rel_paths:
+            cand_script = (vendor_dir / rel).resolve()
+            if cand_script.is_file() and cand_script.is_relative_to(vendor_dir):
+                script_path = cand_script
                 break
 
         if script_path is None:
@@ -918,6 +931,8 @@ def auto_rig_humanoid_mesh(
     # Adapt bone positions to actual mesh bounding box proportions (handles wide/narrow arms or chibi proportions)
     x_scale = float(span[0]) / 1.05
     y_scale = float(span[1]) / 1.52
+    if not normalize_scale:
+        x_scale = float(span[0]) / max(1e-5, 1.05 * (height / 1.52))
     z_center = float(np.median(verts[:, 2]))
 
     bone_names: list[str] = []
@@ -930,15 +945,17 @@ def auto_rig_humanoid_mesh(
         bone_names.append(b_name)
         bone_parents.append(name_to_idx[p_name] if p_name is not None else -1)
 
-        bx = nx * max(x_scale, 0.45)
-        by = ny * y_scale
-        bz = z_center + nz * y_scale
+        bx = (nx * max(x_scale, 0.45)) + (0.0 if normalize_scale else center[0])
+        by = (ny * y_scale) + (0.0 if normalize_scale else center[1])
+        bz = z_center + (nz * y_scale)
         bone_positions[idx] = [bx, by, bz]
 
     # Snap arm bones to actual lateral mesh density if character is in A-pose instead of strict T-pose
-    upper_torso_mask = (verts[:, 1] > 0.15 * y_scale) & (verts[:, 1] < 0.48 * y_scale)
-    left_arm_verts = verts[upper_torso_mask & (verts[:, 0] > 0.18 * max(x_scale, 0.4))]
-    right_arm_verts = verts[upper_torso_mask & (verts[:, 0] < -0.18 * max(x_scale, 0.4))]
+    cy_offset = 0.0 if normalize_scale else center[1]
+    cx_offset = 0.0 if normalize_scale else center[0]
+    upper_torso_mask = (verts[:, 1] > cy_offset + 0.15 * y_scale) & (verts[:, 1] < cy_offset + 0.48 * y_scale)
+    left_arm_verts = verts[upper_torso_mask & (verts[:, 0] > cx_offset + 0.18 * max(x_scale, 0.4))]
+    right_arm_verts = verts[upper_torso_mask & (verts[:, 0] < cx_offset - 0.18 * max(x_scale, 0.4))]
     if len(left_arm_verts) > 12:
         med_y_left = float(np.median(left_arm_verts[:, 1]))
         bone_positions[name_to_idx["leftLowerArm"], 1] = 0.5 * bone_positions[name_to_idx["leftUpperArm"], 1] + 0.5 * med_y_left
@@ -1192,7 +1209,7 @@ def build_avatar_facial_blendshapes(
     morphs["angry"] = np.column_stack(
         [
             -w_eyes * x_sign * amp * 0.35,
-            -w_eyes * (1.0 - np.abs(x_sign)) * amp * 0.55 - w_mouth * amp * 0.25,
+            w_eyes * upper_lid_sign * (1.0 - np.abs(x_sign)) * amp * 0.65 - w_eyes * (1.0 - np.abs(x_sign)) * amp * 0.55 - w_mouth * amp * 0.25,
             w_eyes * amp * 0.20,
         ]
     ).astype(np.float32)
@@ -1969,7 +1986,7 @@ def export_vrm_avatar_file(
                     }
                     for jn in chain_node_indices
                 ],
-                "colliderGroups": [0],
+                "colliderGroups": [0] if vrm1_colliders else [],
             }
         )
         vrm0_bone_groups.append(
@@ -1981,7 +1998,7 @@ def export_vrm_avatar_file(
                 "dragForce": drag,
                 "hitRadius": rad,
                 "bones": [chain_node_indices[0]],
-                "colliderGroups": [0, 1, 2],
+                "colliderGroups": [0, 1, 2] if vrm1_colliders else [],
             }
         )
 
@@ -2096,6 +2113,8 @@ def export_vrm_avatar_file(
     vrm0_blendshape_groups: list[dict[str, Any]] = []
 
     for m_name, delta_arr in morph_targets.items():
+        if num_verts == 0:
+            continue
         delta = np.asarray(delta_arr, dtype=np.float32)
         if delta.shape != (num_verts, 3):
             continue
@@ -2400,8 +2419,14 @@ def load_vrm_or_glb_avatar(
             if bv_idx is None or bv_idx < 0 or bv_idx >= len(buffer_views):
                 return None
             bv = buffer_views[bv_idx]
-            offset = int(bv.get("byteOffset", 0)) + int(acc.get("byteOffset", 0))
+            bv_byte_offset = int(bv.get("byteOffset", 0))
+            acc_byte_offset = int(acc.get("byteOffset", 0))
+            if bv_byte_offset < 0 or acc_byte_offset < 0:
+                return None
+            offset = bv_byte_offset + acc_byte_offset
             count = int(acc.get("count", 0))
+            if count < 0:
+                return None
             if cols is None:
                 type_cols = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT2": 4, "MAT3": 9, "MAT4": 16}
                 cols = type_cols.get(str(acc.get("type", "SCALAR")), 1)
@@ -2422,14 +2447,17 @@ def load_vrm_or_glb_avatar(
 
             elem_bytes = np_dt.itemsize * cols
             byte_stride = int(bv.get("byteStride") or 0)
+            if byte_stride < 0:
+                return None
             if byte_stride == 0 or byte_stride == elem_bytes:
-                if offset + count * elem_bytes > len(bin_blob):
+                needed_bytes = count * elem_bytes
+                if offset < 0 or needed_bytes < 0 or offset + needed_bytes > len(bin_blob):
                     return None
                 arr = np.frombuffer(bin_blob, dtype=np_dt, count=count * cols, offset=offset).copy()
                 return arr.reshape((count, cols)) if cols > 1 else arr
 
             needed = (count - 1) * byte_stride + elem_bytes
-            if offset + needed > len(bin_blob):
+            if offset < 0 or needed < 0 or offset + needed > len(bin_blob):
                 return None
             raw_view = np.frombuffer(bin_blob, dtype=np.uint8, count=needed, offset=offset)
             strided = np.lib.stride_tricks.as_strided(
@@ -2890,7 +2918,8 @@ def load_vrm_or_glb_avatar(
         rigged["vrm_path"] = str(p)
         rigged["path"] = str(p)
         return rigged
-    except Exception:
+    except Exception as exc:
+        logger.warning("Failed to load VRM/GLB avatar from %s: %s", p, exc)
         return None
 
 
@@ -3010,11 +3039,10 @@ def evaluate_avatar_pose_and_physics(
     # 2. Forward Kinematics across humanoid bone hierarchy (topological BFS order)
     num_bones = len(bone_names)
     rot_map = bone_rotations_deg or {}
-    root_offset = (
-        np.asarray(root_translation, dtype=np.float32).reshape(3)
-        if root_translation is not None and len(root_translation) >= 3
-        else np.zeros(3, dtype=np.float32)
-    )
+    root_arr = np.asarray(root_translation, dtype=np.float32).reshape(-1) if root_translation is not None else np.zeros(0, dtype=np.float32)
+    if len(root_arr) < 3:
+        root_arr = np.pad(root_arr, (0, 3 - len(root_arr)), mode="constant")
+    root_offset = root_arr[:3]
 
     bind_t, bind_q, bind_s, bind_local_mats = _resolve_bind_trs_and_matrices(
         avatar_data, num_bones, local_translations
@@ -3063,6 +3091,9 @@ def evaluate_avatar_pose_and_physics(
     spring_chains = avatar_data.get("spring_chains") or []
     if spring_chains and joints_0.size > 0 and int(joints_0.max()) >= num_bones and num_bones > 0:
         for ch in spring_chains:
+            ch_name = str(ch.get("name", "")) if isinstance(ch, dict) else ""
+            if ch_name in bone_names:
+                continue
             c_joints = np.asarray(ch.get("joints", []), dtype=np.float32) if isinstance(ch, dict) else np.empty((0, 3))
             if len(c_joints) < 2:
                 continue
@@ -3091,7 +3122,7 @@ def evaluate_avatar_pose_and_physics(
         col_norms = np.maximum(np.linalg.norm(head_skin_rot, axis=0, keepdims=True), 1e-6)
         head_rot = head_skin_rot / col_norms
         head_rest_p = bind_world_pos[head_idx] if len(bind_world_pos) > head_idx else rest_positions[head_idx]
-        head_delta = world_pos[head_idx] - head_rest_p
+        head_delta = (world_pos[head_idx] - root_offset) - head_rest_p
     else:
         head_rot = np.eye(3, dtype=np.float32)
         head_delta = np.zeros(3, dtype=np.float32)
@@ -3384,7 +3415,7 @@ def render_avatar_multipass(
     else:
         b_px, b_py = _project_3d(world_bones)
         for b_idx, p_idx in enumerate(bone_parents):
-            if p_idx >= 0:
+            if 0 <= p_idx < len(world_bones) and 0 <= b_idx < len(world_bones):
                 col = _COCO18_KEYPOINT_COLORS[b_idx % len(_COCO18_KEYPOINT_COLORS)]
                 draw.line(
                     [(float(b_px[p_idx]), float(b_py[p_idx])), (float(b_px[b_idx]), float(b_py[b_idx]))],
@@ -3544,7 +3575,10 @@ if PromptServer is not None and web is not None and getattr(PromptServer, "insta
                     {"ok": False, "error": "Payload exceeds 4 MB limit"},
                     status=413,
                 )
-            data = json.loads(raw_bytes.decode("utf-8"))
+            try:
+                data = json.loads(raw_bytes.decode("utf-8"))
+            except json.JSONDecodeError as exc:
+                return web.json_response({"ok": False, "error": str(exc)}, status=400)
             if not isinstance(data, dict):
                 return web.json_response({"ok": False, "error": "Expected JSON object"}, status=400)
             session_id = str(data.get("session_id") or "default")
@@ -3940,14 +3974,19 @@ class ZiggartAutoRigger:
 
         backend_l = str(rig_backend or "auto").lower().strip()
         is_geometric_only = backend_l.startswith("geometric") or "fast_geometric" in backend_l
-        model_key = "unirig" if ("unirig" in backend_l and "mia" not in backend_l) else "make_it_animatable"
         cache_info = {}
         if not is_geometric_only:
-            cache_info = ensure_avatar_model_cached(
-                model_key,
-                hf_token=hf_token,
-                auto_download=bool(auto_download_weights),
-            )
+            for m_key in ("make_it_animatable", "unirig"):
+                try:
+                    c_info = ensure_avatar_model_cached(
+                        m_key,
+                        hf_token=hf_token,
+                        auto_download=bool(auto_download_weights),
+                    )
+                    if m_key == "make_it_animatable":
+                        cache_info = c_info
+                except Exception:
+                    pass
 
         rigged = auto_rig_humanoid_mesh(
             mesh_data,
@@ -4554,18 +4593,19 @@ class ZiggartVRMPoseAndMocapStudio:
         # Apply slider overrides
         base_head = rotations.get("head", [0.0, 0.0, 0.0])
         if abs(head_pitch) > 1e-3 or abs(head_yaw) > 1e-3 or abs(head_roll) > 1e-3:
+            # Align head pitch/yaw/roll conventions with JS (pitch = X, yaw = Y with inverted/negated sign convention, roll = Z)
             rotations["head"] = [
                 base_head[0] + float(head_pitch),
-                base_head[1] + float(head_yaw),
+                base_head[1] - float(head_yaw),
                 base_head[2] + float(head_roll),
             ]
-        if mouth_open_aa > 0.0:
+        if mouth_open_aa is not None:
             expressions["aa"] = float(mouth_open_aa)
-        if eye_blink > 0.0:
+        if eye_blink is not None:
             expressions["blink"] = float(eye_blink)
-        if emotion_happy > 0.0:
+        if emotion_happy is not None:
             expressions["happy"] = float(emotion_happy)
-        if chibi_scale > 0.0:
+        if chibi_scale is not None:
             expressions["chibi_big_head"] = float(chibi_scale)
 
         # Gate server-cached live capture to Live Webcam / FlowHMR modes,

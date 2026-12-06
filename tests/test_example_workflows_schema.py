@@ -1,0 +1,74 @@
+import sys
+import os
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+from __init__ import NODE_CLASS_MAPPINGS
+import glob
+import json
+import os
+import pytest
+
+def get_all_node_classes():
+    return NODE_CLASS_MAPPINGS
+
+def test_all_example_workflows():
+    workflow_paths = sorted(glob.glob("example_workflows/*.json"))
+    assert len(workflow_paths) == 25, f"Expected 25 workflow files, found {len(workflow_paths)}"
+    
+    node_classes = get_all_node_classes()
+
+    for wf_path in workflow_paths:
+        with open(wf_path, "r", encoding="utf-8") as f:
+            wf = json.load(f)
+        
+        for node in wf.get("nodes", []):
+            node_type = node.get("type")
+            # Skip standard ComfyUI utility nodes like Note, Reroute if any
+            if node_type in ("Note", "Reroute"):
+                continue
+            
+            # 1. Every Ziggart* node type exists in NODE_CLASS_MAPPINGS
+            if not node_type.startswith("Ziggart"):
+                continue
+            assert node_type in node_classes, f"Workflow {wf_path}: Node type '{node_type}' not found in NODE_CLASS_MAPPINGS"
+            
+            cls = node_classes[node_type]
+            if not hasattr(cls, "INPUT_TYPES"):
+                continue
+            
+            input_types = cls.INPUT_TYPES()
+            req = input_types.get("required", {})
+            opt = input_types.get("optional", {})
+            all_inputs = {**req, **opt}
+            
+            # 2. Every input pin name on every Ziggart* node exists in its INPUT_TYPES()
+            for inp in node.get("inputs", []):
+                inp_name = inp.get("name")
+                assert inp_name in all_inputs, f"Workflow {wf_path}: Node {node['id']} ({node_type}) input pin '{inp_name}' not found in INPUT_TYPES()"
+            
+            # 3. Output count and types match RETURN_TYPES
+            if hasattr(cls, "RETURN_TYPES"):
+                return_types = cls.RETURN_TYPES
+                outputs = node.get("outputs", [])
+                assert len(outputs) == len(return_types), f"Workflow {wf_path}: Node {node['id']} ({node_type}) output count {len(outputs)} mismatch RETURN_TYPES count {len(return_types)}"
+                for idx, out in enumerate(outputs):
+                    expected_type = return_types[idx]
+                    actual_type = out.get("type")
+                    assert actual_type == expected_type, f"Workflow {wf_path}: Node {node['id']} ({node_type}) output {idx} type '{actual_type}' mismatch RETURN_TYPES '{expected_type}'"
+
+            # 4. widgets_values count matches expected non-forceInput widget count
+            expected_widgets = []
+            for name, spec_tuple in list(req.items()) + list(opt.items()):
+                if name == 'prompt_text' and isinstance(spec_tuple, tuple) and len(spec_tuple) > 1 and isinstance(spec_tuple[1], dict) and spec_tuple[1].get('forceInput'):
+                    continue
+                if spec_tuple and isinstance(spec_tuple, tuple) and len(spec_tuple) > 1 and isinstance(spec_tuple[1], dict) and spec_tuple[1].get('forceInput'):
+                    continue
+                val = spec_tuple[0] if isinstance(spec_tuple, tuple) else spec_tuple
+                opts = spec_tuple[1] if isinstance(spec_tuple, tuple) and len(spec_tuple) > 1 and isinstance(spec_tuple[1], dict) else {}
+                is_widget = isinstance(val, list) or val in ('INT', 'FLOAT', 'STRING', 'BOOLEAN')
+                if is_widget:
+                    expected_widgets.append(name)
+                    if name in ('seed', 'noise_seed'):
+                        expected_widgets.append('control_after_generate')
+            
+            widgets_vals = node.get("widgets_values", [])
+            assert len(widgets_vals) == len(expected_widgets), f"Workflow {wf_path}: Node {node['id']} ({node_type}) widgets_values count {len(widgets_vals)} does not match expected widget count {len(expected_widgets)} (expected: {expected_widgets}, actual widgets_values: {widgets_vals})"

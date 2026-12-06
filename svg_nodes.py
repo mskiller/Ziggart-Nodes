@@ -735,10 +735,14 @@ class ZiggartFastImageToSVG:
         eff_corner = int(spec.get("corner_threshold", corner_threshold))
 
         proc_image = image
+        if proc_image is not None and proc_image.shape[0] == 0:
+            return (wrap_comfy_svg([]), "", json.dumps({"batch_size": 0}, indent=2))
         if int(simplify_colors or 0) > 0:
             proc_image = simplify_image_colors(proc_image, int(simplify_colors))
 
         batch_size = int(proc_image.shape[0])
+        if batch_size == 0:
+            return (wrap_comfy_svg([]), "", json.dumps({"batch_size": 0}, indent=2))
         height = int(proc_image.shape[1])
         width = int(proc_image.shape[2])
 

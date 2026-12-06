@@ -11,6 +11,7 @@ import re
 import tempfile
 import threading
 import time
+_YAML_OFFSET_CACHE_LOCK = threading.Lock()
 from pathlib import Path
 from typing import Any
 
@@ -419,6 +420,7 @@ class ZiggartWildcardIndex:
         self._options_cache: dict[str, list[str]] = {}
         self._options_cache_meta: dict[str, tuple[str, int, int]] = {}
         self._glob_files_cache: dict[str, list[str]] = {}
+        self._yaml_mtimes: dict[str, int] = {}
         self._max_cached_keys = 256
 
         # Categorized dropdown lists matching Collection structure + Mixed
@@ -446,6 +448,18 @@ class ZiggartWildcardIndex:
         self._dropdown_items: list[str] = []
         self._initialized = False
 
+    def get_theme_folders_snapshot(self) -> dict[str, str]:
+        with self._lock:
+            return dict(self.theme_folders)
+
+    def get_universe_folders_snapshot(self) -> dict[str, str]:
+        with self._lock:
+            return dict(self.universe_folders)
+
+    def get_facets_snapshot(self) -> dict[str, list[str]]:
+        with self._lock:
+            return {k: list(v) for k, v in self.facets.items()}
+
     def _cache_file_path(self) -> Path:
         cache_dir = Path(__file__).resolve().parent / ".cache"
         cache_dir.mkdir(parents=True, exist_ok=True)
@@ -459,8 +473,14 @@ class ZiggartWildcardIndex:
                 if custom.is_dir():
                     c_str = str(custom.resolve())
                     c_norm = os.path.normcase(c_str)
-                    if not any(os.path.normcase(d) == c_norm for d in dirs):
-                        dirs.insert(0, c_str)
+                    strict_env = os.environ.get("ZIGGART_STRICT_LOCAL_PATHS", "").strip().lower() in ("1", "true", "yes")
+                    roots_env = os.environ.get("ZIGGART_ALLOWED_PATH_ROOTS", "").strip()
+                    if strict_env or roots_env:
+                        if not _is_allowed_wildcard_dir(c_str):
+                            c_str = ""
+                    if c_str:
+                        if not any(os.path.normcase(d) == c_norm for d in dirs):
+                            dirs.insert(0, c_str)
 
             if self._initialized and not force_refresh and dirs == self._dirs:
                 return
@@ -483,8 +503,9 @@ class ZiggartWildcardIndex:
             disk_cache: dict[str, Any] = {}
             if cache_file.is_file() and not force_refresh:
                 try:
-                    with open(cache_file, "r", encoding="utf-8") as cf:
-                        disk_cache = json.load(cf)
+                    with _YAML_OFFSET_CACHE_LOCK:
+                        with open(cache_file, "r", encoding="utf-8") as cf:
+                            disk_cache = json.load(cf)
                 except Exception:
                     disk_cache = {}
 
@@ -616,7 +637,8 @@ class ZiggartWildcardIndex:
                     )
                     with os.fdopen(tmp_fd, "w", encoding="utf-8") as cf:
                         tmp_fd = None
-                        json.dump(disk_cache, cf)
+                        with _YAML_OFFSET_CACHE_LOCK:
+                            json.dump(disk_cache, cf)
                     os.replace(tmp_path, cache_file)
                     tmp_path = None
                 except Exception:
@@ -651,9 +673,22 @@ class ZiggartWildcardIndex:
                 "offsets": {k: [v[0], v[1]] for k, v in offsets.items()},
             }
             dirty = True
+        if dirty:
+            keys_to_remove = [k for k, (yp, _, _) in self._yaml_offsets.items() if yp == yaml_path]
+            for k in keys_to_remove:
+                self._yaml_offsets.pop(k, None)
+                self._options_cache.pop(k, None)
+                self._options_cache_meta.pop(k, None)
         for k, (b_start, b_end) in offsets.items():
             if k:
-                self._yaml_offsets.setdefault(k, (yaml_path, b_start, b_end))
+                self._yaml_offsets[k] = (yaml_path, b_start, b_end)
+        self._yaml_mtimes[yaml_path] = stat.st_mtime_ns
+        self._yaml_children.clear()
+        for k in self._yaml_offsets.keys():
+            parts = k.split("/")
+            for i in range(1, len(parts)):
+                parent = "/".join(parts[:i])
+                self._yaml_children.setdefault(parent, []).append(k)
         return dirty
 
     def _scan_into_bucket(
@@ -668,6 +703,7 @@ class ZiggartWildcardIndex:
         dirty = False
         try:
             for r, _dirs, files in os.walk(folder):
+                _dirs.sort()
                 for fname in sorted(files):
                     lower = fname.lower()
                     full_p = os.path.join(r, fname)
@@ -675,6 +711,8 @@ class ZiggartWildcardIndex:
                         if self._index_single_yaml(full_p, disk_cache):
                             dirty = True
                     elif lower.endswith(".txt"):
+                        if count >= max_files:
+                            continue
                         try:
                             if os.path.getsize(full_p) == 0:
                                 continue
@@ -687,8 +725,6 @@ class ZiggartWildcardIndex:
                             self._curated_txt_map.setdefault(norm_k, full_p)
                         bucket.append(f"__{stem}__")
                         count += 1
-                        if count >= max_files:
-                            return dirty
         except OSError:
             pass
         return dirty
@@ -2071,10 +2107,11 @@ class ZiggartCanonicalThemeResolver:
         rng = random.Random(int(seed) & 0xFFFFFFFFFFFFFFFF)
 
         theme_name = theme_selection
-        theme_dir = WILDCARD_INDEX.theme_folders.get(theme_name)
+        theme_folders_snap = WILDCARD_INDEX.get_theme_folders_snapshot()
+        theme_dir = theme_folders_snap.get(theme_name)
 
         if theme_name == RANDOM_THEME_OPTION or not theme_dir:
-            candidates = sorted(WILDCARD_INDEX.theme_folders.keys())
+            candidates = sorted(theme_folders_snap.keys())
             if theme_search_filter.strip():
                 q = theme_search_filter.strip().lower()
                 filtered = [t for t in candidates if q in t.lower()]
@@ -2082,7 +2119,7 @@ class ZiggartCanonicalThemeResolver:
                     candidates = filtered
             if candidates:
                 theme_name = rng.choice(candidates)
-                theme_dir = WILDCARD_INDEX.theme_folders[theme_name]
+                theme_dir = theme_folders_snap.get(theme_name)
 
         if not theme_dir or not os.path.isdir(theme_dir):
             return ("", "", "", "", json.dumps({"error": "No theme folder found"}))
@@ -2103,7 +2140,7 @@ class ZiggartCanonicalThemeResolver:
                 with open(json_path, "r", encoding="utf-8-sig", errors="replace") as jf:
                     parsed = json.load(jf)
                     if isinstance(parsed, dict) and isinstance(parsed.get("characters"), list):
-                        characters_data = [c for c in parsed["characters"] if isinstance(c, dict)]
+                        characters_data = [c for c in parsed["characters"] if isinstance(c, dict) and not _is_minor_character_obj(c)]
             except Exception:
                 characters_data = []
 
@@ -2129,6 +2166,10 @@ class ZiggartCanonicalThemeResolver:
                 selected_chars = [rng.choice(females), rng.choice(males)]
             elif cast_mode == "Duo (Female + Female)" and len(females) >= 2:
                 selected_chars = rng.sample(females, 2)
+            elif "Duo" in cast_mode and len(characters_data) >= 2:
+                selected_chars = rng.sample(characters_data, 2)
+            elif "Trio" in cast_mode and len(characters_data) >= 3:
+                selected_chars = rng.sample(characters_data, 3)
             else:
                 pool = list(characters_data)
                 rng.shuffle(pool)
@@ -2326,11 +2367,11 @@ class ZiggartWildcardVLMEnhancer:
                 mmproj,
                 mmproj_path_override,
                 "mmproj GGUF",
-                allow_empty=(not has_ref_image),
+                allow_empty=(not has_ref_image or not bool(mmproj_path_override or mmproj)),
             )
             config = ModelConfig(
                 model_path=model_path,
-                mmproj_path=mmproj_path,
+                mmproj_path=mmproj_path if (not has_ref_image or bool(mmproj_path)) else "",
                 context_size=int(context_size),
                 gpu_layers=int(gpu_layers),
                 threads=max(1, (os.cpu_count() or 4) // 2),
@@ -2465,7 +2506,10 @@ class ZiggartWildcardRecipeSaver:
         output_dir_override: str = "",
     ) -> tuple[torch.Tensor, str, str]:
         if output_dir_override and output_dir_override.strip():
-            out_root = Path(os.path.expandvars(os.path.expanduser(output_dir_override.strip())))
+            raw_override = output_dir_override.strip()
+            if "\x00" in raw_override or ".." in raw_override.replace("\\", "/").split("/"):
+                raise ValueError(f"Unsafe output_dir_override rejected: {output_dir_override!r}")
+            out_root = Path(os.path.expandvars(os.path.expanduser(raw_override)))
         elif folder_paths is not None and hasattr(folder_paths, "get_output_directory"):
             out_root = Path(folder_paths.get_output_directory())
         else:
@@ -2478,14 +2522,19 @@ class ZiggartWildcardRecipeSaver:
         if any(part in (".", "..") for part in prefix_clean.split("/")):
             raise ValueError(f"Path traversal in filename_prefix rejected: {filename_prefix!r}")
         target_path_prefix = out_root / prefix_clean
-        if not _is_path_within_dir(out_root, target_path_prefix):
-            raise ValueError(f"Output path escapes target root directory: {target_path_prefix}")
+        strict_env = os.environ.get("ZIGGART_STRICT_LOCAL_PATHS", "").strip().lower() in ("1", "true", "yes")
+        roots_env = os.environ.get("ZIGGART_ALLOWED_PATH_ROOTS", "").strip()
+        if strict_env or roots_env:
+            if not _is_path_within_dir(out_root, target_path_prefix):
+                raise ValueError(f"Output path escapes target root directory: {target_path_prefix}")
         target_dir = target_path_prefix.parent
         base_stem = target_path_prefix.name
         target_dir.mkdir(parents=True, exist_ok=True)
 
         timestamp = int(time.time() * 1000)
-        batch_size = image.shape[0]
+        batch_size = image.shape[0] if image is not None and image.ndim > 0 else 0
+        if batch_size == 0:
+            return (image if image is not None else torch.zeros((1, 3, 64, 64)), "Empty image batch", json.dumps([], indent=2))
         output_tensors: list[torch.Tensor] = []
         saved_files: list[str] = []
 
@@ -2499,9 +2548,10 @@ class ZiggartWildcardRecipeSaver:
 
         for b in range(batch_size):
             refined_frame = image[b : b + 1]
-            if build_comparison_grid and base_image is not None:
+            if build_comparison_grid and base_image is not None and base_image.shape[0] > 0:
                 b_idx = min(b, base_image.shape[0] - 1)
                 base_frame = base_image[b_idx : b_idx + 1]
+                base_frame = base_frame.to(device=refined_frame.device, dtype=refined_frame.dtype)
                 if base_frame.shape[1:3] != refined_frame.shape[1:3]:
                     base_frame = _safe_interpolate_nhwc(
                         base_frame,
@@ -4253,6 +4303,10 @@ class ZiggartAnatomyCharacterCreator:
                 else:
                     target_token = f"__Collection/Anatomy/{gender}/Age-Adult__"
             elif user_val.startswith("__") and user_val.endswith("__"):
+                if "__" in user_val[2:-2]:
+                    # Discard unresolved nested or fallback __...__ tokens
+                    disabled_sections.append(sec_id)
+                    continue
                 target_token = user_val
             else:
                 # AUTO_VIEW_OPTION or RANDOM_GENDER_DEFAULT_OPTION -> use gender default path
@@ -4283,6 +4337,15 @@ class ZiggartAnatomyCharacterCreator:
                 extra_dir=extra_dir,
             )
             cleaned_line = resolved_line.strip().rstrip(".,")
+            if cleaned_line.startswith("__") and cleaned_line.endswith("__"):
+                # Discard unresolved wildcard tokens
+                disabled_sections.append(sec_id)
+                continue
+            if 'filter_anatomy_text_by_occlusion' in globals():
+                cleaned_line = filter_anatomy_text_by_occlusion(cleaned_line, occlusion, gender)
+            if mood_filter == "SFW Only (Exclude NSFW / Erotic / Intimate)" and is_nsw_anatomy_line(cleaned_line):
+                occluded_sections.append(sec_id)
+                continue
             if not cleaned_line:
                 disabled_sections.append(sec_id)
                 continue
@@ -4620,7 +4683,11 @@ class ZiggartKrea2TrioEnsembleDirector:
         eff_stage = stage_data
         if eff_stage is None and eff_context is not None:
             stage_builder = ZiggartSceneStageAtmosphere()
-            eff_stage, _, _, _, _, _ = stage_builder.build_stage(seed=eff_seed, context=eff_context)
+            eff_stage, _, _, _, _, _ = stage_builder.build_stage(
+                seed=eff_seed,
+                context=eff_context,
+                action_or_interaction_wildcard=NONE_OPTION if interaction_mode != "None" else RANDOM_POOL_OPTION,
+            )
 
         interaction_map = {
             "Coordinated Team Action": "acting in coordinated team formation with dynamic synergy",
@@ -4796,7 +4863,13 @@ def _render_spatial_layout_preview(
         heat_rgb = base_rgb.copy()
         for idx, m_ten in enumerate(region_masks):
             _, border_col = palette[idx % len(palette)]
-            m_2d = m_ten.squeeze().detach().cpu().clamp(0.0, 1.0).numpy()
+            if m_ten.ndim == 4 and m_ten.shape[0] > 0:
+                m_2d = m_ten[0]
+            elif m_ten.ndim == 3 and m_ten.shape[0] == 1:
+                m_2d = m_ten.squeeze(0)
+            else:
+                m_2d = m_ten.squeeze()
+            m_2d = m_2d.detach().cpu().clamp(0.0, 1.0).numpy()
             if m_2d.shape != (h, w):
                 m_pil = Image.fromarray((m_2d * 255.0).astype(np.uint8), mode="L").resize((w, h), Image.Resampling.BILINEAR)
                 m_2d = np.asarray(m_pil, dtype=np.float32) / 255.0
@@ -4967,9 +5040,8 @@ class ZiggartSpatialLayoutDesigner:
                 parsed = json.loads(layout_json_override.strip())
                 if isinstance(parsed, dict) and "regions" in parsed:
                     parsed = parsed["regions"]
-                if isinstance(parsed, list) and parsed:
-                    preset_name_used = "JSON Override Spatial Layout"
-                    raw_specs = [
+                if isinstance(parsed, list) and len(parsed) > 0:
+                    override_specs = [
                         (
                             str(item.get("label", f"Region {i + 1}")),
                             float(item.get("x1", 0.0)),
@@ -4981,6 +5053,9 @@ class ZiggartSpatialLayoutDesigner:
                         for i, item in enumerate(parsed[:4])
                         if isinstance(item, dict)
                     ]
+                    if override_specs:
+                        preset_name_used = "JSON Override Spatial Layout"
+                        raw_specs = override_specs
             except Exception as exc:
                 logging.warning(f"[Ziggart Layout Designer] Invalid layout_json_override ignored: {exc}")
 
@@ -5430,7 +5505,9 @@ class ZiggartRegionalConditioningComposer:
         regional_end_percent: float = 1.0,
     ):
         r_start = max(0.0, min(1.0, float(regional_start_percent)))
-        r_end = max(r_start, min(1.0, float(regional_end_percent)))
+        r_end = max(0.0, min(1.0, float(regional_end_percent)))
+        if r_start >= r_end:
+            r_end = r_start
 
         layout_char_prompts: list[str] = []
         layout_base_prompt = ""
@@ -5535,10 +5612,19 @@ class ZiggartRegionalConditioningComposer:
             base_encoded_cache = _encode_clip_text(clip, eff_base_prompt)
 
         # 1. Complementary Background / Base Scene Conditioning
+        if base_encoded_cache is not None and r_start > 0.0:
+            # Early global conditioning pass covering [0.0, r_start]
+            early_global_cond = _apply_conditioning_timestep_range(
+                base_encoded_cache,
+                start_percent=0.0,
+                end_percent=r_start,
+            )
+            combined_cond.extend(early_global_cond)
+
         if base_encoded_cache is not None and (
             base_prompt_strength > 0.0 or not active_entries or normalize_overlap
         ):
-            bg_strength = max(1.0, float(base_prompt_strength)) if active_entries else max(0.05, float(base_prompt_strength))
+            bg_strength = float(base_prompt_strength) if float(base_prompt_strength) > 0.0 else 1.0
             bg_mask_to_use = complementary_bg_mask if (active_entries and normalize_overlap) else torch.ones((1, h_px, w_px), dtype=torch.float32)
             bg_masked_cond = _apply_conditioning_mask(
                 base_encoded_cache,
@@ -5806,16 +5892,17 @@ class ZiggartPromptTokenInspectorAndCompressor:
                 )
             )
 
-        def _is_locked_clause(clause_str: str, next_clause_str: str = "") -> bool:
+        def _is_locked_clause(clause_str: str, next_clause_str: str = "", next_next_clause_str: str = "") -> bool:
             if not preserve_character_locks:
                 return False
             low_c = re.sub(r"\s+", " ", clause_str.lower().strip("(). "))
             if "[char" in low_c or "wearing " in low_c or _is_count_anchor(low_c):
                 return True
-            if next_clause_str:
-                low_next = re.sub(r"\s+", " ", next_clause_str.lower().strip("(). "))
-                if "wearing " in low_next and not low_c.startswith("render style:"):
-                    return True
+            for n_str in (next_clause_str, next_next_clause_str):
+                if n_str:
+                    low_n = re.sub(r"\s+", " ", n_str.lower().strip("(). "))
+                    if "wearing " in low_n and not low_c.startswith("render style:"):
+                        return True
             return False
 
         seen_clauses: set[str] = set()
@@ -5825,7 +5912,8 @@ class ZiggartPromptTokenInspectorAndCompressor:
         for idx, b_clean in enumerate(raw_clauses):
             norm_key = re.sub(r"\s+", " ", b_clean.lower().strip("(). "))
             next_cl = raw_clauses[idx + 1] if idx + 1 < len(raw_clauses) else ""
-            is_locked = _is_locked_clause(b_clean, next_cl)
+            next_next_cl = raw_clauses[idx + 2] if idx + 2 < len(raw_clauses) else ""
+            is_locked = _is_locked_clause(b_clean, next_cl, next_next_cl)
             if norm_key in seen_clauses and not is_locked:
                 duplicates_removed.append(b_clean)
                 continue
@@ -6083,12 +6171,21 @@ if PromptServer is not None and getattr(PromptServer, "instance", None) is not N
             expanded = await asyncio.to_thread(process_wildcards, text, seed=seed)
         return web.json_response({"populated_text": expanded, "used_seed": seed})
 
+    _WIDGET_INDEX_CACHE: dict[tuple[Any, str], int] = {}
+    _WIDGET_INDEX_LOCK = threading.RLock()
+
     def _compute_widget_index_for_name(n_cls: Any, target_name: str, fallback: int = 1) -> int:
         if n_cls is None or not hasattr(n_cls, "INPUT_TYPES"):
             return fallback
+        cache_key = (n_cls, target_name)
+        with _WIDGET_INDEX_LOCK:
+            if cache_key in _WIDGET_INDEX_CACHE:
+                return _WIDGET_INDEX_CACHE[cache_key]
+
         input_types = n_cls.INPUT_TYPES() or {}
         widget_idx = 0
         widget_types = {"INT", "FLOAT", "STRING", "BOOLEAN"}
+        found_idx = fallback
         for section in ("required", "optional"):
             sec_dict = input_types.get(section, {})
             if not isinstance(sec_dict, dict):
@@ -6102,11 +6199,18 @@ if PromptServer is not None and getattr(PromptServer, "instance", None) is not N
                 if not is_widget:
                     continue
                 if key == target_name:
-                    return widget_idx
+                    found_idx = widget_idx
+                    break
                 widget_idx += 1
                 if key in ("seed", "noise_seed"):
                     widget_idx += 1
-        return fallback
+            else:
+                continue
+            break
+
+        with _WIDGET_INDEX_LOCK:
+            _WIDGET_INDEX_CACHE[cache_key] = found_idx
+        return found_idx
 
     _PREVIEW_CLASSES = (
         "ZiggartWildcardProcessor",
@@ -6196,7 +6300,7 @@ if PromptServer is not None and getattr(PromptServer, "instance", None) is not N
         the user clicks 'Queue', matching ImpactWildcardProcessor's live feedback behavior.
         """
         try:
-            prompt = json_data.get("prompt", {})
+            prompt = json_data.get("prompt") or {}
             if not isinstance(prompt, dict) or not any(
                 isinstance(n_info, dict) and n_info.get("class_type", "") in _PREVIEW_CLASSES
                 for n_info in prompt.values()

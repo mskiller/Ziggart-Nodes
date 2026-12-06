@@ -20,7 +20,7 @@
       "mode": 0,
       "inputs": [],
       "outputs": [],
-      "title": "Guide — Ziggart FlowHMR 3D Video & Webcam Mocap to VRM Avatar Pipeline",
+      "title": "Guide \u2014 Ziggart FlowHMR 3D Video & Webcam Mocap to VRM Avatar Pipeline",
       "properties": {
         "Node name for S&R": "Note"
       },
@@ -311,7 +311,7 @@
       ],
       "widgets_values": [
         "FlowHMR Mocap Animation Drive",
-        "Peace Sign ✌️ (Kawaii / VTuber)",
+        "Peace Sign \u270c\ufe0f (Kawaii / VTuber)",
         "dark_studio",
         15.0,
         10.0,
@@ -469,7 +469,7 @@
       "mode": 0,
       "inputs": [
         {
-          "name": "hair_image",
+          "name": "image",
           "type": "IMAGE",
           "link": 8
         }
