@@ -466,11 +466,19 @@ def get_text_encoders_dirs() -> list[str]:
         # Guard against inline YAML comments parsed into folder_paths entries
         s = re.split(r"\s+#", str(p), maxsplit=1)[0].strip()
         if s:
+            stripped = s.rstrip("/\\")
+            if stripped and not (len(stripped) == 2 and stripped[1] == ":"):
+                s = stripped
             s = os.path.normpath(s)
             if s not in cleaned:
                 cleaned.append(s)
+
+    def _dir_leaf_lower(path_str: str) -> str:
+        parts = [part for part in re.split(r"[/\\]+", path_str) if part]
+        return parts[-1].lower() if parts else ""
+
     # Prefer dedicated text_encoders/ directory over legacy clip/
-    cleaned.sort(key=lambda d: (0 if Path(d).name.lower() == "text_encoders" else 1))
+    cleaned.sort(key=lambda d: (0 if _dir_leaf_lower(d) == "text_encoders" else 1))
     if cleaned:
         return cleaned
     fallback = Path(__file__).resolve().parent / ".cache" / "text_encoders"

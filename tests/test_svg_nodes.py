@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import posixpath
 import sys
 from io import BytesIO
 from pathlib import Path
@@ -252,6 +253,25 @@ def test_get_text_encoders_dirs_sanitizes_yaml_comments_and_prefers_text_encoder
     assert dirs[0].endswith("text_encoders\\") or dirs[0].endswith("text_encoders")
     assert all("#" not in d for d in dirs)
     assert len(dirs) == 2
+
+
+def test_get_text_encoders_dirs_handles_windows_paths_on_posix():
+    _, _, backend = _get_modules()
+    fake_fp = SimpleNamespace(
+        get_folder_paths=lambda _k: [
+            r"E:\New_ComfyUI\models\clip\  # legacy location still supported",
+            r"E:\New_ComfyUI\models\text_encoders\   # preferred dir",
+            r"E:\New_ComfyUI\models\clip",
+            "/opt/ComfyUI/models/text_encoders/  # posix path",
+        ]
+    )
+    with patch.object(backend, "_folder_paths", fake_fp), patch.object(
+        backend.os.path, "normpath", side_effect=posixpath.normpath
+    ):
+        dirs = backend.get_text_encoders_dirs()
+    assert dirs[0].endswith("text_encoders")
+    assert all("#" not in d for d in dirs)
+    assert len(dirs) == 3
 
 
 def test_should_pin_on_gpu_and_vram_cleanup_tiers():

@@ -971,6 +971,8 @@ class ZiggartWildcardIndex:
     def search_wildcards(self, query: str, limit: int = 100, extra_dir: str = "") -> list[str]:
         """Searches across YAML keys, Collection pillars, and Theme folders matching `query`."""
         with self._lock:
+            if limit <= 0:
+                return []
             self.ensure_loaded(extra_dir=extra_dir)
             q = normalize_wildcard_key(query.strip("_ "))
             if not q:
@@ -990,6 +992,24 @@ class ZiggartWildcardIndex:
                 if q in t_name.lower():
                     for suffix in ("ALL", "Character", "Outfit", "Environment", "PoseAction", "Style", "Creature", "Vehicle"):
                         candidate = f"__Collection/Themes/{t_name}/{suffix}__"
+                        if candidate.lower() not in seen:
+                            seen.add(candidate.lower())
+                            results.append(candidate)
+                            if len(results) >= limit:
+                                return results
+
+            for p_items in self.pillars.values():
+                for item in p_items:
+                    if q in item.lower() and item.lower() not in seen:
+                        seen.add(item.lower())
+                        results.append(item)
+                        if len(results) >= limit:
+                            return results
+
+            for key_source in (self._curated_txt_map, self._yaml_offsets, self._yaml_children):
+                for raw_key in key_source:
+                    if q in str(raw_key).lower():
+                        candidate = f"__{raw_key}__"
                         if candidate.lower() not in seen:
                             seen.add(candidate.lower())
                             results.append(candidate)

@@ -50,12 +50,19 @@ class TestP0P3BugfixRegressions(unittest.TestCase):
         self.assertIsInstance(res, str)
 
     def test_wildcard_index_search_beyond_cap(self):
-        index = wildcard_nodes.ZiggartWildcardIndex()
-        index.loaded = True
-        index._curated_txt_map = {"extra_key": Path("dummy.txt")}
-        # search_wildcards matches query against keys
-        results = index.search_wildcards("extra")
-        self.assertTrue(any("extra" in r for r in results))
+        with mock.patch.object(wildcard_nodes, "discover_default_wildcard_dirs", return_value=[]):
+            index = wildcard_nodes.ZiggartWildcardIndex()
+            index._initialized = True
+            index._dirs = []
+            index._dropdown_items = [f"__item_{i}__" for i in range(3000)]
+            index._curated_txt_map = {"ziggart_unique_beyond_cap_key": "dummy.txt"}
+            index._yaml_offsets = {"ziggart/unique_yaml_beyond_cap": ("dummy.yaml", 0, 10)}
+
+            results_txt = index.search_wildcards("unique_beyond_cap")
+            self.assertIn("__ziggart_unique_beyond_cap_key__", results_txt)
+
+            results_yaml = index.search_wildcards("unique_yaml_beyond_cap")
+            self.assertIn("__ziggart/unique_yaml_beyond_cap__", results_yaml)
 
     def test_wildcard_index_snapshots(self):
         index = wildcard_nodes.ZiggartWildcardIndex()
