@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **BEN / BEN2 / BEN3 Background Removal (`ben_nodes.py`, `ben_backend.py`, `ziggart/studio_nodes.py`, `example_workflows/25_BEN_Background_Removal.json`)**:
+  - **`ZiggartBENRemoveBackground`** (`Ziggart/Detector`): Pure-PyTorch implementation supporting **PramaLLC BEN** (Apache-2.0), **BEN2** (MIT), and **BEN3** (MIT, DINOv3 multi-hypothesis segmentation with `ben3_hypothesis` selector), automatic checkpoint downloads into `ComfyUI/models/rembg/`, chunked batching (`batch_size`), GPU two-stage blur-fusion foreground color refinement (`refine_foreground`), edge defringing, morphological erode/feather, `mask_threshold`, `invert_mask`, RGBA/solid/chroma compositing, and `aux_ben` VRAM eviction integration.
+  - **`ZiggartAlphaMatteAndCutout`**: Added `"ben_gpu"` backend option (and automatic cached BEN fallback when BiRefNet is not cached) without breaking existing workflow widget layouts.
+  - Upstream attribution & licenses added for **Prama LLC / BackgroundErase** (`PramaLLC/BEN`, `PramaLLC/BEN2`, `PramaLLC/BEN3`) and **Meta AI** (DINOv3).
 - **Unlimited-SVG Image-to-SVG Vectorization Suite (`svg_nodes.py`, `unlimited_svg_backend.py`, `web/ziggart_svg_preview.js`, `example_workflows/24_Unlimited_SVG_Image_to_Vector.json`)**:
   - **`ZiggartUnlimitedSVGLoader`** (`Ziggart/Vector`): Loads `jtydhr88/Unlimited-SVG-ComfyUI`'s single-file `unlimited_svg.safetensors` as a standard ComfyUI `CLIP` with optional HuggingFace Hub auto-download into `ComfyUI/models/text_encoders/` and zero extra Python dependencies.
   - **`ZiggartImageToSVG`** (`Ziggart/Vector`): Converts `IMAGE` (with optional `MASK` + `invert_mask` for `Load Image` or `ZiggartAlphaMatteAndCutout`) into native `SVG`, `svg_code`, and `stats_json` with Diagram/Illustration/Photo sampling presets, `ziggart/core/vram.py` + `MODEL_MANAGER` VRAM eviction, throttled live token streaming, `viewBox` aspect restoration, and hardened XML truncation recovery.

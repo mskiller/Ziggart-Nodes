@@ -1,5 +1,5 @@
 """High-leverage Studio nodes for Ziggart-Nodes v1.13.0:
-1. ZiggartAlphaMatteAndCutout (GPU BiRefNet + edge defringe + RGBA)
+1. ZiggartAlphaMatteAndCutout (GPU BiRefNet / BEN + edge defringe + RGBA)
 2. ZiggartDepthNormalPBRMaps (GPU Depth/Normal/Roughness/Metallic/AO + seamless tiling)
 3. ZiggartSemanticFoilAndFinishPlates (Foil, Spot-UV & Emboss plates)
 4. ZiggartKrea2ReferenceLock (Hybrid ReferenceLatent + VLM Visual DNA + LoRA + ColorLock)
@@ -310,6 +310,49 @@ def _try_birefnet_alpha(
         return None, f"contour_saliency_fallback ({type(exc).__name__})"
 
 
+def _try_ben_alpha(
+    rgb_batch: torch.Tensor,
+    *,
+    auto_download_weights: bool,
+    hf_token: str,
+    keep_model_warm: bool,
+) -> tuple[torch.Tensor | None, str]:
+    """Attempt real GPU/CPU BEN/BEN2/BEN3 inference if weights are cached or auto-download is enabled."""
+    try:
+        ben_mod = _import_root_module("ben_backend")
+    except Exception as exc:
+        return None, f"contour_saliency_fallback ({type(exc).__name__})"
+
+    cached = ben_mod.find_cached_ben_checkpoint()
+    if cached is not None:
+        model_choice = cached[0].name
+    elif auto_download_weights:
+        model_choice = ben_mod.DEFAULT_BEN_MODEL_OPTION
+    else:
+        return None, "contour_saliency_fallback (BEN weights not cached)"
+
+    try:
+        alphas, stats = ben_mod.predict_ben_alpha_batch(
+            rgb_batch,
+            model_name=model_choice,
+            precision="auto",
+            device="auto",
+            batch_size=1,
+            keep_model_warm=keep_model_warm,
+            auto_download=bool(auto_download_weights),
+            hf_token=hf_token,
+        )
+        ver = str(stats.get("version") or "BEN")
+        return alphas, f"ben_gpu ({ver})"
+    except Exception as exc:
+        logging.warning(f"[Ziggart AlphaMatte] BEN inference fell back to contour saliency: {exc}")
+        try:
+            ben_mod.unload_ben_model()
+        except Exception:
+            pass
+        return None, f"contour_saliency_fallback ({type(exc).__name__})"
+
+
 class ZiggartAlphaMatteAndCutout:
     """
     Foreground segmentation + GPU edge defringe + optional subject crop,
@@ -317,9 +360,9 @@ class ZiggartAlphaMatteAndCutout:
     """
 
     DESCRIPTION = (
-        "Extracts a clean foreground alpha matte (GPU BiRefNet when cached, with fast GPU/PyTorch "
-        "contour-saliency fallback), defringes border color halos, and optionally crops tightly "
-        "to the subject. Replaces slow CPU rembg/flood-fill across Card, Comic & 3D pipelines."
+        "Extracts a clean foreground alpha matte (GPU BiRefNet or PramaLLC BEN/BEN2/BEN3 when "
+        "selected/cached, with fast GPU/PyTorch contour-saliency fallback), defringes border color "
+        "halos, and optionally crops tightly to the subject."
     )
     CATEGORY = "Ziggart/Detector"
     FUNCTION = "extract_matte"
@@ -333,7 +376,7 @@ class ZiggartAlphaMatteAndCutout:
             "required": {
                 "image": ("IMAGE",),
                 "backend": (
-                    ["auto (BiRefNet / Fast Fallback)", "birefnet_gpu", "contour_saliency_fallback"],
+                    ["auto (BiRefNet / Fast Fallback)", "birefnet_gpu", "ben_gpu", "contour_saliency_fallback"],
                     {"default": "auto (BiRefNet / Fast Fallback)"},
                 ),
                 "defringe_strength": ("FLOAT", {"default": 0.75, "min": 0.0, "max": 1.0, "step": 0.05}),
@@ -377,13 +420,29 @@ class ZiggartAlphaMatteAndCutout:
 
         alphas: torch.Tensor | None = None
         backend_used = "contour_saliency_fallback"
-        if backend != "contour_saliency_fallback":
+        if backend == "ben_gpu":
+            alphas, backend_used = _try_ben_alpha(
+                rgb,
+                auto_download_weights=True,
+                hf_token=hf_token,
+                keep_model_warm=keep_model_warm,
+            )
+        elif backend != "contour_saliency_fallback":
             alphas, backend_used = _try_birefnet_alpha(
                 rgb,
                 auto_download_weights=bool(auto_download_weights or backend == "birefnet_gpu"),
                 hf_token=hf_token,
                 keep_model_warm=keep_model_warm,
             )
+            if alphas is None and backend == "auto (BiRefNet / Fast Fallback)":
+                ben_alphas, ben_backend_used = _try_ben_alpha(
+                    rgb,
+                    auto_download_weights=False,
+                    hf_token=hf_token,
+                    keep_model_warm=keep_model_warm,
+                )
+                if ben_alphas is not None:
+                    alphas, backend_used = ben_alphas, ben_backend_used
 
         if alphas is None:
             alphas = torch.stack([_fallback_saliency_alpha(rgb[i]) for i in range(b)], dim=0)
@@ -1437,7 +1496,7 @@ NODE_CLASS_MAPPINGS = {
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
-    "ZiggartAlphaMatteAndCutout": "Ziggart Alpha Matte & Cutout (BiRefNet GPU)",
+    "ZiggartAlphaMatteAndCutout": "Ziggart Alpha Matte & Cutout (BiRefNet / BEN GPU)",
     "ZiggartDepthNormalPBRMaps": "Ziggart Depth, Normal & PBR Map Baker (GPU)",
     "ZiggartSemanticFoilAndFinishPlates": "Ziggart Semantic Foil, Spot-UV & Emboss Plates",
     "ZiggartKrea2ReferenceLock": "Ziggart Krea2 Reference & Style Lock (Hybrid)",

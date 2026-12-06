@@ -1,10 +1,10 @@
 # Ziggart Nodes — Workflows Exemples (`example_workflows/`)
 
-Ce dossier contient **24 workflows ComfyUI prêts à charger** (`.json`, glisser-déposer directement dans ComfyUI ou accessibles depuis le menu **Workflow -> Browse Templates -> Ziggart-Nodes**) couvrant **l'intégralité des 74 nœuds Ziggart** dans tous leurs modes et cas d'usage.
+Ce dossier contient **25 workflows ComfyUI prêts à charger** (`.json`, glisser-déposer directement dans ComfyUI ou accessibles depuis le menu **Workflow -> Browse Templates -> Ziggart-Nodes**) couvrant **l'intégralité des 76 nœuds Ziggart** dans tous leurs modes et cas d'usage.
 
 ---
 
-## Liste des 24 Workflows et des Usages Couverts
+## Liste des 25 Workflows et des Usages Couverts
 
 ### 1. [`01_Wildcards_3_Ways_and_LoRA_Encode.json`](./01_Wildcards_3_Ways_and_LoRA_Encode.json)
 Tour complet des **5 nœuds de génération par Wildcards** et de leurs différents modes :
@@ -249,7 +249,7 @@ Pipeline complet de **Templates Éditables par Modèle VLM pour Krea 2 (`Qwen3-V
 
 ### 21. [`21_Studio_Alpha_Matte_Depth_PBR_and_Semantic_Foil_Plates.json`](./21_Studio_Alpha_Matte_Depth_PBR_and_Semantic_Foil_Plates.json)
 Pipeline complet **Studio Assets (`Ziggart/Detector`, `Ziggart/3D`, `Ziggart/Detailer`)** pour *Trading Card Creator*, *Comic Book Creator* & *3D Prep* :
-- **`ZiggartAlphaMatteAndCutout`** : Dégrossit les découpes personnage/carte via **BiRefNet GPU** (avec fallback rapide GPU contour-saliency), applique un défrangeage des bordures (`defringe_strength`), et exporte `rgba_image`, `rgb_defringed`, `alpha_mask`, et `subject_bbox_json`.
+- **`ZiggartAlphaMatteAndCutout`** : Dégrossit les découpes personnage/carte via **BiRefNet GPU** ou **PramaLLC BEN (`ben_gpu`)** (avec fallback rapide GPU contour-saliency), applique un défrangeage des bordures (`defringe_strength`), et exporte `rgba_image`, `rgb_defringed`, `alpha_mask`, et `subject_bbox_json`.
 - **`ZiggartDepthNormalPBRMaps`** : Génère en GPU les cartes alignées `depth_map`, `normal_map`, `roughness_map`, `metallic_map`, et `ao_map` (avec patch `enable_seamless_tiling` optionnel sur `MODEL`).
 - **`ZiggartSemanticFoilAndFinishPlates`** : Produit les plaques de finition `foil_mask`, `spot_uv_mask`, et `emboss_mask` calibrées en couverture avec prévisualisation superposée.
 
@@ -274,6 +274,14 @@ Pipeline **Image-to-SVG Vectorisation (`Ziggart/Vector`)** basé sur **`baidu/Un
 - **`ZiggartUnlimitedSVGLoader`** : Charge `unlimited_svg.safetensors` (~6.7 Go BF16) en `CLIP` standard ComfyUI avec téléchargement automatique depuis `jtydhr88/Unlimited-SVG-ComfyUI` dans `ComfyUI/models/text_encoders/`.
 - **`ZiggartImageToSVG`** : Vectorise l'image (et son `MASK` transparent depuis `LoadImage` ou `ZiggartAlphaMatteAndCutout` avec `invert_mask = True`) en `SVG` natif, `svg_code` et `stats_json` avec presets (`Diagram / Logo`, `Illustration`, `Photo / Natural`), libération VRAM coordonnée, streaming temps réel et fermeture automatique des balises XML tronquées.
 - **`ZiggartSVGSaverAndPreview`** : Enregistre les fichiers `.svg` dans le dossier `output/` de ComfyUI et affiche un aperçu vectoriel natif dans le navigateur (sans dépendance Cairo/`resvg`) avec changement de fond, copie du code SVG et téléchargement direct.
+
+---
+
+### 25. [`25_BEN_Background_Removal.json`](./25_BEN_Background_Removal.json)
+Pipeline **Suppression d'Arrière-Plan Haute Précision (`Ziggart/Detector`)** basé sur **PramaLLC BEN (Apache-2.0)**, **BEN2 (MIT)** et **BEN3 DINOv3 (MIT)** :
+- **Branche A — `ZiggartBENRemoveBackground` (BEN2 + `refine_foreground`)** : Télécharge automatiquement `BEN2_Base.safetensors` (~380 Mo) dans `ComfyUI/models/rembg/`, affine les couleurs de bordure sur GPU (`refine_foreground = True`, `defringe_strength`), et exporte la découpe `transparent (RGBA)` + le masque alpha.
+- **Branche B — `ZiggartBENRemoveBackground` (BEN3 DINOv3 Multi-Hypothèses)** : Utilise `ben3.pth` (encodeur DINOv3 ViT-B/16 + décodeur DPT à 3 hypothèses, `transformers>=4.56.0`) avec sélection automatique par tête de score (`auto (best score)`) et compositing `chroma_green`.
+- **Branche C — `ZiggartAlphaMatteAndCutout` (`backend = "ben_gpu"`)** : Utilise directement BEN2/BEN3/BEN1 dans le nœud Studio avec recadrage serré (`crop_to_subject = True`).
 
 
 

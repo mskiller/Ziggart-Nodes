@@ -196,7 +196,7 @@ class V112ApiAuthAndRoutesTests(unittest.TestCase):
             cap = json.loads(cap_resp.text)
             self.assertEqual(cap["version"], vlm_routes._get_package_version())
             self.assertNotEqual(cap["version"], "1.12.0")
-            self.assertEqual(cap["node_count"], 74)
+            self.assertEqual(cap["node_count"], 76)
             self.assertIn("Ziggart/Detector", cap["nodes_by_category"])
             self.assertIn("Ziggart/Vector", cap["nodes_by_category"])
 

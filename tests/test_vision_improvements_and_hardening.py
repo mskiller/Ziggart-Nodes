@@ -361,16 +361,16 @@ class VisionImprovementsAndHardeningTests(unittest.TestCase):
             three_d_nodes._next_output_path("../../escape", "glb")
 
     # ------------------------------------------------------------------
-    # Merged __init__.py & Full 75-Node / 24-Workflow Integrity
+    # Merged __init__.py & Full 76-Node / 25-Workflow Integrity
     # ------------------------------------------------------------------
 
     def test_merged_init_and_all_workflows_schema_valid(self):
-        self.assertEqual(len(pkg.NODE_CLASS_MAPPINGS), 75)
+        self.assertEqual(len(pkg.NODE_CLASS_MAPPINGS), 76)
         self.assertEqual(set(pkg.NODE_CLASS_MAPPINGS.keys()), set(pkg.NODE_DISPLAY_NAME_MAPPINGS.keys()))
 
         wf_dir = ROOT / "example_workflows"
         wf_files = sorted(wf_dir.glob("*.json"))
-        self.assertEqual(len(wf_files), 24)
+        self.assertEqual(len(wf_files), 25)
 
         seen_types = set()
         widget_types = {"INT", "FLOAT", "STRING", "BOOLEAN"}
