@@ -45,12 +45,15 @@ except Exception:
 
 from .embedded_model import (
     MODEL_MANAGER,
+    VALID_REASONING_EFFORTS,
     EmbeddedLlamaError,
     ModelConfig,
     _validate_openai_base_url,
     build_json_schema_response_format,
     find_llama_server_binary,
+    read_gguf_metadata,
     strip_thinking_tags,
+    validate_override_tensors,
 )
 from .ziggart.api.vlm_routes import register_ziggart_api_routes
 from .ziggart.core.http_auth import require_local_or_token
@@ -76,6 +79,108 @@ def _register_model_folder() -> None:
 _register_model_folder()
 
 
+_SPLIT_GGUF_RE = re.compile(
+    r"^(?P<prefix>.+)-(?P<part>\d{5})-of-(?P<total>\d{5})\.gguf$",
+    re.IGNORECASE,
+)
+
+
+def _is_secondary_split_shard(name: str) -> bool:
+    """Return True if `name` is shard 00002+ of a split GGUF set (e.g. -00002-of-00002.gguf)."""
+    match = _SPLIT_GGUF_RE.match(Path(name).name)
+    if not match:
+        return False
+    return int(match.group("part")) > 1 and int(match.group("total")) > 1
+
+
+def _split_gguf_siblings(model_path: str) -> tuple[str, list[str]]:
+    """
+    Given a GGUF path, normalize any secondary shard (`-00002-of-0000N.gguf`) to shard 1
+    and return `(shard_1_path, missing_sibling_names)`.
+    Checks both filename pattern (`-00001-of-0000N.gguf`) and GGUF header `split.count`.
+    """
+    path = Path(model_path)
+    out_path = model_path
+    match = _SPLIT_GGUF_RE.match(path.name)
+    total_from_name = 0
+    prefix = ""
+    if match:
+        part = int(match.group("part"))
+        total_from_name = int(match.group("total"))
+        prefix = match.group("prefix")
+        if part > 1 and total_from_name > 1:
+            shard1 = path.with_name(f"{prefix}-00001-of-{total_from_name:05d}.gguf")
+            if not shard1.is_file():
+                raise ValueError(
+                    f"Selected split GGUF shard '{path.name}' (part {part} of {total_from_name}), "
+                    f"but shard 1 '{shard1.name}' is missing in '{path.parent}'. "
+                    "Download all split parts into the same folder and select shard 1."
+                )
+            logging.info(
+                "[Ziggart VLM] Normalized split GGUF shard '%s' -> '%s'.",
+                path.name,
+                shard1.name,
+            )
+            path = shard1
+            out_path = str(shard1)
+
+    meta = read_gguf_metadata(out_path)
+    split_count_meta = int(meta.get("split.count") or 0)
+    expected_total = max(total_from_name, split_count_meta)
+    missing: list[str] = []
+    if expected_total > 1 and match:
+        for idx in range(2, expected_total + 1):
+            sib = path.with_name(f"{prefix}-{idx:05d}-of-{expected_total:05d}.gguf")
+            if not sib.is_file():
+                missing.append(sib.name)
+    return out_path, missing
+
+
+def _resolve_extra_shards(raw: str) -> tuple[str, ...]:
+    """
+    Parse comma- or newline-separated extra shard paths (e.g. Qwen4 engram `.gguf_file`
+    or shards stored on another drive). Validates each file exists and ends with
+    `.gguf` or `.gguf_file`.
+    """
+    text = (raw or "").strip()
+    if not text:
+        return ()
+    resolved: list[str] = []
+    for part in re.split(r"[\r\n,]+", text):
+        cleaned = part.strip().strip('"').strip("'")
+        if not cleaned:
+            continue
+        path = Path(os.path.expandvars(os.path.expanduser(cleaned))).resolve()
+        if not path.is_file():
+            raise ValueError(f"extra_shards entry does not exist or is not a file: {path}")
+        if path.suffix.lower() not in (".gguf", ".gguf_file"):
+            raise ValueError(
+                f"extra_shards entry must be a .gguf or .gguf_file file: {path}"
+            )
+        resolved.append(str(path))
+    return tuple(resolved)
+
+
+def _normalize_and_validate_split_gguf(
+    model_path: str,
+    extra_shards: tuple[str, ...] = (),
+) -> str:
+    """
+    Normalize secondary split shards to shard 1 and verify all sibling shards exist
+    (unless `extra_shards` is explicitly supplied, e.g. for llama.cpp `--ple` engram swaps).
+    """
+    normalized_path, missing = _split_gguf_siblings(model_path)
+    if missing and not extra_shards:
+        missing_str = ", ".join(missing)
+        raise ValueError(
+            f"Split GGUF '{Path(normalized_path).name}' is missing sibling shard(s) in "
+            f"'{Path(normalized_path).parent}': {missing_str}. "
+            "Download all split parts into the same folder, or provide a replacement "
+            "engram/shard file via extra_shards (llama.cpp --shard / --ple)."
+        )
+    return normalized_path
+
+
 def _gguf_files() -> tuple[list[str], list[str]]:
     if folder_paths is None:
         return [NO_MODEL], [NO_MMPROJ]
@@ -89,7 +194,11 @@ def _gguf_files() -> tuple[list[str], list[str]]:
         for name in names
         if any(tag in Path(name).name.lower() for tag in ("mmproj", "projector"))
     ]
-    models = [name for name in names if name not in projectors]
+    models = [
+        name
+        for name in names
+        if name not in projectors and not _is_secondary_split_shard(name)
+    ]
     return models or [NO_MODEL], projectors or [NO_MMPROJ]
 
 
@@ -313,6 +422,7 @@ class VisionChatSession:
     repeat_penalty: float | None = None
     presence_penalty: float | None = None
     state_rev: int = 0
+    reasoning_effort: str = "auto"
 
 
 def _resolve_vlm_node_config(
@@ -337,12 +447,21 @@ def _resolve_vlm_node_config(
     auto_download_llama_server: bool = False,
     image_min_tokens: int = -1,
     verbose_cli: bool = False,
+    extra_shards: str = "",
+    n_cpu_moe: int = 0,
+    override_tensors: str = "",
+    speculative_mtp: bool = False,
 ) -> ModelConfig:
     if isinstance(vlm_config, ModelConfig):
         if verbose_cli and not getattr(vlm_config, "verbose_cli", False):
             return replace(vlm_config, verbose_cli=True)
         return vlm_config
+    parsed_shards = _resolve_extra_shards(extra_shards)
+    ot_clean = (override_tensors or "").strip()
+    if ot_clean:
+        validate_override_tensors(ot_clean)
     model_path = _resolve_gguf(model, model_path_override, "model GGUF")
+    model_path = _normalize_and_validate_split_gguf(model_path, parsed_shards)
     projector_path = _resolve_gguf(
         mmproj,
         mmproj_path_override,
@@ -351,7 +470,15 @@ def _resolve_vlm_node_config(
     )
     eff_backend = (backend or "").strip()
     if not eff_backend:
-        eff_backend = "auto" if find_llama_server_binary(llama_server_path) else "in_process_gguf"
+        if parsed_shards:
+            eff_backend = "llama_server"
+        else:
+            eff_backend = "auto" if find_llama_server_binary(llama_server_path) else "in_process_gguf"
+    elif parsed_shards and eff_backend == "in_process_gguf":
+        raise ValueError(
+            "extra_shards (--shard / --ple) is only supported by 'auto' or 'llama_server' backend, "
+            "not 'in_process_gguf'."
+        )
     return ModelConfig(
         model_path=model_path,
         mmproj_path=projector_path,
@@ -369,6 +496,10 @@ def _resolve_vlm_node_config(
         auto_download_llama_server=bool(auto_download_llama_server),
         image_min_tokens=int(image_min_tokens),
         verbose_cli=bool(verbose_cli),
+        extra_shards=parsed_shards,
+        n_cpu_moe=max(0, int(n_cpu_moe)),
+        override_tensors=ot_clean,
+        speculative_mtp=bool(speculative_mtp),
     )
 
 
@@ -593,6 +724,44 @@ class GGUFVisionPrompt:
                         "tooltip": "Optional JSON Schema to enforce structured JSON output (forces enable_thinking=False).",
                     },
                 ),
+                "reasoning_effort": (
+                    list(VALID_REASONING_EFFORTS),
+                    {
+                        "default": "auto",
+                        "tooltip": "Optional reasoning effort level for models like Qwen4 (auto = follow enable_thinking; xhigh/high/low/off).",
+                    },
+                ),
+                "extra_shards": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "multiline": True,
+                        "tooltip": "Optional comma- or newline-separated absolute paths to extra GGUF shards or engram tables (.gguf / .gguf_file) passed to llama-server via --shard / --ple.",
+                    },
+                ),
+                "n_cpu_moe": (
+                    "INT",
+                    {
+                        "default": 0,
+                        "min": 0,
+                        "max": 256,
+                        "tooltip": "Keep MoE expert weights of the first N layers in system RAM (--n-cpu-moe) to fit large MoE models like Qwen4-35B-A3B in 16-24 GB VRAM. 0 = disabled.",
+                    },
+                ),
+                "override_tensors": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "tooltip": "Optional llama-server -ot tensor buffer overrides (comma-separated pattern=buft, e.g. per_layer_token_embd=CPU).",
+                    },
+                ),
+                "speculative_mtp": (
+                    "BOOLEAN",
+                    {
+                        "default": False,
+                        "tooltip": "Enable built-in MTP speculative decoding (--spec-type draft-mtp --spec-draft-n-max 2) for ~1.5x faster generation on Qwen4.",
+                    },
+                ),
             },
             "hidden": {
                 "prompt_id": "PROMPT_ID",
@@ -642,6 +811,11 @@ class GGUFVisionPrompt:
         prompt_bundle=None,
         verbose_cli=False,
         json_schema="",
+        reasoning_effort="auto",
+        extra_shards="",
+        n_cpu_moe=0,
+        override_tensors="",
+        speculative_mtp=False,
         prompt_id="",
     ):
         if isinstance(prompt_bundle, dict):
@@ -651,6 +825,8 @@ class GGUFVisionPrompt:
                 prompt = str(prompt_bundle["user_prompt"])
             if "enable_thinking" in prompt_bundle:
                 enable_thinking = bool(prompt_bundle["enable_thinking"])
+            if "reasoning_effort" in prompt_bundle:
+                reasoning_effort = str(prompt_bundle["reasoning_effort"] or "auto")
             if "temperature" in prompt_bundle:
                 temperature = float(prompt_bundle["temperature"])
             if "top_p" in prompt_bundle:
@@ -685,6 +861,11 @@ class GGUFVisionPrompt:
 
         response_format: dict[str, Any] | None = None
         eff_enable_thinking = bool(enable_thinking)
+        eff_reasoning_effort = str(reasoning_effort or "auto").strip().lower()
+        if eff_reasoning_effort not in VALID_REASONING_EFFORTS:
+            eff_reasoning_effort = "auto"
+        if eff_reasoning_effort == "off":
+            eff_enable_thinking = False
         widget_schema = str(json_schema or "").strip()
         raw_schema: Any = (
             widget_schema
@@ -719,6 +900,8 @@ class GGUFVisionPrompt:
                     flush=True,
                 )
                 eff_enable_thinking = False
+            if eff_reasoning_effort != "auto":
+                eff_reasoning_effort = "off"
 
         config = _resolve_vlm_node_config(
             model=model,
@@ -733,6 +916,10 @@ class GGUFVisionPrompt:
             vlm_config=vlm_config,
             allow_empty_mmproj=True,
             verbose_cli=bool(verbose_cli),
+            extra_shards=extra_shards,
+            n_cpu_moe=int(n_cpu_moe),
+            override_tensors=override_tensors,
+            speculative_mtp=bool(speculative_mtp),
         )
         is_text_only = (image is None) or (
             not config.mmproj_path
@@ -842,19 +1029,21 @@ class GGUFVisionPrompt:
                 return content
 
             def infer(messages, item_seed: int, *, use_response_format: bool = True):
-                return MODEL_MANAGER.chat(
-                    messages,
-                    max_tokens=int(max_tokens),
-                    temperature=float(temperature),
-                    top_p=eff_top_p,
-                    top_k=eff_top_k,
-                    seed=item_seed,
-                    enable_thinking=eff_enable_thinking,
-                    response_format=response_format if use_response_format else None,
-                    min_p=eff_min_p,
-                    repeat_penalty=eff_repeat_penalty,
-                    presence_penalty=eff_presence_penalty,
-                )
+                chat_kwargs: dict[str, Any] = {
+                    "max_tokens": int(max_tokens),
+                    "temperature": float(temperature),
+                    "top_p": eff_top_p,
+                    "top_k": eff_top_k,
+                    "seed": item_seed,
+                    "enable_thinking": eff_enable_thinking,
+                    "response_format": response_format if use_response_format else None,
+                    "min_p": eff_min_p,
+                    "repeat_penalty": eff_repeat_penalty,
+                    "presence_penalty": eff_presence_penalty,
+                }
+                if eff_reasoning_effort != "auto":
+                    chat_kwargs["reasoning_effort"] = eff_reasoning_effort
+                return MODEL_MANAGER.chat(messages, **chat_kwargs)
 
             first_visual_parts: list[dict[str, Any]] = []
             first_messages: list[dict[str, Any]] = []
@@ -947,6 +1136,7 @@ class GGUFVisionPrompt:
                 min_p=eff_min_p,
                 repeat_penalty=eff_repeat_penalty,
                 presence_penalty=eff_presence_penalty,
+                reasoning_effort=eff_reasoning_effort,
             )
             try:
                 mgr_stats = getattr(MODEL_MANAGER, "last_stats", None)
@@ -1075,6 +1265,37 @@ class ZiggartGGUFVLMLoader:
                         "tooltip": "Idle/startup timeout in seconds for managed llama-server requests (per-token idle timeout when streaming).",
                     },
                 ),
+                "extra_shards": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "multiline": True,
+                        "tooltip": "Optional comma- or newline-separated absolute paths to extra GGUF shards or engram tables (.gguf / .gguf_file) passed to llama-server via --shard / --ple.",
+                    },
+                ),
+                "n_cpu_moe": (
+                    "INT",
+                    {
+                        "default": 0,
+                        "min": 0,
+                        "max": 256,
+                        "tooltip": "Keep MoE expert weights of the first N layers in system RAM (--n-cpu-moe) to fit large MoE models like Qwen4-35B-A3B in 16-24 GB VRAM. 0 = disabled.",
+                    },
+                ),
+                "override_tensors": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "tooltip": "Optional llama-server -ot tensor buffer overrides (comma-separated pattern=buft, e.g. per_layer_token_embd=CPU).",
+                    },
+                ),
+                "speculative_mtp": (
+                    "BOOLEAN",
+                    {
+                        "default": False,
+                        "tooltip": "Enable built-in MTP speculative decoding (--spec-type draft-mtp --spec-draft-n-max 2) for ~1.5x faster generation on Qwen4.",
+                    },
+                ),
             },
         }
 
@@ -1099,8 +1320,23 @@ class ZiggartGGUFVLMLoader:
         image_min_tokens: int = -1,
         verbose_cli: bool = False,
         request_timeout: float = 300.0,
+        extra_shards: str = "",
+        n_cpu_moe: int = 0,
+        override_tensors: str = "",
+        speculative_mtp: bool = False,
     ) -> tuple[ModelConfig]:
+        parsed_shards = _resolve_extra_shards(extra_shards)
+        ot_clean = (override_tensors or "").strip()
+        if ot_clean:
+            validate_override_tensors(ot_clean)
+        eff_backend = str(backend or "auto")
+        if parsed_shards and eff_backend == "in_process_gguf":
+            raise ValueError(
+                "extra_shards (--shard / --ple) is only supported by 'auto' or 'llama_server' backend, "
+                "not 'in_process_gguf'."
+            )
         model_path = _resolve_gguf(model, model_path_override, "model GGUF")
+        model_path = _normalize_and_validate_split_gguf(model_path, parsed_shards)
         projector_path = _resolve_gguf(
             mmproj, mmproj_path_override, "mmproj GGUF", allow_empty=True
         )
@@ -1117,12 +1353,16 @@ class ZiggartGGUFVLMLoader:
                 prefix_cache_mb=int(prefix_cache_mb),
                 kv_cache_type=str(kv_cache_type or "f16"),
                 n_batch=int(n_batch),
-                backend=str(backend or "auto"),
+                backend=eff_backend,
                 llama_server_path=(llama_server_path or "").strip(),
                 auto_download_llama_server=bool(auto_download_llama_server),
                 image_min_tokens=int(image_min_tokens),
                 verbose_cli=bool(verbose_cli),
                 request_timeout=float(request_timeout),
+                extra_shards=parsed_shards,
+                n_cpu_moe=max(0, int(n_cpu_moe)),
+                override_tensors=ot_clean,
+                speculative_mtp=bool(speculative_mtp),
             ),
         )
 

@@ -23,6 +23,7 @@ except Exception:  # pragma: no cover
 
 
 DETAIL_LEVELS: tuple[str, ...] = ("medium", "short", "detailed")
+REASONING_EFFORT_LEVELS: tuple[str, ...] = ("auto", "xhigh", "high", "low", "off")
 
 DETAIL_LEVEL_GUIDANCE: dict[str, str] = {
     "short": (
@@ -202,6 +203,56 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
             "user": (
                 "Use internal reasoning to lock every subject attribute, spatial anchor, and optical cue, "
                 "then emit ONLY the single final Krea 2 prompt paragraph. " + _KREA2_USER_FLOW
+            ),
+            "sampling": {
+                "temperature": 1.0,
+                "top_p": 0.95,
+                "top_k": 20,
+                "min_p": 0.0,
+                "repeat_penalty": 1.0,
+                "presence_penalty": 0.0,
+                "max_tokens": 4096,
+                "context_size": 16384,
+            },
+        },
+    },
+    "Qwen4-35B-A3B": {
+        "family": "Qwen 4",
+        "supports_native_thinking": True,
+        "notes": "Native multimodal Qwen 4 MoE (35B / 3B active + engram); supports reasoning_effort (xhigh/high/low/off).",
+        "non_thinking": {
+            "system": (
+                "You are an elite Krea 2 visual prompt architect writing for the Qwen3-VL-4B text encoder. "
+                "Deliver crisp attribute binding, concrete tactile material vocabulary, physical contact "
+                "anchors, and natural optical framing. " + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": (
+                "Convert this image into a direct, attribute-locked Krea 2 generation prompt with exact "
+                "surface textures, lighting geometry, and spatial grounding. " + _KREA2_USER_FLOW
+            ),
+            "sampling": {
+                "temperature": 0.7,
+                "top_p": 0.8,
+                "top_k": 20,
+                "min_p": 0.0,
+                "repeat_penalty": 1.0,
+                "presence_penalty": 1.5,
+                "max_tokens": 768,
+                "context_size": 8192,
+            },
+        },
+        "thinking": {
+            "system": (
+                "You are an elite Krea 2 visual prompt architect writing for the Qwen3-VL-4B text encoder. "
+                "Keep your internal reasoning concise and focused: verify subject identity and attribute "
+                "ownership, tactile surface materials, foreground-to-background contact anchors, lighting "
+                "direction, camera optics, exact quoted typography, and positive-only compression under "
+                "512 tokens. After thinking, " + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": (
+                "Run a concise internal visual audit for attribute ownership, spatial anchors, optics, "
+                "and literal text, then emit ONLY the single final Krea 2 prompt paragraph. "
+                + _KREA2_USER_FLOW
             ),
             "sampling": {
                 "temperature": 1.0,
@@ -1072,7 +1123,7 @@ class ZiggartGGUFVisionPromptTemplates:
     DESCRIPTION = (
         "Provides prebuilt, editable System Prompt, User Prompt, and official recommended sampling settings "
         "(temperature, top_p, top_k, min_p, repeat_penalty, presence_penalty, max_tokens, context_size) "
-        "for 19 popular GGUF VLMs optimized for Krea 2 (Qwen3-VL-4B CLIP). Includes a 1-wire prompt_bundle "
+        "for 20 popular GGUF VLMs optimized for Krea 2 (Qwen3-VL-4B CLIP). Includes a 1-wire prompt_bundle "
         "pipe alongside individual outputs."
     )
     CATEGORY = "Ziggart/LLM"
@@ -1117,7 +1168,7 @@ class ZiggartGGUFVisionPromptTemplates:
         "Recommended presence_penalty (-1.0 = backend default; 0.0 = disabled).",
         "Recommended max_tokens (larger in thinking mode to avoid mid-thought truncation).",
         "Recommended context_size for the selected VLM & thinking mode.",
-        "Single-wire bundle carrying prompts, enable_thinking, sampling, penalties, max_tokens, and context_size into GGUF Vision Prompt.",
+        "Single-wire bundle carrying prompts, enable_thinking, reasoning_effort, sampling, penalties, max_tokens, and context_size into GGUF Vision Prompt.",
     )
 
     @classmethod
@@ -1252,6 +1303,13 @@ class ZiggartGGUFVisionPromptTemplates:
                         "tooltip": "Optional extra focus or style instructions appended to user_prompt without overwriting the editable template.",
                     },
                 ),
+                "reasoning_effort": (
+                    list(REASONING_EFFORT_LEVELS),
+                    {
+                        "default": "auto",
+                        "tooltip": "Optional reasoning effort level passed in prompt_bundle for models like Qwen4 (auto = follow thinking_mode; xhigh/high/low/off).",
+                    },
+                ),
             },
         }
 
@@ -1271,6 +1329,7 @@ class ZiggartGGUFVisionPromptTemplates:
         max_tokens: int | None = None,
         context_size: int | None = None,
         extra_instructions: str = "",
+        reasoning_effort: str = "auto",
     ) -> tuple[
         str,
         str,
@@ -1330,6 +1389,12 @@ class ZiggartGGUFVisionPromptTemplates:
             out_max_tokens = int(sampling["max_tokens"] if max_tokens is None else max_tokens)
             out_context_size = int(sampling["context_size"] if context_size is None else context_size)
 
+        eff_reasoning_effort = str(reasoning_effort or "auto").strip().lower()
+        if eff_reasoning_effort not in REASONING_EFFORT_LEVELS:
+            eff_reasoning_effort = "auto"
+        if eff_reasoning_effort == "off":
+            eff_thinking = False
+
         prompt_bundle: dict[str, Any] = {
             "model_preset": model_preset,
             "thinking_mode": bool(thinking_mode),
@@ -1337,6 +1402,7 @@ class ZiggartGGUFVisionPromptTemplates:
             "system_prompt": out_sys,
             "user_prompt": out_user,
             "enable_thinking": eff_thinking,
+            "reasoning_effort": eff_reasoning_effort,
             "temperature": out_temp,
             "top_p": out_top_p,
             "top_k": out_top_k,

@@ -648,7 +648,21 @@ class NodeExecutionTests(unittest.TestCase):
         self.assertLess(opt_keys.index("verbosity"), opt_keys.index("min_p"))
         self.assertEqual(
             opt_keys[opt_keys.index("caption_preset") :],
-            ["caption_preset", "verbosity", "min_p", "repeat_penalty", "presence_penalty", "prompt_bundle", "verbose_cli", "json_schema"],
+            [
+                "caption_preset",
+                "verbosity",
+                "min_p",
+                "repeat_penalty",
+                "presence_penalty",
+                "prompt_bundle",
+                "verbose_cli",
+                "json_schema",
+                "reasoning_effort",
+                "extra_shards",
+                "n_cpu_moe",
+                "override_tensors",
+                "speculative_mtp",
+            ],
         )
 
         class FakeManager:
@@ -713,7 +727,18 @@ class NodeExecutionTests(unittest.TestCase):
 
     def test_verbose_cli_widget_defaults_and_config_compatibility(self):
         gguf_opt = nodes.GGUFVisionPrompt.INPUT_TYPES()["optional"]
-        self.assertEqual(list(gguf_opt.keys())[-2:], ["verbose_cli", "json_schema"])
+        self.assertEqual(
+            list(gguf_opt.keys())[-7:],
+            [
+                "verbose_cli",
+                "json_schema",
+                "reasoning_effort",
+                "extra_shards",
+                "n_cpu_moe",
+                "override_tensors",
+                "speculative_mtp",
+            ],
+        )
         self.assertEqual(gguf_opt["verbose_cli"][0], "BOOLEAN")
         self.assertFalse(gguf_opt["verbose_cli"][1]["default"])
         self.assertEqual(gguf_opt["json_schema"][0], "STRING")
@@ -725,7 +750,17 @@ class NodeExecutionTests(unittest.TestCase):
         self.assertFalse(oai_opt["verbose_cli"][1]["default"])
 
         loader_opt = nodes.ZiggartGGUFVLMLoader.INPUT_TYPES()["optional"]
-        self.assertEqual(list(loader_opt.keys())[-2:], ["verbose_cli", "request_timeout"])
+        self.assertEqual(
+            list(loader_opt.keys())[-6:],
+            [
+                "verbose_cli",
+                "request_timeout",
+                "extra_shards",
+                "n_cpu_moe",
+                "override_tensors",
+                "speculative_mtp",
+            ],
+        )
         self.assertEqual(loader_opt["verbose_cli"][0], "BOOLEAN")
         self.assertFalse(loader_opt["verbose_cli"][1]["default"])
         self.assertEqual(loader_opt["request_timeout"][0], "FLOAT")

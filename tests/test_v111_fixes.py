@@ -378,7 +378,18 @@ class V111EmbeddedModelFixesTests(unittest.TestCase):
 class V111NodesAndSecurityFixesTests(unittest.TestCase):
     def test_gguf_vision_prompt_bundle_json_schema_validation_and_thinking_override(self):
         opt = nodes.GGUFVisionPrompt.INPUT_TYPES()["optional"]
-        self.assertEqual(list(opt.keys())[-2:], ["verbose_cli", "json_schema"])
+        self.assertEqual(
+            list(opt.keys())[-7:],
+            [
+                "verbose_cli",
+                "json_schema",
+                "reasoning_effort",
+                "extra_shards",
+                "n_cpu_moe",
+                "override_tensors",
+                "speculative_mtp",
+            ],
+        )
 
         api_cfg = embedded_model.ModelConfig(
             backend="openai_compatible",

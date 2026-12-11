@@ -179,7 +179,11 @@
         true,
         -1,
         false,
-        300.0
+        300.0,
+        "",
+        0,
+        "",
+        false
       ],
       "widgets_values_named": {
         "model": "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",
@@ -303,7 +307,12 @@
         -1.0,
         -1.0,
         false,
-        ""
+        "",
+        "auto",
+        "",
+        0,
+        "",
+        false
       ],
       "widgets_values_named": {
         "model": "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",
@@ -537,7 +546,12 @@
         -1.0,
         -1.0,
         false,
-        ""
+        "",
+        "auto",
+        "",
+        0,
+        "",
+        false
       ],
       "widgets_values_named": {
         "model": "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",

@@ -31,6 +31,7 @@ EXPECTED_MODELS = [
     "Qwen3.5-9B",
     "Qwen3.5-27B",
     "Qwen3.8-27B",
+    "Qwen4-35B-A3B",
     "Qwen3-VL (8B / 32B)",
     "Ornith-1.5-9B",
     "Gemma-4-E4B",
@@ -52,7 +53,7 @@ EXPECTED_MODELS = [
 
 class VLMPromptTemplatesTests(unittest.TestCase):
     def test_all_expected_models_present_in_catalog_and_input_types(self):
-        self.assertEqual(len(EXPECTED_MODELS), 19)
+        self.assertEqual(len(EXPECTED_MODELS), 20)
         catalog_keys = list(vlm_prompt_templates.VLM_PROMPT_TEMPLATES.keys())
         self.assertEqual(catalog_keys, EXPECTED_MODELS)
 

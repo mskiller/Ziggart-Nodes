@@ -20,7 +20,7 @@
       "mode": 0,
       "inputs": [],
       "outputs": [],
-      "title": "Guide \u2014 Workflow 17 : Interactive Vision Prompt Review & Multi-Turn Chat Gate",
+      "title": "Guide — Workflow 17 : Interactive Vision Prompt Review & Multi-Turn Chat Gate",
       "properties": {
         "Node name for S&R": "Note"
       },
@@ -118,7 +118,11 @@
         true,
         -1,
         false,
-        300.0
+        300.0,
+        "",
+        0,
+        "",
+        false
       ]
     },
     {
@@ -218,7 +222,12 @@
         -1.0,
         -1.0,
         false,
-        ""
+        "",
+        "auto",
+        "",
+        0,
+        "",
+        false
       ]
     },
     {

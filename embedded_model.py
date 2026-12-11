@@ -95,6 +95,8 @@ def read_gguf_metadata(path: str) -> dict[str, Any]:
         "clip.has_vision_encoder",
         "clip.has_audio_encoder",
         "tokenizer.chat_template",
+        "split.no",
+        "split.count",
     }
 
     try:
@@ -118,10 +120,22 @@ def read_gguf_metadata(path: str) -> dict[str, Any]:
                         return None
                     if vtype == 7:
                         return bool(raw[0])
+                    if vtype == 0:
+                        return struct.unpack("<B", raw)[0]
+                    if vtype == 1:
+                        return struct.unpack("<b", raw)[0]
+                    if vtype == 2:
+                        return struct.unpack("<H", raw)[0]
+                    if vtype == 3:
+                        return struct.unpack("<h", raw)[0]
                     if vtype == 4:
                         return struct.unpack("<I", raw)[0]
                     if vtype == 5:
                         return struct.unpack("<i", raw)[0]
+                    if vtype == 10:
+                        return struct.unpack("<Q", raw)[0]
+                    if vtype == 11:
+                        return struct.unpack("<q", raw)[0]
                     return None
                 if vtype == 8:
                     n = struct.unpack("<Q", f.read(8))[0]
@@ -294,6 +308,52 @@ def _urlopen_validated(req: urllib.request.Request, *, timeout: float) -> Any:
     return urllib.request.urlopen(req, timeout=timeout)
 
 
+VALID_REASONING_EFFORTS: tuple[str, ...] = ("auto", "xhigh", "high", "low", "off")
+_OVERRIDE_TENSOR_ENTRY_RE = re.compile(r"^(?!-)[\w.\-|*+?()\[\]\\]+=[\w]+$")
+
+
+def validate_override_tensors(raw: str) -> list[str]:
+    """
+    Parse and validate comma/newline-separated llama-server `-ot` tensor override rules
+    (e.g. `per_layer_token_embd=CPU`). Raises ValueError on malformed entries.
+    """
+    text = (raw or "").strip()
+    if not text:
+        return []
+    entries: list[str] = []
+    for part in re.split(r"[\r\n,]+", text):
+        item = part.strip()
+        if not item:
+            continue
+        if not _OVERRIDE_TENSOR_ENTRY_RE.match(item):
+            raise ValueError(
+                f"Invalid override_tensors entry {item!r}. Expected 'pattern=BUFFER_TYPE' "
+                "(e.g. 'per_layer_token_embd=CPU')."
+            )
+        entries.append(item)
+    return entries
+
+
+def _build_chat_template_kwargs(
+    enable_thinking: bool,
+    reasoning_effort: str = "auto",
+) -> dict[str, Any]:
+    """
+    Build llama-server `chat_template_kwargs` without conflicting `enable_thinking` /
+    `reasoning_effort` combinations (Qwen4's Jinja template raises on conflicts).
+    """
+    effort = (reasoning_effort or "auto").strip().lower()
+    if effort not in VALID_REASONING_EFFORTS:
+        effort = "auto"
+    if not enable_thinking or effort == "off":
+        if effort == "auto":
+            return {"enable_thinking": False}
+        return {"enable_thinking": False, "reasoning_effort": "off"}
+    if effort == "auto":
+        return {"enable_thinking": True}
+    return {"enable_thinking": True, "reasoning_effort": effort}
+
+
 @dataclass(frozen=True)
 class ModelConfig:
     model_path: str = ""
@@ -316,6 +376,10 @@ class ModelConfig:
     auto_download_llama_server: bool = False
     image_min_tokens: int = -1
     verbose_cli: bool = False
+    extra_shards: tuple[str, ...] = ()
+    n_cpu_moe: int = 0
+    override_tensors: str = ""
+    speculative_mtp: bool = False
 
     @property
     def uses_local_vram(self) -> bool:
@@ -967,9 +1031,14 @@ def download_official_llama_server(
     return final_exe
 
 
+_SERVER_PREFERRED_ARCHS: frozenset[str] = frozenset({"qwen4exp", "qwen4", "qwen4moe"})
+
 _ARCH_HANDLER_PRIORITY: dict[str, tuple[str, ...]] = {
     "gemma4": ("Gemma4ChatHandler", "GenericMTMDChatHandler", "MTMDChatHandler"),
     "gemma3": ("Gemma3ChatHandler", "GenericMTMDChatHandler", "MTMDChatHandler"),
+    "qwen4exp": ("GenericMTMDChatHandler", "MTMDChatHandler"),
+    "qwen4": ("GenericMTMDChatHandler", "MTMDChatHandler"),
+    "qwen4moe": ("GenericMTMDChatHandler", "MTMDChatHandler"),
     "qwen35": ("Qwen35ChatHandler", "GenericMTMDChatHandler", "MTMDChatHandler"),
     "qwen3_5": ("Qwen35ChatHandler", "GenericMTMDChatHandler", "MTMDChatHandler"),
     "qwen35moe": ("Qwen35ChatHandler", "GenericMTMDChatHandler", "MTMDChatHandler"),
@@ -1352,6 +1421,13 @@ class EmbeddedModelManager:
             and _norm_path_for_compare(getattr(cur, "llama_server_path", ""))
             == _norm_path_for_compare(getattr(config, "llama_server_path", ""))
             and int(getattr(cur, "image_min_tokens", -1)) == int(getattr(config, "image_min_tokens", -1))
+            and tuple(_norm_path_for_compare(p) for p in (getattr(cur, "extra_shards", ()) or ()))
+            == tuple(_norm_path_for_compare(p) for p in (getattr(config, "extra_shards", ()) or ()))
+            and int(getattr(cur, "n_cpu_moe", 0)) == int(getattr(config, "n_cpu_moe", 0))
+            and (getattr(cur, "override_tensors", "") or "").strip()
+            == (getattr(config, "override_tensors", "") or "").strip()
+            and bool(getattr(cur, "speculative_mtp", False))
+            == bool(getattr(config, "speculative_mtp", False))
         )
 
     def _start_llama_server(self, config: ModelConfig, arch: str) -> None:
@@ -1412,6 +1488,28 @@ class EmbeddedModelManager:
         img_min = int(getattr(config, "image_min_tokens", -1))
         if img_min > 0:
             cmd.extend(["--image-min-tokens", str(img_min)])
+
+        extra_shards = tuple(
+            str(p).strip() for p in (getattr(config, "extra_shards", ()) or ()) if str(p).strip()
+        )
+        if extra_shards:
+            cmd.extend(["--shard", ",".join(extra_shards)])
+
+        n_cpu_moe = int(getattr(config, "n_cpu_moe", 0))
+        if n_cpu_moe > 0:
+            cmd.extend(["--n-cpu-moe", str(n_cpu_moe)])
+
+        override_tensors_raw = str(getattr(config, "override_tensors", "") or "").strip()
+        if override_tensors_raw:
+            try:
+                ot_entries = validate_override_tensors(override_tensors_raw)
+            except ValueError as exc:
+                raise EmbeddedLlamaError(str(exc)) from exc
+            if ot_entries:
+                cmd.extend(["-ot", ",".join(ot_entries)])
+
+        if bool(getattr(config, "speculative_mtp", False)):
+            cmd.extend(["--spec-type", "draft-mtp", "--spec-draft-n-max", "2"])
 
         popen_kwargs: dict[str, Any] = {
             "stdout": subprocess.DEVNULL,
@@ -1574,7 +1672,43 @@ class EmbeddedModelManager:
                 self._start_llama_server(config, arch)
                 return
 
+            extra_shards = tuple(
+                str(p).strip() for p in (getattr(config, "extra_shards", ()) or ()) if str(p).strip()
+            )
+            if extra_shards:
+                if backend == "in_process_gguf":
+                    raise EmbeddedLlamaError(
+                        "extra_shards (--shard / --ple) is only supported by the 'llama_server' "
+                        "or 'auto' backend, not 'in_process_gguf'."
+                    )
+                self._vlm_log(
+                    f"extra_shards configured ({len(extra_shards)} file(s)); routing to managed llama-server..."
+                )
+                self._start_llama_server(config, arch)
+                return
+
             has_mmproj = bool((config.mmproj_path or "").strip())
+            if (
+                backend == "auto"
+                and arch in _SERVER_PREFERRED_ARCHS
+                and (
+                    find_llama_server_binary(getattr(config, "llama_server_path", ""))
+                    or getattr(config, "auto_download_llama_server", False)
+                )
+            ):
+                self._vlm_log(
+                    f"Architecture '{arch}' with backend='auto'; routing directly to managed llama-server..."
+                )
+                try:
+                    self._start_llama_server(config, arch)
+                    return
+                except Exception as srv_exc:
+                    self._stop_server_process()
+                    self._vlm_log(
+                        f"Managed llama-server start failed for arch='{arch}' ({srv_exc}); "
+                        "falling back to in_process_gguf..."
+                    )
+
             if (
                 backend == "auto"
                 and not has_mmproj
@@ -1891,6 +2025,7 @@ class EmbeddedModelManager:
         min_p: float | None = None,
         repeat_penalty: float | None = None,
         presence_penalty: float | None = None,
+        reasoning_effort: str = "auto",
     ) -> str:
         with self._lock:
             cfg = self._config
@@ -1942,12 +2077,14 @@ class EmbeddedModelManager:
 
         payload_variants: list[dict[str, Any]] = []
         if is_managed_server:
+            think_kwargs = _build_chat_template_kwargs(enable_thinking, reasoning_effort)
             with_think = dict(extended_payload)
-            with_think["chat_template_kwargs"] = {"enable_thinking": bool(enable_thinking)}
+            with_think["chat_template_kwargs"] = dict(think_kwargs)
             payload_variants = [with_think]
             if extended_payload != base_payload:
-                payload_variants.append(extended_payload)
-            payload_variants.append(base_payload)
+                base_with_think = dict(base_payload)
+                base_with_think["chat_template_kwargs"] = dict(think_kwargs)
+                payload_variants.append(base_with_think)
         else:
             if extended_payload != base_payload:
                 payload_variants = [extended_payload, base_payload]
@@ -2220,6 +2357,7 @@ class EmbeddedModelManager:
         repeat_penalty: float | None = None,
         presence_penalty: float | None = None,
         log_label: str = "",
+        reasoning_effort: str = "auto",
     ) -> str:
         t0 = time.perf_counter()
         n_imgs = _count_message_images(messages)
@@ -2252,6 +2390,7 @@ class EmbeddedModelManager:
                     min_p=min_p,
                     repeat_penalty=repeat_penalty,
                     presence_penalty=presence_penalty,
+                    reasoning_effort=reasoning_effort,
                 )
             except Exception as exc:
                 self._vlm_log(f"Failed{label_part} after {time.perf_counter() - t0:.2f}s: {exc}")
@@ -2292,6 +2431,7 @@ class EmbeddedModelManager:
                         min_p=min_p,
                         repeat_penalty=repeat_penalty,
                         presence_penalty=presence_penalty,
+                        reasoning_effort=reasoning_effort,
                     )
                 else:
                     if self._model is None:
@@ -2366,6 +2506,7 @@ class EmbeddedModelManager:
         repeat_penalty: float | None = None,
         presence_penalty: float | None = None,
         log_label: str = "",
+        reasoning_effort: str = "auto",
     ) -> str:
         """
         Streams completion tokens through `on_token(delta)` and honors `stop_event`
@@ -2404,6 +2545,7 @@ class EmbeddedModelManager:
                     min_p=min_p,
                     repeat_penalty=repeat_penalty,
                     presence_penalty=presence_penalty,
+                    reasoning_effort=reasoning_effort,
                 )
             except Exception as exc:
                 self._vlm_log(f"Stream failed{label_part} after {time.perf_counter() - t0:.2f}s: {exc}")
@@ -2447,6 +2589,7 @@ class EmbeddedModelManager:
                         min_p=min_p,
                         repeat_penalty=repeat_penalty,
                         presence_penalty=presence_penalty,
+                        reasoning_effort=reasoning_effort,
                     )
                 else:
                     if self._model is None:
@@ -2489,6 +2632,7 @@ class EmbeddedModelManager:
                                 repeat_penalty=repeat_penalty,
                                 presence_penalty=presence_penalty,
                                 log_label=log_label,
+                                reasoning_effort=reasoning_effort,
                             )
                             if on_token is not None and raw_text:
                                 on_token(raw_text)
@@ -2590,6 +2734,7 @@ class EmbeddedModelManager:
         min_p: float | None = None,
         repeat_penalty: float | None = None,
         presence_penalty: float | None = None,
+        reasoning_effort: str = "auto",
     ) -> list[str]:
         """
         Executes a batch of multi-modal or text chat requests in a single locked session,
@@ -2628,6 +2773,7 @@ class EmbeddedModelManager:
                     min_p=min_p,
                     repeat_penalty=repeat_penalty,
                     presence_penalty=presence_penalty,
+                    reasoning_effort=reasoning_effort,
                 )
                 outputs.append(resp)
             return outputs
