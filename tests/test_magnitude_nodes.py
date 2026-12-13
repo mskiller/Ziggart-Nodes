@@ -123,3 +123,187 @@ def test_embedded_manager_loads_chats_guards_modality_and_unloads_magnitude(monk
         )
     mgr.unload()
     assert "magnitude_unload:stop_server" in events
+
+
+def test_magnitude_moe_loader_creates_valid_config_and_handles_custom_override():
+    import magnitude_nodes as mn
+    import magnitude_backend as mb
+
+    loader = mn.ZiggartMagnitudeMoELoader()
+    assert mn.ZiggartMagnitudeMoELoader.RETURN_TYPES == ("GGUF_VL_MODEL",)
+    assert mn.ZiggartMagnitudeMoELoader.CATEGORY == "Ziggart/LLM"
+
+    (cfg,) = loader.create_config(
+        model_preset="Qwen4 35B-A3B (MoE · Vision + Chat)",
+        context_size=16384,
+        ssd_models_dir="D:/NVMe/magnitude",
+        local_gguf_dir="D:/NVMe/ggufs",
+        auto_download_runtime=True,
+        auto_pull_model=True,
+        unload_mode="stop_model",
+        request_timeout=600.0,
+        verbose_cli=True,
+    )
+    assert cfg.backend == "magnitude"
+    assert cfg.api_model == "qwen4-35b-a3b"
+    assert cfg.uses_local_vram is True
+    assert cfg.context_size == 16384
+    assert cfg.magnitude_ssd_dir == "D:/NVMe/magnitude"
+    assert cfg.magnitude_local_gguf_dir == "D:/NVMe/ggufs"
+    assert cfg.magnitude_unload_mode == "stop_model"
+    assert cfg.verbose_cli is True
+
+    # custom_model_id overrides preset
+    (custom_cfg,) = loader.create_config(
+        model_preset="Qwen4 35B-A3B (MoE · Vision + Chat)",
+        context_size=8192,
+        custom_model_id="magnitudedev/Qwen3.8-Flash-Next-NVFP4-GGUF",
+    )
+    assert custom_cfg.api_model == "magnitudedev/Qwen3.8-Flash-Next-NVFP4-GGUF"
+
+    # Custom preset with blank custom_model_id raises clean ValueError
+    with pytest.raises(ValueError, match="custom_model_id|No Magnitude model"):
+        loader.create_config(
+            model_preset=mb.CUSTOM_MAGNITUDE_PRESET,
+            context_size=8192,
+            custom_model_id="",
+        )
+
+
+def test_extract_thinking_and_response_supports_think_and_gemma_channel():
+    import magnitude_nodes as mn
+
+    resp, think = mn.extract_thinking_and_response(
+        "<think>Step 1: check lighting.\nStep 2: compose.</think>\nWarm sunset portrait."
+    )
+    assert resp == "Warm sunset portrait."
+    assert "Step 1: check lighting." in think
+
+    resp2, think2 = mn.extract_thinking_and_response(
+        "<|channel>thought\nAnalyzing hands and eyes.<channel|>Sharp studio shot."
+    )
+    assert resp2 == "Sharp studio shot."
+    assert "Analyzing hands and eyes." in think2
+
+
+def test_magnitude_chat_vision_text_vision_history_bundle_and_unload(monkeypatch: pytest.MonkeyPatch):
+    import numpy as np
+    import embedded_model as em
+    import magnitude_nodes as mn
+
+    node = mn.ZiggartMagnitudeChatVision()
+    cfg = em.ModelConfig(
+        backend="magnitude",
+        api_model="qwen4-35b-a3b",
+        context_size=8192,
+        magnitude_unload_mode="stop_model",
+    )
+
+    calls: list[dict] = []
+    unloaded = {"count": 0}
+
+    def fake_load(c, unload_comfy_models=True, force_reload=False):
+        calls.append({"op": "load", "model": c.api_model, "evict": unload_comfy_models})
+
+    def fake_chat(messages, **kw):
+        calls.append({"op": "chat", "messages": messages, "kwargs": kw})
+        em.MODEL_MANAGER.last_stats = {"tok_per_s": 42.5, "completion_tokens": 18}
+        return "<think>reasoning trace</think>Hello from Magnitude MoE!"
+
+    def fake_unload():
+        unloaded["count"] += 1
+
+    monkeypatch.setattr(em.MODEL_MANAGER, "load", fake_load)
+    monkeypatch.setattr(em.MODEL_MANAGER, "chat", fake_chat)
+    monkeypatch.setattr(em.MODEL_MANAGER, "unload", fake_unload)
+
+    # 1. Pure text chat + conversation persistence
+    resp, think, hist_json, stats_json = node.run(
+        vlm_config=cfg,
+        user_prompt="Hi there",
+        max_tokens=512,
+        temperature=0.7,
+        top_p=0.9,
+        seed=42,
+        unload_after_run=True,
+        conversation_id="conv_test_1",
+        reset_history=True,
+    )
+    assert resp == "Hello from Magnitude MoE!"
+    assert think == "reasoning trace"
+    hist = json.loads(hist_json)
+    assert len(hist) == 2
+    assert hist[0]["role"] == "user"
+    assert hist[1]["role"] == "assistant"
+    stats = json.loads(stats_json)
+    assert stats["tok_per_s"] == 42.5
+    assert unloaded["count"] == 1
+
+    # 2. Second turn reuses history + attaches vision image + applies prompt_bundle
+    img = np.zeros((1, 64, 64, 3), dtype=np.float32)
+    bundle = {
+        "system_prompt": "Bundle system prompt",
+        "enable_thinking": True,
+        "reasoning_effort": "high",
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 20,
+        "min_p": 0.0,
+        "repeat_penalty": 1.0,
+        "presence_penalty": 1.5,
+        "max_tokens": 2048,
+    }
+    resp2, _, hist_json2, _ = node.run(
+        vlm_config=cfg,
+        user_prompt="Now inspect this image",
+        max_tokens=512,
+        temperature=0.7,
+        top_p=0.9,
+        seed=42,
+        unload_after_run=True,
+        image=img,
+        prompt_bundle=bundle,
+        use_bundle_sampling=True,
+        conversation_id="conv_test_1",
+        reset_history=False,
+    )
+    assert resp2 == "Hello from Magnitude MoE!"
+    last_chat = [c for c in calls if c["op"] == "chat"][-1]
+    assert last_chat["messages"][0]["content"] == "Bundle system prompt"
+    # Previous 2 turns + new user turn -> system + 3 messages
+    assert len(last_chat["messages"]) == 4
+    last_user_content = last_chat["messages"][-1]["content"]
+    assert isinstance(last_user_content, list)
+    assert any(p.get("type") == "image_url" for p in last_user_content)
+    assert last_chat["kwargs"]["enable_thinking"] is True
+    assert last_chat["kwargs"]["reasoning_effort"] == "high"
+    assert last_chat["kwargs"]["temperature"] == 1.0
+    assert last_chat["kwargs"]["max_tokens"] == 2048
+    assert len(json.loads(hist_json2)) == 4
+    assert unloaded["count"] == 2
+
+    # 3. Unload still happens in finally when chat raises
+    def exploding_chat(messages, **kw):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(em.MODEL_MANAGER, "chat", exploding_chat)
+    with pytest.raises(RuntimeError, match="boom"):
+        node.run(
+            vlm_config=cfg,
+            user_prompt="trigger error",
+            max_tokens=128,
+            temperature=0.7,
+            top_p=0.9,
+            seed=0,
+            unload_after_run=True,
+        )
+    assert unloaded["count"] == 3
+
+
+def test_magnitude_nodes_registered_in_package_mappings():
+    import __init__ as root_pkg
+
+    assert "ZiggartMagnitudeMoELoader" in root_pkg.NODE_CLASS_MAPPINGS
+    assert "ZiggartMagnitudeChatVision" in root_pkg.NODE_CLASS_MAPPINGS
+    assert "ZiggartMagnitudeMoELoader" in root_pkg.NODE_DISPLAY_NAME_MAPPINGS
+    assert "ZiggartMagnitudeChatVision" in root_pkg.NODE_DISPLAY_NAME_MAPPINGS

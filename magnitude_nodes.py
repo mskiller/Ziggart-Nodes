@@ -1,0 +1,551 @@
+"""ComfyUI nodes for zero-install portable Magnitude SSD-tiered MoE chat & vision models."""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import re
+import threading
+from typing import Any
+
+import numpy as np
+from PIL import Image
+
+if __package__:
+    from .embedded_model import MODEL_MANAGER, ModelConfig, strip_thinking_tags
+    from .magnitude_backend import (
+        CUSTOM_MAGNITUDE_PRESET,
+        MAGNITUDE_CATALOG_PRESETS,
+        MAGNITUDE_RUNTIME,
+        MagnitudeBackendError,
+        resolve_preset_model_id,
+    )
+else:
+    from embedded_model import MODEL_MANAGER, ModelConfig, strip_thinking_tags
+    from magnitude_backend import (
+        CUSTOM_MAGNITUDE_PRESET,
+        MAGNITUDE_CATALOG_PRESETS,
+        MAGNITUDE_RUNTIME,
+        MagnitudeBackendError,
+        resolve_preset_model_id,
+    )
+
+try:
+    from server import PromptServer
+    from aiohttp import web
+except Exception:
+    PromptServer = None
+    web = None
+
+try:
+    if __package__:
+        from .ziggart.core.http_auth import require_local_or_token
+    else:
+        from ziggart.core.http_auth import require_local_or_token
+except Exception:  # pragma: no cover
+    def require_local_or_token(request: Any) -> Any:
+        return None
+
+
+_EXTRACT_THINK_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"<think>([\s\S]*?)</think>", re.IGNORECASE),
+    re.compile(r"<\|channel\|?>\s*thought\b([\s\S]*?)<\|?channel\|?>", re.IGNORECASE),
+    re.compile(r"<\|?thought\|?>([\s\S]*?)</\|?thought\|?>", re.IGNORECASE),
+)
+
+_CHAT_HISTORY_LOCK = threading.Lock()
+_CHAT_HISTORIES: dict[str, list[dict[str, Any]]] = {}
+_MAX_HISTORY_MESSAGES = 40  # 20 user/assistant turns
+_MAX_BATCH_IMAGES = 4
+
+
+def extract_thinking_and_response(raw_text: str) -> tuple[str, str]:
+    """
+    Split a raw VLM/LLM reply into `(clean_response, thinking_trace)` across
+    `<think>...</think>`, Gemma 4 `<|channel>thought...<channel|>`, and
+    `<thought>...</thought>` formats.
+    """
+    text = (raw_text or "").strip()
+    if not text:
+        return "", ""
+
+    thoughts: list[str] = []
+    for pat in _EXTRACT_THINK_PATTERNS:
+        for match in pat.finditer(text):
+            chunk = (match.group(1) or "").strip()
+            if chunk:
+                thoughts.append(chunk)
+
+    clean = strip_thinking_tags(text).strip()
+    thinking = "\n\n".join(thoughts).strip()
+    return clean, thinking
+
+
+def _frame_to_png_data_uri(frame: np.ndarray, max_dimension: int = 0) -> str:
+    """Convert one HWC float (0..1) image frame to a PNG base64 data URI."""
+    arr = np.asarray(frame)
+    if arr.ndim != 3 or arr.shape[-1] not in (1, 3, 4):
+        raise ValueError(f"Expected HWC image with 1, 3, or 4 channels; got shape {arr.shape}.")
+    arr = np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=0.0)
+    u8 = (np.clip(arr, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
+    if u8.shape[-1] == 1:
+        u8 = np.repeat(u8, 3, axis=-1)
+    elif u8.shape[-1] == 4:
+        rgb = u8[..., :3].astype(np.float32)
+        alpha = u8[..., 3:4].astype(np.float32) / 255.0
+        u8 = (rgb * alpha + 0.5).astype(np.uint8)
+    pil_img = Image.fromarray(u8)
+    if max_dimension > 0 and max(pil_img.size) > max_dimension:
+        scale = max_dimension / max(pil_img.size)
+        pil_img = pil_img.resize(
+            (max(1, round(pil_img.width * scale)), max(1, round(pil_img.height * scale))),
+            Image.Resampling.LANCZOS,
+        )
+    buf = io.BytesIO()
+    pil_img.save(buf, format="PNG", optimize=True)
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _encode_image_batch_to_data_uris(image: Any, max_image_side: int) -> list[str]:
+    """Encode a ComfyUI IMAGE tensor (`[B, H, W, C]` or `[H, W, C]`) into PNG data URIs."""
+    if image is None:
+        return []
+    arr = image.detach().cpu().float().numpy() if hasattr(image, "detach") else np.asarray(image)
+    if arr.ndim == 3:
+        frames = [arr]
+    elif arr.ndim == 4:
+        frames = [arr[i] for i in range(min(int(arr.shape[0]), _MAX_BATCH_IMAGES))]
+    else:
+        raise ValueError(f"Expected IMAGE tensor with 3 or 4 dims (HWC or BHWC), got shape {arr.shape}.")
+    return [_frame_to_png_data_uri(frame, max_dimension=max(0, int(max_image_side))) for frame in frames]
+
+
+class ZiggartMagnitudeMoELoader:
+    """
+    Zero-install portable Magnitude MoE loader (`backend='magnitude'`).
+    Automatically downloads the portable Magnitude runtime into `bin/magnitude/`,
+    stores large MoE weights on your configured NVMe SSD, discovers local GGUF + mmproj
+    folders, and outputs a drop-in `GGUF_VL_MODEL` config compatible with all Ziggart
+    Vision, Chat, Captioner, Critic, and Detailer nodes.
+    """
+
+    DESCRIPTION = (
+        "Loads large SSD-tiered MoE models via Magnitude (Qwen4 35B-A3B, Gemma 4 26B-A4B, "
+        "Qwen3.8 Flash Next 180B-A6B, Nemotron 3.5 Super VL 120B-A12B, GLM-5.3 Flash 321B-A18B, "
+        "DeepSeek V4.1 Flash, or local GGUFs) automatically inside ComfyUI without manual installation."
+    )
+    CATEGORY = "Ziggart/LLM"
+    FUNCTION = "create_config"
+    RETURN_TYPES = ("GGUF_VL_MODEL",)
+    RETURN_NAMES = ("vlm_config",)
+    OUTPUT_TOOLTIPS = (
+        "Shared Magnitude MoE configuration object compatible with ZiggartMagnitudeChatVision "
+        "and all existing Ziggart Vision/Captioner/Detailer/Chat Gate nodes.",
+    )
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        preset_names = list(MAGNITUDE_CATALOG_PRESETS.keys())
+        return {
+            "required": {
+                "model_preset": (
+                    preset_names,
+                    {
+                        "default": preset_names[0],
+                        "tooltip": "Curated Magnitude MoE model catalog entry (or select Custom to use custom_model_id).",
+                    },
+                ),
+                "context_size": (
+                    "INT",
+                    {
+                        "default": 8192,
+                        "min": 1024,
+                        "max": 262144,
+                        "step": 1024,
+                        "tooltip": "Target context window passed to connected Ziggart VLM/Chat nodes.",
+                    },
+                ),
+            },
+            "optional": {
+                "custom_model_id": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "tooltip": "Optional override: any Magnitude catalog ID, Hugging Face owner/repo[:QUANT], or local GGUF model name.",
+                    },
+                ),
+                "ssd_models_dir": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "tooltip": "NVMe SSD directory for Magnitude weights & compiled kernels (blank = <ComfyUI>/models/magnitude).",
+                    },
+                ),
+                "local_gguf_dir": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "tooltip": "Optional extra folder containing local .gguf + mmproj-*.gguf files to reuse without duplicating.",
+                    },
+                ),
+                "auto_download_runtime": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": "Automatically download & SHA-256 verify the portable Magnitude CLI into Ziggart-nodes/bin/magnitude/ if missing.",
+                    },
+                ),
+                "auto_pull_model": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": "Automatically pull the selected MoE model onto your SSD via Magnitude if not downloaded yet.",
+                    },
+                ),
+                "unload_mode": (
+                    ["stop_model", "stop_server", "keep_warm"],
+                    {
+                        "default": "stop_model",
+                        "tooltip": (
+                            "stop_model: evict MoE from VRAM after run while keeping daemon warm; "
+                            "stop_server: stop model AND terminate managed server (0 MB residual); "
+                            "keep_warm: keep loaded across consecutive queues."
+                        ),
+                    },
+                ),
+                "request_timeout": (
+                    "FLOAT",
+                    {
+                        "default": 600.0,
+                        "min": 15.0,
+                        "max": 3600.0,
+                        "step": 15.0,
+                        "tooltip": "Timeout in seconds (generous default for first-run kernel compilation and SSD cold starts).",
+                    },
+                ),
+                "magnitude_binary_path": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "tooltip": "Optional explicit path to magnitude.exe / magnitude (leave empty for automatic portable management).",
+                    },
+                ),
+                "verbose_cli": (
+                    "BOOLEAN",
+                    {
+                        "default": False,
+                        "tooltip": "Print live Magnitude bootstrap, download, model pull, and tok/s telemetry to the ComfyUI console.",
+                    },
+                ),
+            },
+        }
+
+    def create_config(
+        self,
+        model_preset: str = "Qwen4 35B-A3B (MoE · Vision + Chat)",
+        context_size: int = 8192,
+        custom_model_id: str = "",
+        ssd_models_dir: str = "",
+        local_gguf_dir: str = "",
+        auto_download_runtime: bool = True,
+        auto_pull_model: bool = True,
+        unload_mode: str = "stop_model",
+        request_timeout: float = 600.0,
+        magnitude_binary_path: str = "",
+        verbose_cli: bool = False,
+    ) -> tuple[ModelConfig]:
+        try:
+            resolved_model_id = resolve_preset_model_id(model_preset, custom_model_id)
+        except MagnitudeBackendError as exc:
+            raise ValueError(str(exc)) from exc
+
+        clean_unload = str(unload_mode or "stop_model").strip().lower()
+        if clean_unload not in ("stop_model", "stop_server", "keep_warm"):
+            clean_unload = "stop_model"
+
+        return (
+            ModelConfig(
+                backend="magnitude",
+                api_model=resolved_model_id,
+                context_size=int(context_size),
+                request_timeout=float(request_timeout),
+                verbose_cli=bool(verbose_cli),
+                magnitude_path=(magnitude_binary_path or "").strip(),
+                magnitude_ssd_dir=(ssd_models_dir or "").strip(),
+                magnitude_local_gguf_dir=(local_gguf_dir or "").strip(),
+                magnitude_auto_download=bool(auto_download_runtime),
+                magnitude_auto_pull=bool(auto_pull_model),
+                magnitude_unload_mode=clean_unload,
+            ),
+        )
+
+
+class ZiggartMagnitudeChatVision:
+    """
+    Streamlined standalone Chat & Vision node for Magnitude SSD-tiered MoE models
+    (or any Ziggart `GGUF_VL_MODEL` loader). Leave `image` disconnected for pure text
+    chat, or connect an `IMAGE` (or batch up to 4 images) for multimodal vision analysis.
+    """
+
+    DESCRIPTION = (
+        "Standalone Chat & Vision node for Magnitude MoE models (and any Ziggart VLM loader). "
+        "Supports pure text chat, multimodal vision, multi-turn conversation history, "
+        "thinking/reasoning trace separation, Krea2 prompt bundles, and automatic VRAM handoff."
+    )
+    CATEGORY = "Ziggart/LLM"
+    FUNCTION = "run"
+    RETURN_TYPES = ("STRING", "STRING", "STRING", "STRING")
+    RETURN_NAMES = ("response", "thinking", "history_json", "stats_json")
+    OUTPUT_TOOLTIPS = (
+        "Clean final response text (thinking tags removed).",
+        "Extracted internal reasoning/thinking trace (empty when non-thinking).",
+        "JSON array of the active conversation turns.",
+        "JSON telemetry (model, tok/s, token counts, timings).",
+    )
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "vlm_config": ("GGUF_VL_MODEL",),
+                "user_prompt": (
+                    "STRING",
+                    {
+                        "multiline": True,
+                        "default": "Describe this image in detail.",
+                        "tooltip": "Chat message or vision question to send to the model.",
+                    },
+                ),
+                "max_tokens": ("INT", {"default": 1024, "min": 32, "max": 32768, "step": 32}),
+                "temperature": ("FLOAT", {"default": 0.7, "min": 0.0, "max": 2.0, "step": 0.05}),
+                "top_p": ("FLOAT", {"default": 0.9, "min": 0.05, "max": 1.0, "step": 0.05}),
+                "seed": ("INT", {"default": 0, "min": -1, "max": 2147483647}),
+                "unload_after_run": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": "Release VRAM after generation (respects Magnitude unload_mode).",
+                    },
+                ),
+            },
+            "optional": {
+                "image": ("IMAGE",),
+                "system_prompt": (
+                    "STRING",
+                    {
+                        "multiline": True,
+                        "default": "You are a helpful, accurate AI assistant.",
+                        "tooltip": "System instruction (overridden when a prompt_bundle is connected).",
+                    },
+                ),
+                "prompt_bundle": ("ZIGGART_VLM_PROMPT_BUNDLE",),
+                "use_bundle_sampling": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": "Apply thinking mode, reasoning_effort, and sampling params from a connected prompt_bundle.",
+                    },
+                ),
+                "thinking_mode": (["auto", "non_thinking", "thinking"], {"default": "auto"}),
+                "reasoning_effort": (["auto", "xhigh", "high", "low", "off"], {"default": "auto"}),
+                "conversation_id": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "tooltip": "Optional conversation key to persist multi-turn chat history across runs.",
+                    },
+                ),
+                "reset_history": (
+                    "BOOLEAN",
+                    {
+                        "default": False,
+                        "tooltip": "Clear saved history for conversation_id before running this turn.",
+                    },
+                ),
+                "max_image_side": ("INT", {"default": 1024, "min": 256, "max": 2048, "step": 64}),
+                "unload_comfy_models": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": "Evict ComfyUI diffusion/3D models from VRAM before loading local MoE/VLM.",
+                    },
+                ),
+            },
+        }
+
+    def run(
+        self,
+        vlm_config: ModelConfig,
+        user_prompt: str,
+        max_tokens: int = 1024,
+        temperature: float = 0.7,
+        top_p: float = 0.9,
+        seed: int = 0,
+        unload_after_run: bool = True,
+        image: Any = None,
+        system_prompt: str = "You are a helpful, accurate AI assistant.",
+        prompt_bundle: dict[str, Any] | None = None,
+        use_bundle_sampling: bool = True,
+        thinking_mode: str = "auto",
+        reasoning_effort: str = "auto",
+        conversation_id: str = "",
+        reset_history: bool = False,
+        max_image_side: int = 1024,
+        unload_comfy_models: bool = True,
+    ) -> tuple[str, str, str, str]:
+        eff_system = (system_prompt or "").strip()
+        eff_user = (user_prompt or "").strip()
+        eff_max_tokens = int(max_tokens)
+        eff_temp = float(temperature)
+        eff_top_p = float(top_p)
+        eff_top_k = 20
+        eff_min_p: float | None = None
+        eff_repeat_penalty: float | None = None
+        eff_presence_penalty: float | None = None
+        eff_reasoning = str(reasoning_effort or "auto")
+        eff_enable_thinking = thinking_mode == "thinking"
+
+        if isinstance(prompt_bundle, dict) and prompt_bundle:
+            bundle_sys = str(prompt_bundle.get("system_prompt") or "").strip()
+            if bundle_sys:
+                eff_system = bundle_sys
+            if not eff_user:
+                bundle_user = str(prompt_bundle.get("user_prompt") or "").strip()
+                if bundle_user:
+                    eff_user = bundle_user
+            if use_bundle_sampling:
+                if thinking_mode == "auto" and "enable_thinking" in prompt_bundle:
+                    eff_enable_thinking = bool(prompt_bundle["enable_thinking"])
+                if eff_reasoning == "auto" and prompt_bundle.get("reasoning_effort"):
+                    eff_reasoning = str(prompt_bundle["reasoning_effort"])
+                if prompt_bundle.get("temperature") is not None:
+                    eff_temp = float(prompt_bundle["temperature"])
+                if prompt_bundle.get("top_p") is not None:
+                    eff_top_p = float(prompt_bundle["top_p"])
+                if prompt_bundle.get("top_k") is not None:
+                    eff_top_k = int(prompt_bundle["top_k"])
+                if prompt_bundle.get("min_p") is not None:
+                    eff_min_p = float(prompt_bundle["min_p"])
+                if prompt_bundle.get("repeat_penalty") is not None:
+                    eff_repeat_penalty = float(prompt_bundle["repeat_penalty"])
+                if prompt_bundle.get("presence_penalty") is not None:
+                    eff_presence_penalty = float(prompt_bundle["presence_penalty"])
+                if prompt_bundle.get("max_tokens") is not None:
+                    eff_max_tokens = int(prompt_bundle["max_tokens"])
+
+        if not eff_user and image is None:
+            raise ValueError("Provide a non-empty user_prompt or connect an image.")
+
+        conv_key = (conversation_id or "").strip()
+        prior_turns: list[dict[str, Any]] = []
+        if conv_key:
+            with _CHAT_HISTORY_LOCK:
+                if reset_history:
+                    _CHAT_HISTORIES.pop(conv_key, None)
+                prior_turns = [dict(m) for m in _CHAT_HISTORIES.get(conv_key, [])]
+
+        image_uris = _encode_image_batch_to_data_uris(image, max_image_side=max_image_side)
+        if image_uris:
+            user_content: Any = [{"type": "text", "text": eff_user or "Describe this image."}]
+            for uri in image_uris:
+                user_content.append({"type": "image_url", "image_url": {"url": uri}})
+        else:
+            user_content = eff_user
+
+        messages: list[dict[str, Any]] = []
+        if eff_system:
+            messages.append({"role": "system", "content": eff_system})
+        messages.extend(prior_turns)
+        messages.append({"role": "user", "content": user_content})
+
+        should_unload = (
+            bool(unload_after_run)
+            and bool(getattr(vlm_config, "uses_local_vram", True))
+            and str(getattr(vlm_config, "magnitude_unload_mode", "stop_model")).lower() != "keep_warm"
+        )
+
+        MODEL_MANAGER.load(vlm_config, unload_comfy_models=bool(unload_comfy_models))
+        try:
+            raw_reply = MODEL_MANAGER.chat(
+                messages,
+                max_tokens=eff_max_tokens,
+                temperature=eff_temp,
+                top_p=eff_top_p,
+                top_k=eff_top_k,
+                seed=int(seed),
+                enable_thinking=bool(eff_enable_thinking),
+                strip_thinking=False,
+                min_p=eff_min_p,
+                repeat_penalty=eff_repeat_penalty,
+                presence_penalty=eff_presence_penalty,
+                log_label="MagnitudeChatVision",
+                reasoning_effort=eff_reasoning,
+            )
+            stats_snapshot = dict(getattr(MODEL_MANAGER, "last_stats", {}) or {})
+        finally:
+            if should_unload:
+                MODEL_MANAGER.unload()
+
+        response_text, thinking_text = extract_thinking_and_response(raw_reply)
+
+        # Store text-only compact turns in history to avoid retaining multi-MB base64 payloads in RAM
+        user_history_text = (
+            f"[+{len(image_uris)} image(s)] {eff_user or 'Describe this image.'}"
+            if image_uris
+            else eff_user
+        )
+        updated_history = list(prior_turns)
+        updated_history.append({"role": "user", "content": user_history_text})
+        updated_history.append({"role": "assistant", "content": response_text})
+        if len(updated_history) > _MAX_HISTORY_MESSAGES:
+            updated_history = updated_history[-_MAX_HISTORY_MESSAGES:]
+
+        if conv_key:
+            with _CHAT_HISTORY_LOCK:
+                _CHAT_HISTORIES[conv_key] = list(updated_history)
+
+        stats_payload = {
+            "backend": getattr(vlm_config, "backend", ""),
+            "model": getattr(vlm_config, "api_model", "") or getattr(vlm_config, "model_path", ""),
+            "images_attached": len(image_uris),
+            "thinking_chars": len(thinking_text),
+            "response_chars": len(response_text),
+            **stats_snapshot,
+        }
+
+        return (
+            response_text,
+            thinking_text,
+            json.dumps(updated_history, ensure_ascii=False),
+            json.dumps(stats_payload, ensure_ascii=False),
+        )
+
+
+def _register_magnitude_routes() -> None:
+    if PromptServer is None or web is None or getattr(PromptServer, "instance", None) is None:
+        return
+    routes = getattr(PromptServer.instance, "routes", None)
+    if routes is None:
+        return
+
+    @routes.get("/ziggart/magnitude/models")
+    async def ziggart_magnitude_models(request: Any) -> Any:
+        auth_err = require_local_or_token(request)
+        if auth_err is not None:
+            return auth_err
+        return web.json_response(MAGNITUDE_RUNTIME.get_runtime_status())
+
+
+_register_magnitude_routes()
+
+
+NODE_CLASS_MAPPINGS = {
+    "ZiggartMagnitudeMoELoader": ZiggartMagnitudeMoELoader,
+    "ZiggartMagnitudeChatVision": ZiggartMagnitudeChatVision,
+}
+
+NODE_DISPLAY_NAME_MAPPINGS = {
+    "ZiggartMagnitudeMoELoader": "Ziggart Magnitude MoE Loader (SSD Auto-Install)",
+    "ZiggartMagnitudeChatVision": "Ziggart Magnitude Chat & Vision",
+}
