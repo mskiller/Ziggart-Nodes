@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import pytest
 
 
@@ -307,3 +308,55 @@ def test_magnitude_nodes_registered_in_package_mappings():
     assert "ZiggartMagnitudeChatVision" in root_pkg.NODE_CLASS_MAPPINGS
     assert "ZiggartMagnitudeMoELoader" in root_pkg.NODE_DISPLAY_NAME_MAPPINGS
     assert "ZiggartMagnitudeChatVision" in root_pkg.NODE_DISPLAY_NAME_MAPPINGS
+
+
+def test_scan_local_folder_payload_handles_valid_and_missing_folders(tmp_path: Path):
+    import magnitude_nodes as mn
+
+    gguf_dir = tmp_path / "GGUF"
+    sub = gguf_dir / "Qwen4-35B-A3B-UD-Q8_K_XL"
+    sub.mkdir(parents=True)
+    (sub / "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf").write_bytes(b"1" * 1024)
+    (sub / "Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf").write_bytes(b"2" * 1024)
+    (sub / "Qwen4-35B-A3B-UD-Q8_K_XL-mmproj-BF16.gguf").write_bytes(b"m" * 256)
+
+    ok_payload, status_code = mn.scan_local_folder_payload(
+        folder_path=str(gguf_dir), ssd_models_dir=""
+    )
+    assert status_code == 200
+    assert ok_payload["ok"] is True
+    assert ok_payload["count"] == 1
+    assert ok_payload["models"][0]["model_name"] == "Qwen4-35B-A3B-UD-Q8_K_XL"
+    assert ok_payload["models"][0]["has_vision"] is True
+
+    # Fallback to ssd_models_dir when folder_path is blank
+    fb_payload, fb_status = mn.scan_local_folder_payload(
+        folder_path="", ssd_models_dir=str(gguf_dir)
+    )
+    assert fb_status == 200
+    assert fb_payload["count"] == 1
+
+    # Missing folder returns clean HTTP 400 payload
+    err_payload, err_status = mn.scan_local_folder_payload(
+        folder_path=str(tmp_path / "does_not_exist"), ssd_models_dir=""
+    )
+    assert err_status == 400
+    assert err_payload["ok"] is False
+    assert "does not exist" in err_payload["error"].lower()
+
+
+def test_magnitude_loader_resolves_relative_local_gguf_subfolder(tmp_path: Path):
+    import magnitude_nodes as mn
+
+    ssd = tmp_path / "GGUF"
+    sub = ssd / "Qwen4-35B-A3B-UD-Q8_K_XL"
+    sub.mkdir(parents=True)
+
+    loader = mn.ZiggartMagnitudeMoELoader()
+    (cfg,) = loader.create_config(
+        model_preset="Qwen4 35B-A3B (MoE · Vision + Chat)",
+        context_size=16384,
+        ssd_models_dir=str(ssd),
+        local_gguf_dir="Qwen4-35B-A3B-UD-Q8_K_XL",
+    )
+    assert Path(cfg.magnitude_local_gguf_dir) == sub.resolve()

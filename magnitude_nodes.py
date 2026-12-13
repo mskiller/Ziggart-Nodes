@@ -19,7 +19,9 @@ if __package__:
         MAGNITUDE_CATALOG_PRESETS,
         MAGNITUDE_RUNTIME,
         MagnitudeBackendError,
+        resolve_local_gguf_folder,
         resolve_preset_model_id,
+        scan_local_gguf_folder,
     )
 else:
     from embedded_model import MODEL_MANAGER, ModelConfig, strip_thinking_tags
@@ -28,7 +30,9 @@ else:
         MAGNITUDE_CATALOG_PRESETS,
         MAGNITUDE_RUNTIME,
         MagnitudeBackendError,
+        resolve_local_gguf_folder,
         resolve_preset_model_id,
+        scan_local_gguf_folder,
     )
 
 try:
@@ -193,7 +197,11 @@ class ZiggartMagnitudeMoELoader:
                     "BOOLEAN",
                     {
                         "default": True,
-                        "tooltip": "Automatically download & SHA-256 verify the portable Magnitude CLI into Ziggart-nodes/bin/magnitude/ if missing.",
+                        "tooltip": (
+                            "Automatically download & SHA-256 verify the portable ~96 MB Magnitude engine "
+                            "into Ziggart-nodes/bin/magnitude/ if missing (does NOT download LLM weights — "
+                            "use auto_pull_model for models). Keep True for zero-install execution."
+                        ),
                     },
                 ),
                 "auto_pull_model": (
@@ -264,6 +272,10 @@ class ZiggartMagnitudeMoELoader:
         if clean_unload not in ("stop_model", "stop_server", "keep_warm"):
             clean_unload = "stop_model"
 
+        clean_ssd = (ssd_models_dir or "").strip()
+        clean_local = (local_gguf_dir or "").strip()
+        resolved_local = resolve_local_gguf_folder(clean_local, clean_ssd) if clean_local else ""
+
         return (
             ModelConfig(
                 backend="magnitude",
@@ -272,8 +284,8 @@ class ZiggartMagnitudeMoELoader:
                 request_timeout=float(request_timeout),
                 verbose_cli=bool(verbose_cli),
                 magnitude_path=(magnitude_binary_path or "").strip(),
-                magnitude_ssd_dir=(ssd_models_dir or "").strip(),
-                magnitude_local_gguf_dir=(local_gguf_dir or "").strip(),
+                magnitude_ssd_dir=clean_ssd,
+                magnitude_local_gguf_dir=resolved_local,
                 magnitude_auto_download=bool(auto_download_runtime),
                 magnitude_auto_pull=bool(auto_pull_model),
                 magnitude_unload_mode=clean_unload,
@@ -522,6 +534,72 @@ class ZiggartMagnitudeChatVision:
         )
 
 
+def scan_local_folder_payload(
+    folder_path: str = "",
+    ssd_models_dir: str = "",
+) -> tuple[dict[str, Any], int]:
+    """Scan a local GGUF directory and return `(json_payload, http_status)` for the UI button."""
+    raw_folder = (folder_path or "").strip()
+    raw_ssd = (ssd_models_dir or "").strip()
+    if "\x00" in raw_folder or "\x00" in raw_ssd:
+        return (
+            {
+                "ok": False,
+                "error": "Invalid folder path (null byte rejected).",
+                "models": [],
+                "count": 0,
+                "status_text": "Invalid folder path.",
+            },
+            400,
+        )
+
+    target_dir = resolve_local_gguf_folder(raw_folder, raw_ssd)
+    if not target_dir:
+        return (
+            {
+                "ok": False,
+                "error": "Enter a folder path in local_gguf_dir or ssd_models_dir (e.g. C:\\LLM\\GGUF).",
+                "models": [],
+                "count": 0,
+                "status_text": "Enter local_gguf_dir or ssd_models_dir (e.g. C:\\LLM\\GGUF) and click Scan.",
+            },
+            400,
+        )
+
+    try:
+        models = scan_local_gguf_folder(target_dir)
+    except MagnitudeBackendError as exc:
+        msg = str(exc)
+        return (
+            {
+                "ok": False,
+                "error": msg,
+                "scanned_folder": target_dir,
+                "models": [],
+                "count": 0,
+                "status_text": f"Scan failed: {msg}",
+            },
+            400,
+        )
+
+    count = len(models)
+    status_text = (
+        f"Found {count} local GGUF model(s) in {target_dir}"
+        if count > 0
+        else f"No .gguf models found in {target_dir}"
+    )
+    return (
+        {
+            "ok": True,
+            "scanned_folder": target_dir,
+            "count": count,
+            "models": models,
+            "status_text": status_text,
+        },
+        200,
+    )
+
+
 def _register_magnitude_routes() -> None:
     if PromptServer is None or web is None or getattr(PromptServer, "instance", None) is None:
         return
@@ -535,6 +613,23 @@ def _register_magnitude_routes() -> None:
         if auth_err is not None:
             return auth_err
         return web.json_response(MAGNITUDE_RUNTIME.get_runtime_status())
+
+    @routes.post("/ziggart/magnitude/scan_folder")
+    async def ziggart_magnitude_scan_folder(request: Any) -> Any:
+        auth_err = require_local_or_token(request)
+        if auth_err is not None:
+            return auth_err
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                body = {}
+        except Exception:
+            return web.json_response({"ok": False, "error": "Invalid JSON body."}, status=400)
+        payload, status = scan_local_folder_payload(
+            folder_path=str(body.get("folder_path") or ""),
+            ssd_models_dir=str(body.get("ssd_models_dir") or ""),
+        )
+        return web.json_response(payload, status=status)
 
 
 _register_magnitude_routes()

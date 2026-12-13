@@ -445,3 +445,69 @@ def test_ensure_model_available_pulls_missing_model_and_checks_disk_space(
     assert "image" in info["input_modalities"]
     assert mb.model_supports_vision("qwen4-35b-a3b", info["input_modalities"]) is True
     assert mb.model_supports_vision("deepseek-v4.1-flash", ("text",)) is False
+
+
+def test_scan_local_gguf_folder_groups_splits_and_pairs_mmproj(tmp_path: Path):
+    import magnitude_backend as mb
+
+    root = tmp_path / "GGUF"
+    m1 = root / "Qwen4-35B-A3B-UD-Q8_K_XL"
+    m1.mkdir(parents=True)
+    (m1 / "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf").write_bytes(b"a" * 2048)
+    (m1 / "Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf").write_bytes(b"b" * 1024)
+    (m1 / "Qwen4-35B-A3B-UD-Q8_K_XL-mmproj-BF16.gguf").write_bytes(b"m" * 512)
+
+    m2 = root / "DeepSeek-V4.1-Flash-Q4_K_M.gguf"
+    m2.write_bytes(b"c" * 4096)
+
+    models = mb.scan_local_gguf_folder(str(root))
+    names = [m["model_name"] for m in models]
+    assert "Qwen4-35B-A3B-UD-Q8_K_XL" in names
+    assert "DeepSeek-V4.1-Flash-Q4_K_M" in names
+    assert len(models) == 2
+
+    qwen = next(m for m in models if m["model_name"] == "Qwen4-35B-A3B-UD-Q8_K_XL")
+    assert qwen["shard_count"] == 2
+    assert qwen["has_vision"] is True
+    assert qwen["mmproj_file"].endswith("mmproj-BF16.gguf")
+    assert qwen["total_bytes"] == 3072
+    assert "Vision" in qwen["display_label"]
+
+    ds = next(m for m in models if m["model_name"] == "DeepSeek-V4.1-Flash-Q4_K_M")
+    assert ds["shard_count"] == 1
+    assert ds["has_vision"] is False
+    assert ds["mmproj_file"] == ""
+
+
+def test_managed_runtime_registers_local_folders_via_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import magnitude_backend as mb
+
+    exe = tmp_path / ("magnitude.exe" if os.name == "nt" else "magnitude")
+    exe.write_bytes(b"fake")
+    gguf_dir = tmp_path / "my_ggufs"
+    sub = gguf_dir / "Qwen4-35B-A3B-UD-Q8_K_XL"
+    sub.mkdir(parents=True)
+    (sub / "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf").write_bytes(b"data")
+
+    rt = mb.ManagedMagnitudeRuntime()
+    monkeypatch.setattr(rt, "probe_health", lambda timeout=1.5: True)
+
+    cli_calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        cli_calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="added", stderr="")
+
+    monkeypatch.setattr(mb.subprocess, "run", fake_run)
+
+    rt.ensure_server_running(
+        binary_path=str(exe),
+        auto_download=False,
+        ssd_models_dir=str(tmp_path / "ssd"),
+        local_gguf_dir=str(gguf_dir),
+    )
+
+    assert any(
+        len(cmd) >= 5 and cmd[1:4] == ["models", "folders", "add"] and Path(cmd[4]) == gguf_dir.resolve()
+        for cmd in cli_calls
+    )

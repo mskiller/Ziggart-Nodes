@@ -487,6 +487,166 @@ def resolve_ssd_root(ssd_models_dir: str = "") -> Path:
     return (Path(os.path.dirname(os.path.abspath(__file__))) / ".cache" / "magnitude").resolve()
 
 
+_SPLIT_GGUF_RE = re.compile(
+    r"^(?P<base>.+?)-(?P<part>\d{4,5})-of-(?P<total>\d{4,5})\.gguf$",
+    re.IGNORECASE,
+)
+
+
+def _format_human_size(num_bytes: int) -> str:
+    if num_bytes >= 1024**3:
+        return f"{num_bytes / (1024**3):.1f} GB"
+    if num_bytes >= 1024**2:
+        return f"{num_bytes / (1024**2):.1f} MB"
+    if num_bytes >= 1024:
+        return f"{num_bytes / 1024:.1f} KB"
+    return f"{num_bytes} B"
+
+
+def resolve_local_gguf_folder(local_gguf_dir: str = "", ssd_models_dir: str = "") -> str:
+    """
+    Resolve a local GGUF folder path. Supports:
+    - Direct absolute path in `local_gguf_dir` (e.g. `C:\\LLM\\GGUF`)
+    - Relative subfolder name in `local_gguf_dir` resolved under `ssd_models_dir`
+      (e.g. `ssd_models_dir=C:\\LLM\\GGUF`, `local_gguf_dir=Qwen4-35B-A3B-UD-Q8_K_XL`)
+    - Fallback to `ssd_models_dir` if `local_gguf_dir` is empty
+    """
+    cleaned_local = (local_gguf_dir or "").strip().strip('"')
+    cleaned_ssd = (ssd_models_dir or "").strip().strip('"')
+    if cleaned_local:
+        direct = Path(os.path.expanduser(cleaned_local))
+        if direct.is_dir():
+            return str(direct.resolve())
+        if cleaned_ssd:
+            combined = Path(os.path.expanduser(cleaned_ssd)) / cleaned_local
+            if combined.is_dir():
+                return str(combined.resolve())
+        return cleaned_local
+    if cleaned_ssd:
+        ssd_path = Path(os.path.expanduser(cleaned_ssd))
+        if ssd_path.is_dir():
+            return str(ssd_path.resolve())
+        return str(ssd_path)
+    return ""
+
+
+def scan_local_gguf_folder(folder_path: str, *, max_depth: int = 3) -> list[dict[str, Any]]:
+    """
+    Recursively scan `folder_path` for local `.gguf` models (grouping multi-part split
+    GGUFs like `*-00001-of-00002.gguf` into one entry and pairing sibling `mmproj*.gguf`
+    projectors for vision detection). Returns entries sorted alphabetically by model_name.
+    """
+    cleaned = (folder_path or "").strip().strip('"')
+    if not cleaned:
+        return []
+    root = Path(os.path.expanduser(cleaned))
+    if not root.is_dir():
+        raise MagnitudeBackendError(f"Local GGUF folder does not exist: '{cleaned}'")
+    root_resolved = root.resolve()
+
+    mmproj_by_dir: dict[Path, list[Path]] = {}
+    grouped_models: dict[tuple[Path, str], dict[str, Any]] = {}
+
+    def _walk(cur_dir: Path, depth: int) -> None:
+        if depth > max_depth:
+            return
+        try:
+            entries = sorted(cur_dir.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            return
+        for entry in entries:
+            if entry.is_symlink():
+                try:
+                    if not entry.resolve().is_relative_to(root_resolved):
+                        continue
+                except OSError:
+                    continue
+            if entry.is_dir():
+                if entry.name.startswith("."):
+                    continue
+                _walk(entry, depth + 1)
+                continue
+            if not entry.is_file() or entry.suffix.lower() != ".gguf":
+                continue
+
+            name_low = entry.name.lower()
+            if "mmproj" in name_low:
+                mmproj_by_dir.setdefault(cur_dir, []).append(entry)
+                continue
+
+            split_match = _SPLIT_GGUF_RE.match(entry.name)
+            if split_match:
+                base_name = split_match.group("base")
+                part_num = int(split_match.group("part"))
+            else:
+                base_name = entry.stem
+                part_num = 1
+
+            try:
+                fsize = entry.stat().st_size
+            except OSError:
+                fsize = 0
+
+            key = (cur_dir, base_name)
+            rec = grouped_models.get(key)
+            if rec is None:
+                grouped_models[key] = {
+                    "model_name": base_name,
+                    "folder": str(cur_dir.resolve()),
+                    "primary_file": str(entry.resolve()),
+                    "primary_part": part_num,
+                    "files": [str(entry.resolve())],
+                    "shard_count": 1,
+                    "total_bytes": fsize,
+                }
+            else:
+                rec["files"].append(str(entry.resolve()))
+                rec["shard_count"] += 1
+                rec["total_bytes"] += fsize
+                if part_num < rec["primary_part"]:
+                    rec["primary_part"] = part_num
+                    rec["primary_file"] = str(entry.resolve())
+
+    _walk(root_resolved, 0)
+
+    results: list[dict[str, Any]] = []
+    for (parent_dir, base_name), rec in grouped_models.items():
+        mmproj_candidates = mmproj_by_dir.get(parent_dir, [])
+        paired_mmproj = ""
+        if mmproj_candidates:
+            # Prefer an mmproj whose filename shares the model base prefix
+            base_low = base_name.lower()
+            exact_prefix = [p for p in mmproj_candidates if base_low in p.name.lower()]
+            chosen = exact_prefix[0] if exact_prefix else mmproj_candidates[0]
+            paired_mmproj = str(chosen.resolve())
+
+        has_vision = bool(paired_mmproj)
+        size_label = _format_human_size(int(rec["total_bytes"]))
+        tags: list[str] = []
+        if has_vision:
+            tags.append("Vision")
+        if int(rec["shard_count"]) > 1:
+            tags.append(f"{rec['shard_count']} shards")
+        tags.append(size_label)
+        display_label = f"{base_name} [{' · '.join(tags)}]"
+
+        results.append(
+            {
+                "model_name": base_name,
+                "display_label": display_label,
+                "folder": rec["folder"],
+                "primary_file": rec["primary_file"],
+                "mmproj_file": paired_mmproj,
+                "has_vision": has_vision,
+                "shard_count": int(rec["shard_count"]),
+                "total_bytes": int(rec["total_bytes"]),
+            }
+        )
+
+    results.sort(key=lambda item: item["model_name"].lower())
+    return results
+
+
 def prepare_magnitude_env(
     ssd_models_dir: str = "",
     local_gguf_dir: str = "",
@@ -519,13 +679,20 @@ def prepare_magnitude_env(
             if norm not in extra_dirs:
                 extra_dirs.append(norm)
 
-    cleaned_local = (local_gguf_dir or "").strip().strip('"')
-    if cleaned_local:
-        local_path = Path(os.path.expanduser(cleaned_local)).resolve()
-        if local_path.exists():
-            s = str(local_path)
+    resolved_local = resolve_local_gguf_folder(local_gguf_dir, ssd_models_dir)
+    if resolved_local:
+        local_path = Path(resolved_local)
+        if local_path.is_dir():
+            s = str(local_path.resolve())
             if s not in extra_dirs:
                 extra_dirs.append(s)
+            # Also add parent folder if user pointed directly at a single model subfolder
+            if cleaned_ssd := (ssd_models_dir or "").strip().strip('"'):
+                ssd_p = Path(os.path.expanduser(cleaned_ssd))
+                if ssd_p.is_dir():
+                    ssd_s = str(ssd_p.resolve())
+                    if ssd_s not in extra_dirs:
+                        extra_dirs.append(ssd_s)
 
     for comfy_dir in _discover_default_local_gguf_dirs():
         if comfy_dir not in extra_dirs:
@@ -642,6 +809,8 @@ class ManagedMagnitudeRuntime:
         self._env: dict[str, str] = {}
         self._active_model_id: str = ""
         self._active_modalities: tuple[str, ...] = ()
+        self._registered_folders: set[str] = set()
+        self._last_folder_register_ts: float = 0.0
 
     @property
     def api_base_url(self) -> str:
@@ -705,6 +874,72 @@ class ManagedMagnitudeRuntime:
             )
         return download_magnitude_runtime(progress_cb=progress_cb)
 
+    def register_local_model_folders(
+        self,
+        folders: list[str],
+        *,
+        progress_cb: Callable[[str], None] | None = None,
+    ) -> list[str]:
+        """Register local GGUF folders with Magnitude via `magnitude models folders add <path>`."""
+        log = progress_cb or (lambda msg: logging.info("[Ziggart Magnitude] %s", msg))
+        if not self._binary_path or not os.path.isfile(self._binary_path):
+            return []
+        added: list[str] = []
+        run_kwargs: dict[str, Any] = {
+            "env": self._env or dict(os.environ),
+            "capture_output": True,
+            "text": True,
+            "timeout": 20.0,
+        }
+        if os.name == "nt":
+            run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+        for raw_dir in folders:
+            cleaned = (raw_dir or "").strip().strip('"')
+            if not cleaned:
+                continue
+            p = Path(os.path.expanduser(cleaned))
+            if not p.is_dir():
+                continue
+            resolved = str(p.resolve())
+            norm_key = os.path.normcase(resolved)
+            if norm_key in self._registered_folders:
+                continue
+            try:
+                res = subprocess.run(
+                    [self._binary_path, "models", "folders", "add", resolved],
+                    **run_kwargs,
+                )
+                if res.returncode == 0:
+                    self._registered_folders.add(norm_key)
+                    self._last_folder_register_ts = time.monotonic()
+                    added.append(resolved)
+                    log(f"Registered local GGUF folder with Magnitude: {resolved}")
+            except Exception as exc:
+                log(f"Warning: could not register local folder '{resolved}' with Magnitude: {exc}")
+        return added
+
+    def _collect_candidate_local_folders(self, ssd_models_dir: str, local_gguf_dir: str) -> list[str]:
+        folders: list[str] = []
+        cleaned_local = (local_gguf_dir or "").strip().strip('"')
+        cleaned_ssd = (ssd_models_dir or "").strip().strip('"')
+        if cleaned_local:
+            resolved_local = resolve_local_gguf_folder(cleaned_local, cleaned_ssd)
+            if resolved_local and os.path.isdir(resolved_local):
+                folders.append(resolved_local)
+        if cleaned_ssd:
+            ssd_p = Path(os.path.expanduser(cleaned_ssd))
+            if ssd_p.is_dir():
+                try:
+                    has_ggufs = bool(scan_local_gguf_folder(str(ssd_p), max_depth=2))
+                except Exception:
+                    has_ggufs = False
+                if has_ggufs:
+                    s = str(ssd_p.resolve())
+                    if s not in folders:
+                        folders.append(s)
+        return folders
+
     def ensure_server_running(
         self,
         *,
@@ -727,12 +962,18 @@ class ManagedMagnitudeRuntime:
             self._env = env
             self._ssd_root = ssd_root
 
+            candidate_folders = self._collect_candidate_local_folders(ssd_models_dir, local_gguf_dir)
+
             if self._proc is not None and self._proc.poll() is None and self.probe_health(timeout=1.5):
+                if candidate_folders:
+                    self.register_local_model_folders(candidate_folders, progress_cb=log)
                 return self._api_base
 
             if self.probe_health(timeout=1.5):
                 self._owns_process = False
                 log(f"Connected to existing healthy Magnitude server at {self._origin}.")
+                if candidate_folders:
+                    self.register_local_model_folders(candidate_folders, progress_cb=log)
                 return self._api_base
 
             # Clean up any dead prior managed child
@@ -781,6 +1022,8 @@ class ManagedMagnitudeRuntime:
                     )
                 if self.probe_health(timeout=1.5):
                     log(f"Magnitude server ready at {self._api_base}.")
+                    if candidate_folders:
+                        self.register_local_model_folders(candidate_folders, progress_cb=log)
                     return self._api_base
                 time.sleep(0.25)
 
@@ -831,6 +1074,13 @@ class ManagedMagnitudeRuntime:
         with self._lock:
             served = self.fetch_served_models()
             matched = self._match_served_model(requested, served)
+            if matched is None and (time.monotonic() - self._last_folder_register_ts) < 10.0:
+                for _ in range(3):
+                    time.sleep(0.4)
+                    served = self.fetch_served_models()
+                    matched = self._match_served_model(requested, served)
+                    if matched is not None:
+                        break
             if matched is None:
                 if not auto_pull:
                     avail = ", ".join(str(m.get("id") or "") for m in served[:12]) or "(none)"
