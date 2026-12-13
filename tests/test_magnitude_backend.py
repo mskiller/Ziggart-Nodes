@@ -58,11 +58,11 @@ def test_find_magnitude_binary_priority(tmp_path: Path, monkeypatch: pytest.Monk
 
     exe_name = "magnitude.exe" if os.name == "nt" else "magnitude"
     bin_root = tmp_path / "bin" / "magnitude"
-    ver_dir = bin_root / "0.3.29"
+    ver_dir = bin_root / "cli" / "0.3.29"
     ver_dir.mkdir(parents=True)
     portable_exe = ver_dir / exe_name
     portable_exe.write_bytes(b"portable")
-    (bin_root / "current").write_text("0.3.29\n", encoding="utf-8")
+    (bin_root / "cli" / "current").write_text("0.3.29\n", encoding="utf-8")
 
     env_exe = tmp_path / "env_dir" / exe_name
     env_exe.parent.mkdir(parents=True)
@@ -140,7 +140,10 @@ def test_download_magnitude_runtime_verifies_sha256_and_promotes(tmp_path: Path,
     installed = Path(installed_path)
     assert installed.is_file()
     assert installed.name == exe_name
-    assert (tmp_path / "mag" / "current").read_text(encoding="utf-8").strip() == "0.3.29"
+    # Magnitude's standalone check requires .../cli/<version>/magnitude(.exe)
+    assert installed.parent.name == "0.3.29"
+    assert installed.parent.parent.name == "cli"
+    assert (tmp_path / "mag" / "cli" / "current").read_text(encoding="utf-8").strip() == "0.3.29"
     assert installed.read_bytes() == b"MZ-fake-magnitude-binary"
 
 
@@ -511,3 +514,98 @@ def test_managed_runtime_registers_local_folders_via_cli(tmp_path: Path, monkeyp
         len(cmd) >= 5 and cmd[1:4] == ["models", "folders", "add"] and Path(cmd[4]) == gguf_dir.resolve()
         for cmd in cli_calls
     )
+
+
+def test_find_magnitude_binary_auto_migrates_legacy_layout_to_cli_subdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import magnitude_backend as mb
+
+    exe_name = "magnitude.exe" if os.name == "nt" else "magnitude"
+    svc_name = "magnitude-service.exe" if os.name == "nt" else "magnitude-service"
+    bin_root = tmp_path / "bin" / "magnitude"
+    legacy_ver = bin_root / "0.3.29"
+    legacy_ver.mkdir(parents=True)
+    (legacy_ver / exe_name).write_bytes(b"legacy-exe")
+    (legacy_ver / svc_name).write_bytes(b"legacy-svc")
+    (bin_root / "current").write_text("0.3.29\n", encoding="utf-8")
+
+    monkeypatch.setattr(mb, "DEFAULT_MAGNITUDE_BIN_DIR", str(bin_root))
+    monkeypatch.setattr(mb.shutil, "which", lambda _: None)
+    monkeypatch.delenv("ZIGGART_MAGNITUDE_PATH", raising=False)
+
+    found = Path(mb.find_magnitude_binary())
+    assert found.is_file()
+    assert found.parent.name == "0.3.29"
+    assert found.parent.parent.name == "cli"
+    assert (found.parent / svc_name).is_file()
+    assert (bin_root / "cli" / "current").read_text(encoding="utf-8").strip() == "0.3.29"
+
+
+def test_extract_modalities_reads_nested_architecture_field():
+    import magnitude_backend as mb
+
+    entry = {
+        "id": "local:qwen4-35b-a3b-q8_0:a68ed44e2834",
+        "name": "Qwen4 35B A3B",
+        "architecture": {
+            "input_modalities": ["text", "image"],
+            "output_modalities": ["text"],
+        },
+    }
+    assert mb._extract_modalities(entry) == ("text", "image")
+
+
+def test_ensure_model_available_matches_local_display_and_variant_and_waits_for_assessment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import magnitude_backend as mb
+
+    exe = tmp_path / ("magnitude.exe" if os.name == "nt" else "magnitude")
+    exe.write_bytes(b"fake")
+    rt = mb.ManagedMagnitudeRuntime()
+    rt._binary_path = str(exe)
+    rt._ssd_root = tmp_path
+    rt._env = dict(os.environ)
+
+    poll_state = {"n": 0}
+
+    def fake_run(cmd, **kwargs):
+        if cmd[1:3] == ["models", "list"]:
+            poll_state["n"] += 1
+            settled = poll_state["n"] >= 2
+            doc = {
+                "preparation": {"assessment": {"complete": settled}},
+                "models": [
+                    {
+                        "modelId": "local:qwen4-35b-a3b-q8_0:a68ed44e2834",
+                        "legacyAliases": [],
+                        "presentation": {
+                            "displayName": "Qwen4 35B A3B",
+                            "variantLabel": "UD-Q8_K_XL",
+                        },
+                        "servingState": {"_tag": "Assessed" if settled else "Assessing"},
+                    }
+                ],
+            }
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(doc), stderr="")
+        raise AssertionError(f"Unexpected CLI call: {cmd}")
+
+    def fake_fetch():
+        if poll_state["n"] < 2:
+            return []
+        return [
+            {
+                "id": "local:qwen4-35b-a3b-q8_0:a68ed44e2834",
+                "name": "Qwen4 35B A3B",
+                "architecture": {"input_modalities": ["text", "image"]},
+            }
+        ]
+
+    monkeypatch.setattr(mb.subprocess, "run", fake_run)
+    monkeypatch.setattr(rt, "fetch_served_models", fake_fetch)
+    monkeypatch.setattr(mb.time, "sleep", lambda _s: None)
+
+    info = rt.ensure_model_available("Qwen4-35B-A3B-UD-Q8_K_XL", auto_pull=False)
+    assert info["id"] == "local:qwen4-35b-a3b-q8_0:a68ed44e2834"
+    assert info["input_modalities"] == ["text", "image"]

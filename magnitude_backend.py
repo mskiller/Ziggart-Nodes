@@ -219,12 +219,39 @@ def find_magnitude_binary(custom_path: str = "") -> str:
                 candidates.append(cleaned)
 
     bin_root = Path(DEFAULT_MAGNITUDE_BIN_DIR)
-    current_marker = bin_root / "current"
-    if current_marker.is_file():
+    cli_root = bin_root / "cli"
+    cli_current = cli_root / "current"
+    if cli_current.is_file():
         try:
-            ver = current_marker.read_text(encoding="utf-8").strip()
+            ver = cli_current.read_text(encoding="utf-8").strip()
             if ver and "/" not in ver and "\\" not in ver and ".." not in ver:
-                candidates.append(str(bin_root / ver / exe_name))
+                candidates.append(str(cli_root / ver / exe_name))
+        except OSError:
+            pass
+
+    # Auto-migrate legacy bin/magnitude/<version>/ layout to bin/magnitude/cli/<version>/
+    # (Magnitude's standalone check requires the parent of <version>/ to be named 'cli').
+    legacy_current = bin_root / "current"
+    if legacy_current.is_file():
+        try:
+            ver = legacy_current.read_text(encoding="utf-8").strip()
+            if ver and "/" not in ver and "\\" not in ver and ".." not in ver:
+                legacy_ver_dir = bin_root / ver
+                target_ver_dir = cli_root / ver
+                if (legacy_ver_dir / exe_name).is_file():
+                    cli_root.mkdir(parents=True, exist_ok=True)
+                    if not (target_ver_dir / exe_name).is_file():
+                        if target_ver_dir.exists():
+                            shutil.rmtree(target_ver_dir, ignore_errors=True)
+                        shutil.move(str(legacy_ver_dir), str(target_ver_dir))
+                    tmp_cur = cli_root / f".current-{os.getpid()}.tmp"
+                    tmp_cur.write_text(f"{ver}\n", encoding="utf-8")
+                    os.replace(str(tmp_cur), str(cli_current))
+                    try:
+                        legacy_current.unlink()
+                    except OSError:
+                        pass
+                    candidates.append(str(target_ver_dir / exe_name))
         except OSError:
             pass
 
@@ -384,16 +411,18 @@ def download_magnitude_runtime(
         if expected_bytes <= 0 or expected_bytes > _MAX_ARCHIVE_BYTES:
             raise MagnitudeBackendError(f"Manifest has invalid byte size for '{expected_filename}'.")
 
-        version_dir = target_root / version
+        # Magnitude's standalone runtime check requires .../cli/<version>/magnitude(.exe)
+        cli_root = target_root / "cli"
+        version_dir = cli_root / version
         existing_exe = version_dir / exe_name
         if existing_exe.is_file():
-            target_root.mkdir(parents=True, exist_ok=True)
-            (target_root / "current").write_text(f"{version}\n", encoding="utf-8")
+            cli_root.mkdir(parents=True, exist_ok=True)
+            (cli_root / "current").write_text(f"{version}\n", encoding="utf-8")
             return str(existing_exe.resolve())
 
-        target_root.mkdir(parents=True, exist_ok=True)
-        staging_dir = target_root / f".staging-{version}-{os.getpid()}"
-        archive_file = target_root / f".download-{version}-{os.getpid()}.tar.gz"
+        cli_root.mkdir(parents=True, exist_ok=True)
+        staging_dir = cli_root / f".staging-{version}-{os.getpid()}"
+        archive_file = cli_root / f".download-{version}-{os.getpid()}.tar.gz"
         if staging_dir.exists():
             shutil.rmtree(staging_dir, ignore_errors=True)
         if archive_file.exists():
@@ -436,9 +465,9 @@ def download_magnitude_runtime(
             final_rel = staged_exe.relative_to(staging_dir)
             final_exe = version_dir / final_rel
 
-            tmp_current = target_root / f".current-{os.getpid()}.tmp"
+            tmp_current = cli_root / f".current-{os.getpid()}.tmp"
             tmp_current.write_text(f"{version}\n", encoding="utf-8")
-            os.replace(str(tmp_current), str(target_root / "current"))
+            os.replace(str(tmp_current), str(cli_root / "current"))
             log(f"Magnitude {version} portable runtime ready at {final_exe}.")
             return str(final_exe.resolve())
         finally:
@@ -680,12 +709,14 @@ def prepare_magnitude_env(
                 extra_dirs.append(norm)
 
     resolved_local = resolve_local_gguf_folder(local_gguf_dir, ssd_models_dir)
+    has_explicit_local = False
     if resolved_local:
         local_path = Path(resolved_local)
         if local_path.is_dir():
             s = str(local_path.resolve())
             if s not in extra_dirs:
                 extra_dirs.append(s)
+            has_explicit_local = True
             # Also add parent folder if user pointed directly at a single model subfolder
             if cleaned_ssd := (ssd_models_dir or "").strip().strip('"'):
                 ssd_p = Path(os.path.expanduser(cleaned_ssd))
@@ -694,9 +725,10 @@ def prepare_magnitude_env(
                     if ssd_s not in extra_dirs:
                         extra_dirs.append(ssd_s)
 
-    for comfy_dir in _discover_default_local_gguf_dirs():
-        if comfy_dir not in extra_dirs:
-            extra_dirs.append(comfy_dir)
+    if not has_explicit_local:
+        for comfy_dir in _discover_default_local_gguf_dirs():
+            if comfy_dir not in extra_dirs:
+                extra_dirs.append(comfy_dir)
 
     models_section = existing_cfg.get("models")
     if not isinstance(models_section, dict):
@@ -775,8 +807,13 @@ def _normalize_model_match_key(value: str) -> str:
 
 def _extract_modalities(entry: dict[str, Any]) -> tuple[str, ...]:
     raw = entry.get("input_modalities") or entry.get("modalities")
-    if isinstance(raw, (list, tuple)):
+    if isinstance(raw, (list, tuple)) and raw:
         return tuple(str(x).strip().lower() for x in raw if str(x).strip())
+    arch = entry.get("architecture")
+    if isinstance(arch, dict):
+        arch_mods = arch.get("input_modalities") or arch.get("modalities")
+        if isinstance(arch_mods, (list, tuple)) and arch_mods:
+            return tuple(str(x).strip().lower() for x in arch_mods if str(x).strip())
     caps = entry.get("capabilities")
     if isinstance(caps, dict):
         if caps.get("vision") is True or caps.get("image") is True:
@@ -1040,22 +1077,100 @@ class ManagedMagnitudeRuntime:
         req_low = req_clean.lower()
         req_norm = _normalize_model_match_key(req_clean)
 
-        # 1. Exact case-insensitive match
+        # 1. Exact case-insensitive match on id or name
         for entry in served:
             eid = str(entry.get("id") or "").strip()
-            if eid.lower() == req_low:
+            ename = str(entry.get("name") or "").strip()
+            if eid.lower() == req_low or (ename and ename.lower() == req_low):
                 return entry
-        # 2. Normalized alphanumeric match (e.g. qwen4-35b-a3b vs Qwen4_35B_A3B)
+        # 2. Normalized alphanumeric match on id or name
         for entry in served:
             eid = str(entry.get("id") or "").strip()
-            if req_norm and _normalize_model_match_key(eid) == req_norm:
+            ename = str(entry.get("name") or "").strip()
+            if req_norm and (
+                _normalize_model_match_key(eid) == req_norm
+                or (ename and _normalize_model_match_key(ename) == req_norm)
+            ):
                 return entry
-        # 3. Substring match on normalized key (e.g. quant suffix or owner/repo)
+        # 3. Substring match on normalized id or name
         for entry in served:
             eid = str(entry.get("id") or "").strip()
+            ename = str(entry.get("name") or "").strip()
             enorm = _normalize_model_match_key(eid)
-            if req_norm and len(req_norm) >= 6 and (req_norm in enorm or enorm in req_norm):
+            nnorm = _normalize_model_match_key(ename)
+            if req_norm and len(req_norm) >= 6 and (
+                req_norm in enorm
+                or (enorm and enorm in req_norm)
+                or (nnorm and len(nnorm) >= 6 and (req_norm in nnorm or nnorm in req_norm))
+            ):
                 return entry
+        return None
+
+    def _fetch_cli_models_inventory(self) -> dict[str, Any]:
+        """Run `magnitude models list --json --all` to inspect canonical IDs and assessment status."""
+        if not self._binary_path or not os.path.isfile(self._binary_path):
+            return {}
+        run_kwargs: dict[str, Any] = {
+            "env": self._env or dict(os.environ),
+            "capture_output": True,
+            "text": True,
+            "timeout": 20.0,
+        }
+        if os.name == "nt":
+            run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        try:
+            res = subprocess.run(
+                [self._binary_path, "models", "list", "--json", "--all"],
+                **run_kwargs,
+            )
+            if res.returncode != 0 or not (res.stdout or "").strip():
+                return {}
+            doc = json.loads(res.stdout)
+            return doc if isinstance(doc, dict) else {}
+        except Exception:
+            return {}
+
+    def _match_cli_model(self, requested_id: str, cli_models: list[dict[str, Any]]) -> dict[str, Any] | None:
+        req_clean = (requested_id or "").strip()
+        if not req_clean or not cli_models:
+            return None
+        req_low = req_clean.lower()
+        req_norm = _normalize_model_match_key(req_clean)
+
+        def _keys_for(entry: dict[str, Any]) -> tuple[list[str], list[str]]:
+            mid = str(entry.get("modelId") or "").strip()
+            pres = entry.get("presentation") if isinstance(entry.get("presentation"), dict) else {}
+            dname = str(pres.get("displayName") or "").strip()
+            vlabel = str(pres.get("variantLabel") or "").strip()
+            aliases = [str(a).strip() for a in (entry.get("legacyAliases") or []) if str(a).strip()]
+            combined = f"{dname}-{vlabel}" if dname and vlabel else dname
+            raw_keys = [k for k in (mid, combined, dname, *aliases) if k]
+            norm_keys = [_normalize_model_match_key(k) for k in raw_keys if _normalize_model_match_key(k)]
+            return raw_keys, norm_keys
+
+        # 1. Exact case-insensitive match
+        for entry in cli_models:
+            if not isinstance(entry, dict):
+                continue
+            raw_keys, _ = _keys_for(entry)
+            if any(k.lower() == req_low for k in raw_keys):
+                return entry
+        # 2. Exact normalized match (e.g. Qwen4-35B-A3B-UD-Q8_K_XL == "Qwen4 35B A3B" + "UD-Q8_K_XL")
+        for entry in cli_models:
+            if not isinstance(entry, dict):
+                continue
+            _, norm_keys = _keys_for(entry)
+            if req_norm and req_norm in norm_keys:
+                return entry
+        # 3. Substring match on normalized keys
+        for entry in cli_models:
+            if not isinstance(entry, dict):
+                continue
+            _, norm_keys = _keys_for(entry)
+            if req_norm and len(req_norm) >= 6:
+                for nk in norm_keys:
+                    if len(nk) >= 6 and (req_norm in nk or nk in req_norm):
+                        return entry
         return None
 
     def ensure_model_available(
@@ -1074,13 +1189,58 @@ class ManagedMagnitudeRuntime:
         with self._lock:
             served = self.fetch_served_models()
             matched = self._match_served_model(requested, served)
-            if matched is None and (time.monotonic() - self._last_folder_register_ts) < 10.0:
-                for _ in range(3):
-                    time.sleep(0.4)
-                    served = self.fetch_served_models()
-                    matched = self._match_served_model(requested, served)
-                    if matched is not None:
+
+            # Check Magnitude CLI inventory (`models list --json --all`) to resolve local
+            # displayName + variantLabel (e.g. Qwen4-35B-A3B-UD-Q8_K_XL -> local:qwen4-35b-a3b-q8_0:...)
+            # and wait cleanly while Magnitude finishes background hardware assessment.
+            if matched is None:
+                cli_canonical_id = ""
+                logged_assess = False
+                for _attempt in range(60):
+                    cli_doc = self._fetch_cli_models_inventory()
+                    cli_models = cli_doc.get("models") if isinstance(cli_doc.get("models"), list) else []
+                    cli_hit = self._match_cli_model(requested, cli_models)
+                    if cli_hit is not None:
+                        cli_canonical_id = str(cli_hit.get("modelId") or "").strip()
+                        serving_tag = str(
+                            (cli_hit.get("servingState") or {}).get("_tag") or ""
+                        ).strip().lower()
+                        served = self.fetch_served_models()
+                        matched = (
+                            self._match_served_model(cli_canonical_id, served)
+                            or self._match_served_model(requested, served)
+                        )
+                        if matched is not None:
+                            break
+                        if serving_tag == "assessing":
+                            if not logged_assess:
+                                log(
+                                    f"Waiting for Magnitude to finish assessing local model "
+                                    f"'{cli_canonical_id or requested}'..."
+                                )
+                                logged_assess = True
+                            time.sleep(0.5)
+                            continue
+                        # Model exists in CLI inventory and is not assessing; break and check served once more
                         break
+
+                    prep = cli_doc.get("preparation") if isinstance(cli_doc.get("preparation"), dict) else {}
+                    assess_done = bool((prep.get("assessment") or {}).get("complete", True))
+                    disc_done = bool((prep.get("discovery") or {}).get("complete", True))
+                    if (not assess_done or not disc_done) and (
+                        (time.monotonic() - self._last_folder_register_ts) < 30.0 or _attempt < 6
+                    ):
+                        if not logged_assess:
+                            log("Waiting for Magnitude local model discovery & assessment...")
+                            logged_assess = True
+                        time.sleep(0.5)
+                        continue
+                    break
+
+                if matched is None and cli_canonical_id:
+                    served = self.fetch_served_models()
+                    matched = self._match_served_model(cli_canonical_id, served)
+
             if matched is None:
                 if not auto_pull:
                     avail = ", ".join(str(m.get("id") or "") for m in served[:12]) or "(none)"
