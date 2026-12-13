@@ -216,6 +216,55 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
             },
         },
     },
+    "Qwen3.8-Flash-Next (180B-A6B)": {
+        "family": "Qwen 3.8 MoE",
+        "supports_native_thinking": True,
+        "notes": "Magnitude SSD-tiered 180B / 6B active multimodal MoE (256K ctx); ultra-rich visual reasoning & attribute lock.",
+        "non_thinking": {
+            "system": (
+                "You are an elite Krea 2 visual prompt director targeting the Qwen3-VL-4B text encoder. "
+                "Exploit fine-grained compositional precision, tactile material vocabulary, exact spatial contact "
+                "anchors, and natural optical framing. " + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": (
+                "Transform this image into a clean, attribute-locked Krea 2 prompt with vivid materials, "
+                "lighting geometry, and camera optics. " + _KREA2_USER_FLOW
+            ),
+            "sampling": {
+                "temperature": 0.7,
+                "top_p": 0.8,
+                "top_k": 20,
+                "min_p": 0.0,
+                "repeat_penalty": 1.0,
+                "presence_penalty": 1.5,
+                "max_tokens": 768,
+                "context_size": 16384,
+            },
+        },
+        "thinking": {
+            "system": (
+                "You are an elite Krea 2 visual prompt director targeting the Qwen3-VL-4B text encoder. "
+                "In your internal thinking pass, audit subject identity and per-subject attribute ownership, "
+                "micro-textures, foreground/midground/background contact anchors, directional light and shadows, "
+                "lens optics, exact quoted typography, and positive-only phrasing under 512 tokens. "
+                "After thinking, " + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": (
+                "Perform a structured internal visual audit of composition, materials, lighting, and exact text, "
+                "then emit ONLY the single final Krea 2 prompt paragraph. " + _KREA2_USER_FLOW
+            ),
+            "sampling": {
+                "temperature": 1.0,
+                "top_p": 0.95,
+                "top_k": 20,
+                "min_p": 0.0,
+                "repeat_penalty": 1.0,
+                "presence_penalty": 0.0,
+                "max_tokens": 3072,
+                "context_size": 16384,
+            },
+        },
+    },
     "Qwen4-35B-A3B": {
         "family": "Qwen 4",
         "supports_native_thinking": True,
@@ -648,6 +697,55 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
             },
         },
     },
+    "GLM-5.3-Flash (321B-A18B)": {
+        "family": "GLM-5.3 MoE",
+        "supports_native_thinking": True,
+        "notes": "Magnitude SSD-tiered 321B / 18B active multimodal MoE (1M ctx, hybrid linear/latent attention); English-locked.",
+        "non_thinking": {
+            "system": (
+                "CRITICAL LANGUAGE RULE: Respond strictly in natural English only; never output Chinese text. "
+                "You are an expert Krea 2 visual prompt director for the Qwen3-VL-4B text encoder. "
+                + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": (
+                "Write a direct, vivid English Krea 2 prompt capturing subjects, tactile materials, spatial "
+                "depth, lighting, and camera optics with zero preamble. " + _KREA2_USER_FLOW
+            ),
+            "sampling": {
+                "temperature": 0.6,
+                "top_p": 0.9,
+                "top_k": 40,
+                "min_p": 0.0,
+                "repeat_penalty": 1.05,
+                "presence_penalty": 0.0,
+                "max_tokens": 1024,
+                "context_size": 16384,
+            },
+        },
+        "thinking": {
+            "system": (
+                "CRITICAL LANGUAGE RULE: Reason strictly in English inside <think>...</think> and write the "
+                "final Krea 2 prompt strictly in English. Never switch to Chinese. "
+                "You are an expert Krea 2 visual prompt director for the Qwen3-VL-4B text encoder. "
+                "Audit subject attributes, materials, physical contact anchors, lighting, optics, and exact "
+                "quoted text inside <think>, then " + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": (
+                "Reason in English through the scene layers, materials, lighting, and typography, then emit "
+                "ONLY the single final English Krea 2 plain-text prompt. " + _KREA2_USER_FLOW
+            ),
+            "sampling": {
+                "temperature": 0.8,
+                "top_p": 0.9,
+                "top_k": 40,
+                "min_p": 0.0,
+                "repeat_penalty": 1.05,
+                "presence_penalty": 0.0,
+                "max_tokens": 4096,
+                "context_size": 16384,
+            },
+        },
+    },
     "Inkling-2-Mini": {
         "family": "Inkling 2",
         "supports_native_thinking": True,
@@ -685,6 +783,153 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
                 "min_p": 0.0,
                 "repeat_penalty": 1.0,
                 "presence_penalty": 0.4,
+                "max_tokens": 4096,
+                "context_size": 16384,
+            },
+        },
+    },
+    "Inkling-2-Small": {
+        "family": "Inkling 2",
+        "supports_native_thinking": True,
+        "notes": "Magnitude Inkling 2 Small multimodal MoE; higher visual detail & scene synthesis than Inkling-2-Mini.",
+        "non_thinking": {
+            "system": (
+                "Thinking effort level: minimal\n"
+                "You are a factual Krea 2 prompt writer for Qwen3-VL-4B. "
+                "Capture subjects, tactile materials, spatial anchors, lighting, and camera framing in one plain-text paragraph."
+            ),
+            "user": (
+                "Describe the visible scene cleanly as a direct Krea 2 generation prompt. " + _KREA2_USER_FLOW
+            ),
+            "sampling": {
+                "temperature": 0.7,
+                "top_p": 0.9,
+                "top_k": 20,
+                "min_p": 0.0,
+                "repeat_penalty": 1.0,
+                "presence_penalty": 0.0,
+                "max_tokens": 1024,
+                "context_size": 16384,
+            },
+        },
+        "thinking": {
+            "system": (
+                "Thinking effort level: low\n"
+                "You are a factual Krea 2 prompt writer for Qwen3-VL-4B. "
+                "Verify subject identity, textures, contact anchors, lighting, optics, and exact quoted text briefly, "
+                "then output one clean plain-text paragraph."
+            ),
+            "user": (
+                "Verify subject details, surface textures, spatial layout, and positive phrasing briefly, then "
+                "output ONLY the final plain-text Krea 2 paragraph. " + _KREA2_USER_FLOW
+            ),
+            "sampling": {
+                "temperature": 0.8,
+                "top_p": 0.9,
+                "top_k": 20,
+                "min_p": 0.0,
+                "repeat_penalty": 1.0,
+                "presence_penalty": 0.3,
+                "max_tokens": 4096,
+                "context_size": 16384,
+            },
+        },
+    },
+    "Nemotron-3.5-Super-VL (120B-A12B)": {
+        "family": "Nemotron 3.5 VL",
+        "supports_native_thinking": True,
+        "notes": "NVIDIA 120B / 12B active hybrid MoE VLM (1M ctx); elite spatial grounding, GUI/document OCR, and dense scene fidelity.",
+        "non_thinking": {
+            "system": (
+                "You are an expert Krea 2 visual prompt engineer writing for the Qwen3-VL-4B text encoder. "
+                "Excel at spatial grounding, exact object placement, crisp material textures, and verbatim "
+                "double-quoted transcription of visible typography or UI text. " + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": (
+                "Ground every subject, surface texture, spatial relationship, lighting direction, and visible "
+                "text element into one cohesive Krea 2 prompt. " + _KREA2_USER_FLOW
+            ),
+            "sampling": {
+                "temperature": 0.6,
+                "top_p": 0.95,
+                "top_k": 40,
+                "min_p": 0.0,
+                "repeat_penalty": 1.0,
+                "presence_penalty": 0.0,
+                "max_tokens": 1024,
+                "context_size": 16384,
+            },
+        },
+        "thinking": {
+            "system": (
+                "You are an expert Krea 2 visual prompt engineer writing for the Qwen3-VL-4B text encoder. "
+                "Inside internal thinking, verify spatial geometry, left-to-right subject grounding, tactile "
+                "surface finishes, light sources, camera lens characteristics, and exact quoted typography, "
+                "then synthesize under 512 tokens with strictly positive wording. After thinking, "
+                + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": (
+                "Analyze spatial grounding, fine textures, lighting geometry, and exact text inside your "
+                "thinking pass, then emit ONLY the final Krea 2 prompt paragraph. " + _KREA2_USER_FLOW
+            ),
+            "sampling": {
+                "temperature": 0.7,
+                "top_p": 0.95,
+                "top_k": 40,
+                "min_p": 0.0,
+                "repeat_penalty": 1.0,
+                "presence_penalty": 0.0,
+                "max_tokens": 4096,
+                "context_size": 16384,
+            },
+        },
+    },
+    "DeepSeek-V4.1-Flash (Text-Only MoE)": {
+        "family": "DeepSeek V4.1 MoE",
+        "supports_native_thinking": True,
+        "notes": "Magnitude SSD-tiered text-only reasoning MoE; ideal for Krea 2 prompt expansion, wildcard harmonizing, and chat (no image input).",
+        "non_thinking": {
+            "system": (
+                "You are an expert text-only Krea 2 prompt architect writing for the Qwen3-VL-4B text encoder. "
+                "Expand or harmonize user scene notes and wildcard concepts into vivid, physically grounded prose. "
+                + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": (
+                "Rewrite and expand the provided scene concept into one cohesive, physically grounded Krea 2 "
+                "generation prompt following this exact order: (1) subject, identity, expression, and action; "
+                "(2) attire and concrete tactile materials; (3) setting and physical contact anchors; "
+                "(4) directional lighting and atmosphere; (5) camera angle, lens, and depth of field; "
+                "(6) artistic medium and color palette. Use strictly positive phrasing and output one paragraph only."
+            ),
+            "sampling": {
+                "temperature": 0.6,
+                "top_p": 0.95,
+                "top_k": 40,
+                "min_p": 0.0,
+                "repeat_penalty": 1.0,
+                "presence_penalty": 0.0,
+                "max_tokens": 1024,
+                "context_size": 16384,
+            },
+        },
+        "thinking": {
+            "system": (
+                "You are an expert text-only Krea 2 prompt architect writing for the Qwen3-VL-4B text encoder. "
+                "In your internal thinking pass, resolve conflicting wildcard clauses, lock character-to-outfit "
+                "attribute ownership, enrich tactile materials and lighting physics, remove negations and buzzwords, "
+                "and keep the result tightly under 512 tokens. After thinking, " + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": (
+                "Reason step by step to harmonize all scene concepts, resolve conflicts, and enrich lighting "
+                "and material realism, then emit ONLY the single final Krea 2 plain-text prompt paragraph."
+            ),
+            "sampling": {
+                "temperature": 0.7,
+                "top_p": 0.95,
+                "top_k": 40,
+                "min_p": 0.0,
+                "repeat_penalty": 1.0,
+                "presence_penalty": 0.0,
                 "max_tokens": 4096,
                 "context_size": 16384,
             },

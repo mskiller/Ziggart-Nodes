@@ -31,6 +31,7 @@ EXPECTED_MODELS = [
     "Qwen3.5-9B",
     "Qwen3.5-27B",
     "Qwen3.8-27B",
+    "Qwen3.8-Flash-Next (180B-A6B)",
     "Qwen4-35B-A3B",
     "Qwen3-VL (8B / 32B)",
     "Ornith-1.5-9B",
@@ -40,7 +41,11 @@ EXPECTED_MODELS = [
     "Gemma-4-31B",
     "GLM-4.6V-Flash (9B)",
     "GLM-4.1V-9B-Thinking",
+    "GLM-5.3-Flash (321B-A18B)",
     "Inkling-2-Mini",
+    "Inkling-2-Small",
+    "Nemotron-3.5-Super-VL (120B-A12B)",
+    "DeepSeek-V4.1-Flash (Text-Only MoE)",
     "JoyCaption Beta One",
     "InternVL3.5 (4B / 8B)",
     "MiniCPM-V 4.5 (8B)",
@@ -53,7 +58,7 @@ EXPECTED_MODELS = [
 
 class VLMPromptTemplatesTests(unittest.TestCase):
     def test_all_expected_models_present_in_catalog_and_input_types(self):
-        self.assertEqual(len(EXPECTED_MODELS), 20)
+        self.assertEqual(len(EXPECTED_MODELS), 25)
         catalog_keys = list(vlm_prompt_templates.VLM_PROMPT_TEMPLATES.keys())
         self.assertEqual(catalog_keys, EXPECTED_MODELS)
 
