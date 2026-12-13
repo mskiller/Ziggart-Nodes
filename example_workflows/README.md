@@ -1,10 +1,10 @@
 # Ziggart Nodes — Workflows Exemples (`example_workflows/`)
 
-Ce dossier contient **25 workflows ComfyUI prêts à charger** (`.json`, glisser-déposer directement dans ComfyUI ou accessibles depuis le menu **Workflow -> Browse Templates -> Ziggart-Nodes**) couvrant **l'intégralité des 76 nœuds Ziggart** dans tous leurs modes et cas d'usage.
+Ce dossier contient **26 workflows ComfyUI prêts à charger** (`.json`, glisser-déposer directement dans ComfyUI ou accessibles depuis le menu **Workflow -> Browse Templates -> Ziggart-Nodes**) couvrant **l'intégralité des 78 nœuds Ziggart** dans tous leurs modes et cas d'usage.
 
 ---
 
-## Liste des 25 Workflows et des Usages Couverts
+## Liste des 26 Workflows et des Usages Couverts
 
 ### 1. [`01_Wildcards_3_Ways_and_LoRA_Encode.json`](./01_Wildcards_3_Ways_and_LoRA_Encode.json)
 Tour complet des **5 nœuds de génération par Wildcards** et de leurs différents modes :
@@ -239,7 +239,7 @@ Pipeline de raffinement géométrique haute définition **Direct3D-V3 Latent-Fre
 ### 20. [`20_VLM_Prompt_Templates_Krea2_and_Vision_Pipeline.json`](./20_VLM_Prompt_Templates_Krea2_and_Vision_Pipeline.json)
 Pipeline complet de **Templates Éditables par Modèle VLM pour Krea 2 (`Qwen3-VL-4B` CLIP)** (`Ziggart/LLM`) :
 - **`ZiggartGGUFVisionPromptTemplates` (`GGUF Vision Prompt Templates (Krea2)`)** :
-  - Fournit des prompts système/utilisateur préconstruits et éditables ainsi que les paramètres d'échantillonnage et pénalités officiellement recommandés (`temperature`, `top_p`, `top_k`, `min_p`, `repeat_penalty`, `presence_penalty`, `max_tokens`, `context_size`) pour **19 VLM open-source** (`Qwen3.5-9B/27B`, `Qwen3.8-27B`, `Qwen3-VL`, `Ornith-1.5-9B`, `Gemma-4-E4B/12B/26B-A4B/31B`, `GLM-4.6V-Flash`, `GLM-4.1V-9B-Thinking`, `Inkling-2-Mini`, `JoyCaption Beta One`, `InternVL3.5`, `MiniCPM-V 4.5`, `Ministral-3`, `Pixtral-12B`, `MiMo-VL-7B`, et fallback universel) avec bascule **Thinking / Non-Thinking** et niveau de détail (`short`, `medium`, `detailed`).
+  - Fournit des prompts système/utilisateur préconstruits et éditables ainsi que les paramètres d'échantillonnage et pénalités officiellement recommandés (`temperature`, `top_p`, `top_k`, `min_p`, `repeat_penalty`, `presence_penalty`, `max_tokens`, `context_size`, `reasoning_effort`) pour **25 VLM & MoE open-source** (`Qwen3.5-9B/27B`, `Qwen3.8-27B`, `Qwen3.8-Flash-Next (180B-A6B)`, `Qwen4-35B-A3B`, `Qwen3-VL`, `Ornith-1.5-9B`, `Gemma-4-E4B/12B/26B-A4B/31B`, `GLM-4.6V-Flash`, `GLM-4.1V-9B-Thinking`, `GLM-5.3-Flash (321B-A18B)`, `Inkling-2-Mini`, `Inkling-2-Small`, `Nemotron-3.5-Super-VL (120B-A12B)`, `DeepSeek-V4.1-Flash (Text-Only MoE)`, `JoyCaption Beta One`, `InternVL3.5`, `MiniCPM-V 4.5`, `Ministral-3`, `Pixtral-12B`, `MiMo-VL-7B`, et fallback universel) avec bascule **Thinking / Non-Thinking** et niveau de détail (`short`, `medium`, `detailed`).
 - **Branche A (Câblage 1-Fil `prompt_bundle`, Non-Thinking)** :
   - `Qwen3.5-9B` (`thinking_mode = False`, `detail_level = "medium"`) relié en 1 seul câble `prompt_bundle` à `ZiggartGGUFVisionPrompt` $\rightarrow$ `ZiggartGGUFVisionPromptChatGate` $\rightarrow$ `CLIPTextEncode` $\rightarrow$ `KSampler` $\rightarrow$ `SaveImage`.
 - **Branche B (Câblage Individuel, Thinking)** :
@@ -282,6 +282,14 @@ Pipeline **Suppression d'Arrière-Plan Haute Précision (`Ziggart/Detector`)** b
 - **Branche A — `ZiggartBENRemoveBackground` (BEN2 + `refine_foreground`)** : Télécharge automatiquement `BEN2_Base.safetensors` (~380 Mo) dans `ComfyUI/models/rembg/`, affine les couleurs de bordure sur GPU (`refine_foreground = True`, `defringe_strength`), et exporte la découpe `transparent (RGBA)` + le masque alpha.
 - **Branche B — `ZiggartBENRemoveBackground` (BEN3 DINOv3 Multi-Hypothèses)** : Utilise `ben3.pth` (encodeur DINOv3 ViT-B/16 + décodeur DPT à 3 hypothèses, `transformers>=4.56.0`) avec sélection automatique par tête de score (`auto (best score)`) et compositing `chroma_green`.
 - **Branche C — `ZiggartAlphaMatteAndCutout` (`backend = "ben_gpu"`)** : Utilise directement BEN2/BEN3/BEN1 dans le nœud Studio avec recadrage serré (`crop_to_subject = True`).
+
+---
+
+### 26. [`26_Magnitude_SSD_MoE_Chat_and_Vision.json`](./26_Magnitude_SSD_MoE_Chat_and_Vision.json)
+Pipeline **Grands Modèles MoE sur SSD NVMe via Magnitude (`Ziggart/LLM`, zéro installation manuelle)** :
+- **`ZiggartMagnitudeMoELoader` (`Ziggart Magnitude MoE Loader (SSD Auto-Install)`)** : Télécharge automatiquement et vérifie par **SHA-256** le runtime portable `magnitude-cli-only` dans `Ziggart-nodes/bin/magnitude/`, configure le stockage SSD (`ssd_models_dir`, par défaut `<ComfyUI>/models/magnitude`) ainsi que la découverte des `.gguf` + `mmproj` locaux, gère `magnitude serve` et libère la VRAM (`stop_model` / `stop_server` / `keep_warm`) avant/après la diffusion ComfyUI. Compatible avec tous les modèles MoE du catalogue (`Qwen4 35B-A3B`, `Gemma 4 26B-A4B`, `Qwen3.8 Flash Next 180B-A6B`, `Nemotron 3.5 Super VL 120B-A12B`, `GLM-5.3 Flash 321B-A18B`, `Inkling 2 Small`, `DeepSeek V4.1 Flash`) ou tout dépôt Hugging Face / GGUF local.
+- **Branche A — Vision Multimodale + Template (`ZiggartGGUFVisionPromptTemplates` $\rightarrow$ `ZiggartMagnitudeChatVision`)** : Connecte l'image source et un `prompt_bundle` 1-fil (`Qwen4-35B-A3B`) pour analyser l'image avec séparation propre `response` / `thinking`, historique multi-tours (`conversation_id`), et statistiques JSON.
+- **Branche B — Chat Texte Pur (`ZiggartMagnitudeChatVision` sans image)** : Génère des prompts ou discute librement avec le même MoE chargé sur SSD, avec relâchement automatique de la VRAM en fin de passe (`unload_after_run = True`).
 
 
 
