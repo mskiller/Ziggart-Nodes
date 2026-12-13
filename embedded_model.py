@@ -31,12 +31,22 @@ import urllib.request
 import zipfile
 
 if __package__:
+    from .magnitude_backend import (
+        MAGNITUDE_RUNTIME,
+        MagnitudeBackendError,
+        model_supports_vision as magnitude_model_supports_vision,
+    )
     from .ziggart.core.vram import (
         release_aux_vram,
         should_keep_aux_warm,
         should_unload_comfy_for_vlm,
     )
 else:
+    from magnitude_backend import (
+        MAGNITUDE_RUNTIME,
+        MagnitudeBackendError,
+        model_supports_vision as magnitude_model_supports_vision,
+    )
     from ziggart.core.vram import (
         release_aux_vram,
         should_keep_aux_warm,
@@ -380,10 +390,16 @@ class ModelConfig:
     n_cpu_moe: int = 0
     override_tensors: str = ""
     speculative_mtp: bool = False
+    magnitude_path: str = ""
+    magnitude_ssd_dir: str = ""
+    magnitude_local_gguf_dir: str = ""
+    magnitude_auto_download: bool = True
+    magnitude_auto_pull: bool = True
+    magnitude_unload_mode: str = "stop_model"
 
     @property
     def uses_local_vram(self) -> bool:
-        """True for any backend occupying local GPU VRAM (in_process_gguf, auto, llama_server)."""
+        """True for any backend occupying local GPU VRAM (in_process_gguf, auto, llama_server, magnitude)."""
         return not _is_openai_backend(self.backend)
 
 
@@ -1159,6 +1175,9 @@ class EmbeddedModelManager:
         self._server_base_url: str = ""
         self._server_stderr_tail: deque[str] = deque(maxlen=60)
         self._server_stderr_thread: threading.Thread | None = None
+        self._magnitude_active: bool = False
+        self._magnitude_modalities: tuple[str, ...] = ()
+        self._magnitude_resolved_model: str = ""
         self._verbose_cli: bool = False
         self._handler_name: str = ""
         self._arch: str = ""
@@ -1300,6 +1319,8 @@ class EmbeddedModelManager:
         return "unknown"
 
     def _active_openai_url(self) -> str:
+        if self._magnitude_active and self._server_base_url:
+            return self._server_base_url
         if self._server_proc is not None and self._server_base_url:
             return self._server_base_url
         if self._config is not None and _is_openai_backend(getattr(self._config, "backend", "in_process_gguf")):
@@ -1399,6 +1420,16 @@ class EmbeddedModelManager:
                 and cur.api_key == config.api_key
                 and cur.api_model == config.api_model
                 and cur.context_size == config.context_size
+            )
+        if new_backend == "magnitude":
+            if not self._magnitude_active or not self._server_base_url:
+                return False
+            return (
+                cur.api_model == config.api_model
+                and cur.context_size == config.context_size
+                and cur.magnitude_ssd_dir == config.magnitude_ssd_dir
+                and cur.magnitude_local_gguf_dir == config.magnitude_local_gguf_dir
+                and cur.magnitude_unload_mode == config.magnitude_unload_mode
             )
         if self._server_proc is not None:
             if self._server_proc.poll() is not None:
@@ -1660,13 +1691,17 @@ class EmbeddedModelManager:
                     release_ziggart_vram(exclude="vlm")
                     release_aux_vram()
 
-            meta = read_gguf_metadata(config.model_path)
-            arch = str(meta.get("general.architecture") or "").lower()
-            has_chat_template = bool(meta.get("has_chat_template", False))
-
             if should_unload_comfy_for_vlm(explicit_flag=bool(unload_comfy_models)):
                 self._vlm_log("Evicting ComfyUI models from VRAM before VLM load...")
                 release_comfy_vram()
+
+            if backend == "magnitude":
+                self._start_magnitude_server(config)
+                return
+
+            meta = read_gguf_metadata(config.model_path)
+            arch = str(meta.get("general.architecture") or "").lower()
+            has_chat_template = bool(meta.get("has_chat_template", False))
 
             if backend == "llama_server":
                 self._start_llama_server(config, arch)
@@ -2008,6 +2043,57 @@ class EmbeddedModelManager:
                     raise
         return target(**call_kwargs)
 
+    def _start_magnitude_server(self, config: ModelConfig) -> None:
+        t_start = time.perf_counter()
+        requested_model = (config.api_model or "").strip()
+        if not requested_model:
+            raise EmbeddedLlamaError("Magnitude backend requires a model ID (api_model).")
+        try:
+            api_base = MAGNITUDE_RUNTIME.ensure_server_running(
+                binary_path=getattr(config, "magnitude_path", "") or "",
+                auto_download=bool(getattr(config, "magnitude_auto_download", True)),
+                ssd_models_dir=getattr(config, "magnitude_ssd_dir", "") or "",
+                local_gguf_dir=getattr(config, "magnitude_local_gguf_dir", "") or "",
+                startup_timeout=max(60.0, min(300.0, float(getattr(config, "request_timeout", 600.0)))),
+                progress_cb=lambda msg: self._vlm_log(msg, force=True),
+            )
+            model_info = MAGNITUDE_RUNTIME.ensure_model_available(
+                requested_model,
+                auto_pull=bool(getattr(config, "magnitude_auto_pull", True)),
+                progress_cb=lambda msg: self._vlm_log(msg, force=True),
+            )
+        except MagnitudeBackendError as exc:
+            raise EmbeddedLlamaError(str(exc)) from exc
+
+        resolved_id = str(model_info.get("id") or requested_model)
+        modalities = tuple(str(m).lower() for m in (model_info.get("input_modalities") or ()))
+        self._server_base_url = api_base
+        self._magnitude_active = True
+        self._magnitude_resolved_model = resolved_id
+        self._magnitude_modalities = modalities
+        self._config = config
+        self._arch = "magnitude"
+        self._handler_name = "magnitude"
+        self.load_count += 1
+        self._vlm_log(
+            f"Magnitude ready in {time.perf_counter() - t_start:.2f}s "
+            f"(model='{resolved_id}', modalities={list(modalities) or ['auto']}, "
+            f"ctx={config.context_size}, unload_mode={getattr(config, 'magnitude_unload_mode', 'stop_model')})."
+        )
+
+    def _guard_magnitude_modality(self, messages: list[dict[str, Any]]) -> None:
+        if not self._magnitude_active:
+            return
+        if _count_message_images(messages) <= 0:
+            return
+        model_id = self._magnitude_resolved_model or (self._config.api_model if self._config else "")
+        if not magnitude_model_supports_vision(model_id, self._magnitude_modalities):
+            raise EmbeddedLlamaError(
+                f"Magnitude model '{model_id}' is text-only and does not support image inputs. "
+                "Disconnect the image input for pure text chat, or select a multimodal MoE preset "
+                "(e.g. Qwen4 35B-A3B, Gemma 4 26B-A4B, Nemotron 3.5 Super VL, or GLM-5.3 Flash)."
+            )
+
     def _chat_openai_compatible(
         self,
         messages: list[dict[str, Any]],
@@ -2036,16 +2122,19 @@ class EmbeddedModelManager:
                 raise EmbeddedLlamaError("OpenAI-compatible base URL is missing.")
             endpoint = base_url.rstrip("/") + "/chat/completions"
 
-            is_managed_server = self._server_proc is not None
+            is_managed_server = self._server_proc is not None or self._magnitude_active
             headers: dict[str, str] = {"Content-Type": "application/json"}
             if cfg.api_key and not is_managed_server:
                 headers["Authorization"] = f"Bearer {cfg.api_key}"
 
-            model_id = (
-                os.path.basename(cfg.model_path)
-                if is_managed_server and cfg.model_path
-                else (cfg.api_model or "local-model")
-            )
+            if self._magnitude_active:
+                model_id = self._magnitude_resolved_model or cfg.api_model or "local-model"
+            else:
+                model_id = (
+                    os.path.basename(cfg.model_path)
+                    if is_managed_server and cfg.model_path
+                    else (cfg.api_model or "local-model")
+                )
             timeout_s = float(getattr(cfg, "request_timeout", 300.0))
             stderr_suffix = ""
             if is_managed_server:
@@ -2368,7 +2457,12 @@ class EmbeddedModelManager:
         with self._lock:
             self.last_stats = {}
             self.last_schema_fallback = False
-            is_remote_openai = self._server_proc is None and bool(self._active_openai_url())
+            self._guard_magnitude_modality(messages)
+            is_remote_openai = (
+                self._server_proc is None
+                and not self._magnitude_active
+                and bool(self._active_openai_url())
+            )
             self._vlm_log(
                 f"Generating{label_part} | {mode_desc} | thinking={'ON' if enable_thinking else 'OFF'} | "
                 f"max_tokens={max_tokens}, temp={temperature}, top_p={top_p}, top_k={top_k}, seed={seed} | "
@@ -2427,7 +2521,7 @@ class EmbeddedModelManager:
                         seed=seed,
                         enable_thinking=enable_thinking,
                         response_format=response_format,
-                        stream=(self._server_proc is not None),
+                        stream=(self._server_proc is not None or self._magnitude_active),
                         min_p=min_p,
                         repeat_penalty=repeat_penalty,
                         presence_penalty=presence_penalty,
@@ -2521,7 +2615,12 @@ class EmbeddedModelManager:
         with self._lock:
             self.last_stats = {}
             self.last_schema_fallback = False
-            is_remote_openai = self._server_proc is None and bool(self._active_openai_url())
+            self._guard_magnitude_modality(messages)
+            is_remote_openai = (
+                self._server_proc is None
+                and not self._magnitude_active
+                and bool(self._active_openai_url())
+            )
             self._vlm_log(
                 f"Streaming{label_part} | {mode_desc} | thinking={'ON' if enable_thinking else 'OFF'} | "
                 f"max_tokens={max_tokens}, temp={temperature}, top_p={top_p}, top_k={top_k}, seed={seed} | "
@@ -2747,7 +2846,9 @@ class EmbeddedModelManager:
             has_openai = bool(self._active_openai_url())
             if not has_openai and self._model is None:
                 raise EmbeddedLlamaError("The embedded model is not loaded.")
-            is_remote_openai = self._server_proc is None and has_openai
+            is_remote_openai = (
+                self._server_proc is None and not self._magnitude_active and has_openai
+            )
             self.batch_calls_count += 1
 
         def _run_batch() -> list[str]:
@@ -2786,8 +2887,17 @@ class EmbeddedModelManager:
     def unload(self) -> None:
         with self._lock:
             self.cancel_idle_unload()
-            if self._model is not None or self._server_proc is not None:
+            if self._model is not None or self._server_proc is not None or self._magnitude_active:
                 self._vlm_log(f"Unloading '{self._model_display_name()}' and releasing VRAM...")
+            if self._magnitude_active:
+                unload_mode = str(getattr(self._config, "magnitude_unload_mode", "stop_model") or "stop_model")
+                try:
+                    MAGNITUDE_RUNTIME.unload(unload_mode=unload_mode)
+                except Exception:
+                    pass
+                self._magnitude_active = False
+                self._magnitude_modalities = ()
+                self._magnitude_resolved_model = ""
             self._stop_server_process()
             model = self._model
             handler = self._handler
