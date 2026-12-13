@@ -12,7 +12,7 @@ def get_all_node_classes():
 
 def test_all_example_workflows():
     workflow_paths = sorted(glob.glob("example_workflows/*.json"))
-    assert len(workflow_paths) == 25, f"Expected 25 workflow files, found {len(workflow_paths)}"
+    assert len(workflow_paths) == 26, f"Expected 26 workflow files, found {len(workflow_paths)}"
     
     node_classes = get_all_node_classes()
 
