@@ -1,0 +1,989 @@
+"""Portable, zero-install Magnitude MoE runtime manager for Ziggart-nodes."""
+
+from __future__ import annotations
+
+import atexit
+from collections import deque
+import hashlib
+import json
+import logging
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import subprocess
+import tarfile
+import threading
+import time
+from typing import Any, Callable
+import urllib.error
+from urllib.parse import urlparse
+import urllib.request
+
+
+class MagnitudeBackendError(RuntimeError):
+    """Raised for Magnitude portable runtime, download, storage, or server errors."""
+
+
+DEFAULT_MAGNITUDE_BIN_DIR = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "bin", "magnitude"
+)
+DEFAULT_MAGNITUDE_HOST = "127.0.0.1"
+DEFAULT_MAGNITUDE_PORT = 10100
+DEFAULT_MAGNITUDE_ORIGIN = f"http://{DEFAULT_MAGNITUDE_HOST}:{DEFAULT_MAGNITUDE_PORT}"
+DEFAULT_MAGNITUDE_API_BASE = f"{DEFAULT_MAGNITUDE_ORIGIN}/inference/v1"
+
+MAGNITUDE_GITHUB_RELEASES_API = (
+    "https://api.github.com/repos/magnitudedev/magnitude/releases/latest"
+)
+_ALLOWED_DOWNLOAD_HOSTS = frozenset(
+    {
+        "api.github.com",
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "magnitude.dev",
+    }
+)
+_MAX_ARCHIVE_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB safety ceiling
+_MIN_FREE_SSD_BYTES_FOR_PULL = 4 * 1024 * 1024 * 1024  # 4 GiB minimum free guard
+
+CUSTOM_MAGNITUDE_PRESET = "[Custom / Local GGUF / HuggingFace Repo]"
+
+MAGNITUDE_CATALOG_PRESETS: dict[str, dict[str, Any]] = {
+    "Qwen4 35B-A3B (MoE · Vision + Chat)": {
+        "id": "qwen4-35b-a3b",
+        "modalities": ("text", "image"),
+        "description": "35B total / 3B active multimodal MoE (1M ctx, fast SSD streaming).",
+    },
+    "Gemma 4 26B-A4B (MoE · Vision + Chat)": {
+        "id": "gemma-4-26b-a4b",
+        "modalities": ("text", "image"),
+        "description": "Google Gemma 4 26B total / 4B active multimodal MoE.",
+    },
+    "Qwen3.8 Flash Next 180B-A6B (MoE · Vision + Chat)": {
+        "id": "qwen3.8-flash-next",
+        "modalities": ("text", "image"),
+        "description": "180B total / 6B active frontier multimodal MoE (256K ctx).",
+    },
+    "Nemotron 3.5 Super VL 120B-A12B (MoE · Vision + Chat)": {
+        "id": "nemotron-3.5-super-vl",
+        "modalities": ("text", "image"),
+        "description": "NVIDIA 120B total / 12B active hybrid MoE VLM for vision/GUI/docs (1M ctx).",
+    },
+    "GLM-5.3 Flash 321B-A18B (MoE · Vision + Chat)": {
+        "id": "glm-5.3-flash",
+        "modalities": ("text", "image"),
+        "description": "Z.ai 321B total / 18B active multimodal MoE (1M ctx).",
+    },
+    "Inkling 2 Small (MoE · Vision + Chat)": {
+        "id": "inkling-2-small",
+        "modalities": ("text", "image"),
+        "description": "Magnitude Inkling 2 multimodal model.",
+    },
+    "DeepSeek V4.1 Flash (MoE · Text Chat Only)": {
+        "id": "deepseek-v4.1-flash",
+        "modalities": ("text",),
+        "description": "DeepSeek V4.1 Flash reasoning MoE (text-only chat & prompt writing).",
+    },
+    CUSTOM_MAGNITUDE_PRESET: {
+        "id": "",
+        "modalities": (),
+        "description": "Use custom_model_id (catalog ID, HF owner/repo[:QUANT], or local GGUF name).",
+    },
+}
+
+_KNOWN_TEXT_ONLY_MODEL_HINTS = (
+    "deepseek-v4",
+    "deepseek-r1",
+    "deepseek-v3",
+    "qwen3-coder",
+)
+
+_DOWNLOAD_LOCK = threading.Lock()
+
+
+def _magnitude_exe_name() -> str:
+    return "magnitude.exe" if os.name == "nt" else "magnitude"
+
+
+def get_magnitude_host_triple(
+    system: str | None = None,
+    machine: str | None = None,
+) -> str:
+    """Return Magnitude's release host triple for the current (or given) OS and CPU arch."""
+    os_name = (system or platform.system() or "").strip().lower()
+    arch_raw = (machine or platform.machine() or "").strip().lower()
+
+    if arch_raw in ("amd64", "x86_64", "x64"):
+        arch = "x64"
+    elif arch_raw in ("arm64", "aarch64"):
+        arch = "arm64"
+    else:
+        raise MagnitudeBackendError(
+            f"Unsupported CPU architecture for Magnitude: '{arch_raw or 'unknown'}'. "
+            "Supported architectures are x64 and arm64."
+        )
+
+    if os_name == "windows":
+        return f"windows-{arch}-msvc"
+    if os_name == "linux":
+        return f"linux-{arch}-gnu"
+    if os_name == "darwin":
+        return f"darwin-{arch}"
+    raise MagnitudeBackendError(
+        f"Unsupported operating system for Magnitude: '{os_name or 'unknown'}'. "
+        "Supported operating systems are Windows, Linux, and macOS."
+    )
+
+
+def _validate_https_url(url: str) -> str:
+    cleaned = (url or "").strip()
+    parsed = urlparse(cleaned)
+    host = (parsed.hostname or "").strip().lower()
+    if parsed.scheme != "https" or not host:
+        raise MagnitudeBackendError(f"Blocked non-HTTPS Magnitude download URL: '{cleaned}'")
+    if host not in _ALLOWED_DOWNLOAD_HOSTS:
+        raise MagnitudeBackendError(
+            f"Blocked unexpected Magnitude download host '{host}' in URL '{cleaned}'."
+        )
+    return cleaned
+
+
+def _validate_archive_relpath(raw_name: str) -> list[str]:
+    if not raw_name or "\x00" in raw_name:
+        raise MagnitudeBackendError(f"Blocked unsafe archive entry name: {raw_name!r}")
+    if raw_name.startswith(("/", "\\")) or Path(raw_name).is_absolute():
+        raise MagnitudeBackendError(f"Blocked absolute archive entry path: {raw_name!r}")
+    normalized = raw_name.replace("\\", "/")
+    parts = [p for p in normalized.split("/") if p not in ("", ".")]
+    if any(p == ".." for p in parts) or any(":" in p for p in parts):
+        raise MagnitudeBackendError(f"Blocked archive path traversal entry: {raw_name!r}")
+    return parts
+
+
+def _safe_extract_tar_gz(archive_path: Path, dest_dir: Path) -> None:
+    dest_resolved = dest_dir.resolve()
+    with tarfile.open(archive_path, "r:gz") as tf:
+        for member in tf.getmembers():
+            parts = _validate_archive_relpath(member.name)
+            if not parts:
+                continue
+            target_path = (dest_resolved / Path(*parts)).resolve()
+            if not target_path.is_relative_to(dest_resolved):
+                raise MagnitudeBackendError(f"Blocked unsafe tar entry path: {member.name}")
+            if member.issym() or member.islnk():
+                raise MagnitudeBackendError(
+                    f"Blocked unsafe tar link entry in Magnitude archive: {member.name}"
+                )
+            if member.isdir():
+                target_path.mkdir(parents=True, exist_ok=True)
+                continue
+            if not member.isfile():
+                raise MagnitudeBackendError(
+                    f"Blocked unsupported tar entry type for: {member.name}"
+                )
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            src = tf.extractfile(member)
+            if src is None:
+                continue
+            with src, open(target_path, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+            if os.name != "nt" and member.mode:
+                try:
+                    os.chmod(target_path, member.mode & 0o777)
+                except OSError:
+                    pass
+
+
+def find_magnitude_binary(custom_path: str = "") -> str:
+    """
+    Locate a Magnitude CLI executable in strict priority order:
+    1. Explicit custom_path (file or directory)
+    2. ZIGGART_MAGNITUDE_PATH env var
+    3. Portable plugin-local bin/magnitude/current -> bin/magnitude/<ver>/magnitude(.exe)
+    4. Direct bin/magnitude/magnitude(.exe)
+    5. User PATH or standard user-local Magnitude install locations
+    Returns empty string if not found.
+    """
+    exe_name = _magnitude_exe_name()
+    candidates: list[str] = []
+
+    for raw in (custom_path, os.environ.get("ZIGGART_MAGNITUDE_PATH", "")):
+        cleaned = (raw or "").strip().strip('"')
+        if cleaned:
+            if os.path.isdir(cleaned):
+                candidates.append(os.path.join(cleaned, exe_name))
+            else:
+                candidates.append(cleaned)
+
+    bin_root = Path(DEFAULT_MAGNITUDE_BIN_DIR)
+    current_marker = bin_root / "current"
+    if current_marker.is_file():
+        try:
+            ver = current_marker.read_text(encoding="utf-8").strip()
+            if ver and "/" not in ver and "\\" not in ver and ".." not in ver:
+                candidates.append(str(bin_root / ver / exe_name))
+        except OSError:
+            pass
+
+    candidates.append(str(bin_root / exe_name))
+    candidates.append(str(bin_root / "bin" / exe_name))
+
+    for cand in candidates:
+        if cand and os.path.isfile(cand):
+            return os.path.abspath(cand)
+
+    on_path = shutil.which("magnitude")
+    if on_path and os.path.isfile(on_path):
+        return os.path.abspath(on_path)
+
+    # Check standard user-level install locations as a non-intrusive fallback
+    user_fallbacks: list[Path] = []
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        if local_app:
+            user_fallbacks.append(Path(local_app) / "Programs" / "Magnitude CLI" / exe_name)
+    home = Path.home()
+    cli_cur = home / ".magnitude" / "cli" / "current"
+    if cli_cur.is_file():
+        try:
+            ver = cli_cur.read_text(encoding="utf-8").strip()
+            if ver and "/" not in ver and "\\" not in ver and ".." not in ver:
+                user_fallbacks.append(home / ".magnitude" / "cli" / ver / exe_name)
+        except OSError:
+            pass
+    for fb in user_fallbacks:
+        if fb.is_file():
+            return str(fb.resolve())
+    return ""
+
+
+def _http_get_bytes(url: str, *, timeout: float = 60.0, max_bytes: int = _MAX_ARCHIVE_BYTES) -> bytes:
+    safe_url = _validate_https_url(url)
+    req = urllib.request.Request(
+        safe_url,
+        headers={
+            "User-Agent": "Ziggart-Nodes/1.15 (ComfyUI Magnitude Runtime)",
+            "Accept": "application/vnd.github+json, application/json, application/octet-stream",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = resp.read(1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise MagnitudeBackendError(
+                    f"Download from '{safe_url}' exceeded safety limit ({max_bytes} bytes)."
+                )
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+
+def _http_download_to_file(
+    url: str,
+    dest_file: Path,
+    *,
+    timeout: float = 300.0,
+    max_bytes: int = _MAX_ARCHIVE_BYTES,
+) -> tuple[int, str]:
+    safe_url = _validate_https_url(url)
+    req = urllib.request.Request(
+        safe_url,
+        headers={"User-Agent": "Ziggart-Nodes/1.15 (ComfyUI Magnitude Runtime)"},
+    )
+    hasher = hashlib.sha256()
+    total = 0
+    dest_file.parent.mkdir(parents=True, exist_ok=True)
+    with urllib.request.urlopen(req, timeout=timeout) as resp, open(dest_file, "wb") as out:
+        while True:
+            chunk = resp.read(1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise MagnitudeBackendError(
+                    f"Archive download from '{safe_url}' exceeded safety limit ({max_bytes} bytes)."
+                )
+            hasher.update(chunk)
+            out.write(chunk)
+    return total, hasher.hexdigest().lower()
+
+
+def download_magnitude_runtime(
+    dest_dir: str | Path | None = None,
+    *,
+    progress_cb: Callable[[str], None] | None = None,
+) -> str:
+    """
+    Download, verify (SHA-256 + exact byte length), and extract the portable
+    `magnitude-cli-only-<host>.tar.gz` release into `Ziggart-nodes/bin/magnitude/`.
+    Returns the absolute path to the installed `magnitude(.exe)` binary.
+    """
+    log = progress_cb or (lambda msg: logging.info("[Ziggart Magnitude] %s", msg))
+    target_root = Path(dest_dir) if dest_dir is not None else Path(DEFAULT_MAGNITUDE_BIN_DIR)
+    host = get_magnitude_host_triple()
+    expected_filename = f"magnitude-cli-only-{host}.tar.gz"
+    exe_name = _magnitude_exe_name()
+
+    with _DOWNLOAD_LOCK:
+        log(f"Checking latest Magnitude portable release for {host}...")
+        try:
+            release_raw = _http_get_bytes(MAGNITUDE_GITHUB_RELEASES_API, timeout=30.0, max_bytes=4 * 1024 * 1024)
+            release_data = json.loads(release_raw.decode("utf-8"))
+        except Exception as exc:
+            raise MagnitudeBackendError(
+                f"Failed to fetch Magnitude release metadata from GitHub: {exc}"
+            ) from exc
+
+        assets = release_data.get("assets") or []
+        by_name = {
+            str(a.get("name") or ""): str(a.get("browser_download_url") or "")
+            for a in assets
+            if isinstance(a, dict) and a.get("name") and a.get("browser_download_url")
+        }
+        manifest_url = by_name.get("magnitude-release.json", "")
+        archive_url = by_name.get(expected_filename, "")
+        if not manifest_url or not archive_url:
+            raise MagnitudeBackendError(
+                f"Latest Magnitude release is missing required assets "
+                f"('magnitude-release.json' or '{expected_filename}')."
+            )
+
+        try:
+            manifest_raw = _http_get_bytes(manifest_url, timeout=30.0, max_bytes=4 * 1024 * 1024)
+            manifest = json.loads(manifest_raw.decode("utf-8"))
+        except Exception as exc:
+            raise MagnitudeBackendError(
+                f"Failed to fetch Magnitude release manifest: {exc}"
+            ) from exc
+
+        version = str(manifest.get("version") or "").strip()
+        if not version or not re.match(r"^[0-9A-Za-z._+-]{1,96}$", version) or ".." in version:
+            raise MagnitudeBackendError(f"Invalid Magnitude version in manifest: {version!r}")
+
+        artifact_meta: dict[str, Any] | None = None
+        for item in manifest.get("artifacts") or []:
+            if isinstance(item, dict) and str(item.get("filename") or "") == expected_filename:
+                artifact_meta = item
+                break
+        if artifact_meta is None:
+            raise MagnitudeBackendError(
+                f"Manifest 'magnitude-release.json' does not list '{expected_filename}'."
+            )
+
+        expected_sha = str(artifact_meta.get("sha256") or "").strip().lower()
+        expected_bytes = int(artifact_meta.get("bytes") or 0)
+        if not re.match(r"^[a-f0-9]{64}$", expected_sha):
+            raise MagnitudeBackendError(f"Manifest has invalid SHA-256 for '{expected_filename}'.")
+        if expected_bytes <= 0 or expected_bytes > _MAX_ARCHIVE_BYTES:
+            raise MagnitudeBackendError(f"Manifest has invalid byte size for '{expected_filename}'.")
+
+        version_dir = target_root / version
+        existing_exe = version_dir / exe_name
+        if existing_exe.is_file():
+            target_root.mkdir(parents=True, exist_ok=True)
+            (target_root / "current").write_text(f"{version}\n", encoding="utf-8")
+            return str(existing_exe.resolve())
+
+        target_root.mkdir(parents=True, exist_ok=True)
+        staging_dir = target_root / f".staging-{version}-{os.getpid()}"
+        archive_file = target_root / f".download-{version}-{os.getpid()}.tar.gz"
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        if archive_file.exists():
+            archive_file.unlink(missing_ok=True)
+
+        try:
+            log(f"Downloading Magnitude {version} portable CLI ({expected_bytes / (1024 * 1024):.1f} MB)...")
+            actual_bytes, actual_sha = _http_download_to_file(
+                archive_url, archive_file, timeout=300.0, max_bytes=_MAX_ARCHIVE_BYTES
+            )
+            if actual_bytes != expected_bytes:
+                raise MagnitudeBackendError(
+                    f"Download size mismatch for '{expected_filename}': "
+                    f"expected {expected_bytes} bytes, got {actual_bytes}."
+                )
+            if actual_sha != expected_sha:
+                raise MagnitudeBackendError(
+                    f"SHA-256 verification failed for '{expected_filename}': "
+                    f"expected {expected_sha}, got {actual_sha}."
+                )
+
+            staging_dir.mkdir(parents=True, exist_ok=True)
+            log(f"Extracting Magnitude {version} into {version_dir}...")
+            _safe_extract_tar_gz(archive_file, staging_dir)
+
+            staged_exe = staging_dir / exe_name
+            if not staged_exe.is_file():
+                # Check one level nested (e.g. bin/magnitude)
+                nested = list(staging_dir.rglob(exe_name))
+                if nested and nested[0].is_file():
+                    staged_exe = nested[0]
+                else:
+                    raise MagnitudeBackendError(
+                        f"Extracted Magnitude archive is missing expected executable '{exe_name}'."
+                    )
+
+            if version_dir.exists():
+                shutil.rmtree(version_dir, ignore_errors=True)
+            shutil.move(str(staging_dir), str(version_dir))
+            final_rel = staged_exe.relative_to(staging_dir)
+            final_exe = version_dir / final_rel
+
+            tmp_current = target_root / f".current-{os.getpid()}.tmp"
+            tmp_current.write_text(f"{version}\n", encoding="utf-8")
+            os.replace(str(tmp_current), str(target_root / "current"))
+            log(f"Magnitude {version} portable runtime ready at {final_exe}.")
+            return str(final_exe.resolve())
+        finally:
+            if archive_file.exists():
+                try:
+                    archive_file.unlink()
+                except OSError:
+                    pass
+            if staging_dir.exists():
+                shutil.rmtree(staging_dir, ignore_errors=True)
+
+
+def _discover_comfy_models_root() -> Path | None:
+    try:
+        import folder_paths  # type: ignore
+
+        models_dir = getattr(folder_paths, "models_dir", None)
+        if models_dir:
+            return Path(models_dir).resolve()
+    except Exception:
+        pass
+    return None
+
+
+def _discover_default_local_gguf_dirs() -> list[str]:
+    dirs: list[str] = []
+    models_root = _discover_comfy_models_root()
+    if models_root is not None:
+        for sub in ("LLM", "llm", "clip", "text_encoders", "gguf"):
+            cand = models_root / sub
+            if cand.is_dir():
+                resolved = str(cand.resolve())
+                if resolved not in dirs:
+                    dirs.append(resolved)
+    return dirs
+
+
+def resolve_ssd_root(ssd_models_dir: str = "") -> Path:
+    """Resolve the NVMe SSD root directory used for Magnitude models, cache, and config."""
+    cleaned = (ssd_models_dir or "").strip().strip('"')
+    if cleaned:
+        return Path(os.path.expanduser(cleaned)).resolve()
+    models_root = _discover_comfy_models_root()
+    if models_root is not None:
+        return (models_root / "magnitude").resolve()
+    return (Path(os.path.dirname(os.path.abspath(__file__))) / ".cache" / "magnitude").resolve()
+
+
+def prepare_magnitude_env(
+    ssd_models_dir: str = "",
+    local_gguf_dir: str = "",
+) -> tuple[dict[str, str], Path]:
+    """
+    Prepare portable SSD storage layout, merge `<ssd_root>/.magnitude/config.json`
+    non-destructively, and return `(subprocess_env, ssd_root)`.
+    """
+    ssd_root = resolve_ssd_root(ssd_models_dir)
+    models_store = ssd_root / "models"
+    cfg_dir = ssd_root / ".magnitude"
+    cfg_file = cfg_dir / "config.json"
+
+    models_store.mkdir(parents=True, exist_ok=True)
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+
+    existing_cfg: dict[str, Any] = {}
+    if cfg_file.is_file():
+        try:
+            loaded = json.loads(cfg_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing_cfg = loaded
+        except Exception:
+            existing_cfg = {}
+
+    extra_dirs: list[str] = []
+    for raw_existing in existing_cfg.get("extraModelDirs") or []:
+        if isinstance(raw_existing, str) and raw_existing.strip():
+            norm = str(Path(raw_existing.strip()).resolve())
+            if norm not in extra_dirs:
+                extra_dirs.append(norm)
+
+    cleaned_local = (local_gguf_dir or "").strip().strip('"')
+    if cleaned_local:
+        local_path = Path(os.path.expanduser(cleaned_local)).resolve()
+        if local_path.exists():
+            s = str(local_path)
+            if s not in extra_dirs:
+                extra_dirs.append(s)
+
+    for comfy_dir in _discover_default_local_gguf_dirs():
+        if comfy_dir not in extra_dirs:
+            extra_dirs.append(comfy_dir)
+
+    models_section = existing_cfg.get("models")
+    if not isinstance(models_section, dict):
+        models_section = {}
+    existing_model_paths = [
+        str(Path(p).resolve())
+        for p in (models_section.get("paths") or [])
+        if isinstance(p, str) and p.strip()
+    ]
+    merged_model_paths = list(existing_model_paths)
+    for d in extra_dirs:
+        if d not in merged_model_paths:
+            merged_model_paths.append(d)
+    models_section["paths"] = merged_model_paths
+
+    existing_cfg["autoDownloadUpdates"] = False
+    existing_cfg["modelsDirectory"] = str(models_store.resolve())
+    existing_cfg["extraModelDirs"] = extra_dirs
+    existing_cfg["models"] = models_section
+
+    tmp_cfg = cfg_dir / f".config-{os.getpid()}.tmp"
+    tmp_cfg.write_text(json.dumps(existing_cfg, indent=2) + "\n", encoding="utf-8")
+    os.replace(str(tmp_cfg), str(cfg_file))
+
+    env = dict(os.environ)
+    if os.name == "nt":
+        env["USERPROFILE"] = str(ssd_root)
+        # Preserve LOCALAPPDATA / APPDATA / SystemRoot / CUDA_PATH so NVIDIA drivers work cleanly
+        drive, tail = os.path.splitdrive(str(ssd_root))
+        if drive:
+            env["HOMEDRIVE"] = drive
+            env["HOMEPATH"] = tail or "\\"
+    else:
+        env["HOME"] = str(ssd_root)
+    env["MAGNITUDE_HOME"] = str(cfg_dir)
+    env["MAGNITUDE_MODELS_DIR"] = str(models_store.resolve())
+    return env, ssd_root
+
+
+def resolve_preset_model_id(model_preset: str, custom_model_id: str = "") -> str:
+    """Resolve effective Magnitude model identifier (`custom_model_id` overrides `model_preset`)."""
+    custom = (custom_model_id or "").strip()
+    if custom:
+        return custom
+    entry = MAGNITUDE_CATALOG_PRESETS.get(model_preset)
+    if entry and entry.get("id"):
+        return str(entry["id"])
+    raise MagnitudeBackendError(
+        "No Magnitude model specified. Choose a preset from model_preset or enter a "
+        "catalog ID, Hugging Face repo (owner/repo[:QUANT]), or local GGUF name in custom_model_id."
+    )
+
+
+def model_supports_vision(
+    model_id: str,
+    input_modalities: tuple[str, ...] | list[str] | None = None,
+) -> bool:
+    """
+    Return False only when the model explicitly reports text-only modalities or
+    matches a known text-only MoE preset. Returns True when vision is supported
+    or unknown (let server decide for custom GGUFs with mmproj).
+    """
+    if input_modalities:
+        normalized = {str(m).strip().lower() for m in input_modalities if str(m).strip()}
+        if normalized:
+            return bool(normalized & {"image", "vision", "video", "multimodal"})
+    low = (model_id or "").strip().lower()
+    if any(hint in low for hint in _KNOWN_TEXT_ONLY_MODEL_HINTS):
+        return False
+    return True
+
+
+def _normalize_model_match_key(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", (value or "").strip().lower())
+
+
+def _extract_modalities(entry: dict[str, Any]) -> tuple[str, ...]:
+    raw = entry.get("input_modalities") or entry.get("modalities")
+    if isinstance(raw, (list, tuple)):
+        return tuple(str(x).strip().lower() for x in raw if str(x).strip())
+    caps = entry.get("capabilities")
+    if isinstance(caps, dict):
+        if caps.get("vision") is True or caps.get("image") is True:
+            return ("text", "image")
+        if caps.get("vision") is False:
+            return ("text",)
+    return ()
+
+
+class ManagedMagnitudeRuntime:
+    """
+    Manages the portable Magnitude inference service (`magnitude serve`) inside ComfyUI:
+    - Auto-downloads portable CLI into `Ziggart-nodes/bin/magnitude/` if missing
+    - Configures portable NVMe SSD storage and local GGUF discovery
+    - Reuses an existing healthy server on 127.0.0.1:10100 or spawns a managed child
+    - Auto-pulls missing catalog/HF models with low-disk-space protection
+    - Releases GPU VRAM via `magnitude models stop` / process termination on unload
+    """
+
+    def __init__(self, origin: str = DEFAULT_MAGNITUDE_ORIGIN) -> None:
+        self._origin = origin.rstrip("/")
+        self._api_base = f"{self._origin}/inference/v1"
+        self._lock = threading.RLock()
+        self._proc: subprocess.Popen | None = None
+        self._owns_process: bool = False
+        self._output_tail: deque[str] = deque(maxlen=200)
+        self._output_thread: threading.Thread | None = None
+        self._binary_path: str = ""
+        self._ssd_root: Path | None = None
+        self._env: dict[str, str] = {}
+        self._active_model_id: str = ""
+        self._active_modalities: tuple[str, ...] = ()
+
+    @property
+    def api_base_url(self) -> str:
+        return self._api_base
+
+    @property
+    def owns_process(self) -> bool:
+        return self._owns_process and self._proc is not None and self._proc.poll() is None
+
+    @property
+    def active_model_id(self) -> str:
+        return self._active_model_id
+
+    @property
+    def active_modalities(self) -> tuple[str, ...]:
+        return self._active_modalities
+
+    def _read_output_tail(self, limit: int = 25) -> str:
+        lines = list(self._output_tail)[-limit:]
+        return "\n".join(lines)
+
+    def probe_health(self, timeout: float = 1.5) -> bool:
+        try:
+            with urllib.request.urlopen(f"{self._origin}/health", timeout=timeout) as resp:
+                return int(getattr(resp, "status", 0)) == 200
+        except Exception:
+            return False
+
+    def fetch_served_models(self, timeout: float = 5.0) -> list[dict[str, Any]]:
+        try:
+            with urllib.request.urlopen(f"{self._api_base}/models", timeout=timeout) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+        except Exception:
+            return []
+        data = payload.get("data") if isinstance(payload, dict) else payload
+        if not isinstance(data, list):
+            return []
+        out: list[dict[str, Any]] = []
+        for item in data:
+            if isinstance(item, dict) and item.get("id"):
+                out.append(item)
+            elif isinstance(item, str) and item.strip():
+                out.append({"id": item.strip()})
+        return out
+
+    def _resolve_binary(
+        self,
+        *,
+        binary_path: str = "",
+        auto_download: bool = True,
+        progress_cb: Callable[[str], None] | None = None,
+    ) -> str:
+        exe = find_magnitude_binary(binary_path)
+        if exe:
+            return exe
+        if not auto_download:
+            raise MagnitudeBackendError(
+                "Magnitude portable runtime was not found. Enable 'auto_download_runtime' "
+                "on ZiggartMagnitudeMoELoader to download it automatically into "
+                "Ziggart-nodes/bin/magnitude/, or specify 'magnitude_binary_path'."
+            )
+        return download_magnitude_runtime(progress_cb=progress_cb)
+
+    def ensure_server_running(
+        self,
+        *,
+        binary_path: str = "",
+        auto_download: bool = True,
+        ssd_models_dir: str = "",
+        local_gguf_dir: str = "",
+        startup_timeout: float = 90.0,
+        progress_cb: Callable[[str], None] | None = None,
+    ) -> str:
+        log = progress_cb or (lambda msg: logging.info("[Ziggart Magnitude] %s", msg))
+        with self._lock:
+            exe = self._resolve_binary(
+                binary_path=binary_path,
+                auto_download=auto_download,
+                progress_cb=log,
+            )
+            env, ssd_root = prepare_magnitude_env(ssd_models_dir, local_gguf_dir)
+            self._binary_path = exe
+            self._env = env
+            self._ssd_root = ssd_root
+
+            if self._proc is not None and self._proc.poll() is None and self.probe_health(timeout=1.5):
+                return self._api_base
+
+            if self.probe_health(timeout=1.5):
+                self._owns_process = False
+                log(f"Connected to existing healthy Magnitude server at {self._origin}.")
+                return self._api_base
+
+            # Clean up any dead prior managed child
+            self._terminate_owned_process()
+            self._output_tail.clear()
+
+            popen_kwargs: dict[str, Any] = {
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.STDOUT,
+                "cwd": os.path.dirname(exe),
+                "env": env,
+            }
+            if os.name == "nt":
+                popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+            log(f"Starting managed Magnitude server ({exe}) with SSD store '{ssd_root}'...")
+            proc = subprocess.Popen([exe, "serve"], **popen_kwargs)
+            self._proc = proc
+            self._owns_process = True
+
+            def _drain() -> None:
+                pipe = proc.stdout
+                if pipe is None:
+                    return
+                try:
+                    for raw in iter(pipe.readline, b""):
+                        line = raw.decode("utf-8", errors="replace").rstrip()
+                        if line:
+                            self._output_tail.append(line)
+                except Exception:
+                    pass
+
+            t = threading.Thread(target=_drain, daemon=True)
+            t.start()
+            self._output_thread = t
+
+            deadline = time.monotonic() + max(5.0, float(startup_timeout))
+            while time.monotonic() < deadline:
+                exit_code = proc.poll()
+                if exit_code is not None:
+                    time.sleep(0.05)
+                    tail = self._read_output_tail(25)
+                    self._terminate_owned_process()
+                    raise MagnitudeBackendError(
+                        f"Managed Magnitude server exited during startup (code {exit_code}).\n{tail}"
+                    )
+                if self.probe_health(timeout=1.5):
+                    log(f"Magnitude server ready at {self._api_base}.")
+                    return self._api_base
+                time.sleep(0.25)
+
+            tail = self._read_output_tail(25)
+            self._terminate_owned_process()
+            raise MagnitudeBackendError(
+                f"Timed out waiting for Magnitude server at {self._origin} after {startup_timeout:.0f}s.\n{tail}"
+            )
+
+    def _match_served_model(self, requested_id: str, served: list[dict[str, Any]]) -> dict[str, Any] | None:
+        req_clean = (requested_id or "").strip()
+        if not req_clean:
+            return None
+        req_low = req_clean.lower()
+        req_norm = _normalize_model_match_key(req_clean)
+
+        # 1. Exact case-insensitive match
+        for entry in served:
+            eid = str(entry.get("id") or "").strip()
+            if eid.lower() == req_low:
+                return entry
+        # 2. Normalized alphanumeric match (e.g. qwen4-35b-a3b vs Qwen4_35B_A3B)
+        for entry in served:
+            eid = str(entry.get("id") or "").strip()
+            if req_norm and _normalize_model_match_key(eid) == req_norm:
+                return entry
+        # 3. Substring match on normalized key (e.g. quant suffix or owner/repo)
+        for entry in served:
+            eid = str(entry.get("id") or "").strip()
+            enorm = _normalize_model_match_key(eid)
+            if req_norm and len(req_norm) >= 6 and (req_norm in enorm or enorm in req_norm):
+                return entry
+        return None
+
+    def ensure_model_available(
+        self,
+        model_id: str,
+        *,
+        auto_pull: bool = True,
+        pull_timeout: float = 3600.0,
+        progress_cb: Callable[[str], None] | None = None,
+    ) -> dict[str, Any]:
+        log = progress_cb or (lambda msg: logging.info("[Ziggart Magnitude] %s", msg))
+        requested = (model_id or "").strip()
+        if not requested:
+            raise MagnitudeBackendError("Requested Magnitude model_id is empty.")
+
+        with self._lock:
+            served = self.fetch_served_models()
+            matched = self._match_served_model(requested, served)
+            if matched is None:
+                if not auto_pull:
+                    avail = ", ".join(str(m.get("id") or "") for m in served[:12]) or "(none)"
+                    raise MagnitudeBackendError(
+                        f"Magnitude model '{requested}' is not downloaded locally and "
+                        f"auto_pull_model=False. Available local models: {avail}"
+                    )
+                if not self._binary_path:
+                    raise MagnitudeBackendError(
+                        "Cannot pull Magnitude model because Magnitude binary is not resolved."
+                    )
+                ssd_root = self._ssd_root or resolve_ssd_root()
+                try:
+                    usage = shutil.disk_usage(ssd_root)
+                    if usage.free < _MIN_FREE_SSD_BYTES_FOR_PULL:
+                        free_gb = usage.free / (1024**3)
+                        raise MagnitudeBackendError(
+                            f"Insufficient free space on SSD '{ssd_root}' ({free_gb:.2f} GiB free; "
+                            f"at least {_MIN_FREE_SSD_BYTES_FOR_PULL // (1024**3)} GiB required) "
+                            f"before pulling '{requested}'."
+                        )
+                except MagnitudeBackendError:
+                    raise
+                except OSError:
+                    pass
+
+                log(f"Pulling Magnitude MoE model '{requested}' onto SSD '{ssd_root}' (first download may take several minutes)...")
+                run_kwargs: dict[str, Any] = {
+                    "env": self._env or dict(os.environ),
+                    "capture_output": True,
+                    "text": True,
+                    "timeout": max(60.0, float(pull_timeout)),
+                }
+                if os.name == "nt":
+                    run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                res = subprocess.run([self._binary_path, "models", "pull", requested], **run_kwargs)
+                if res.returncode != 0:
+                    err_detail = (res.stderr or res.stdout or "").strip()[-800:]
+                    raise MagnitudeBackendError(
+                        f"Failed to pull Magnitude model '{requested}' (exit {res.returncode}): {err_detail}"
+                    )
+                served = self.fetch_served_models()
+                matched = self._match_served_model(requested, served)
+
+            resolved_id = str(matched.get("id")) if matched else requested
+            modalities = _extract_modalities(matched) if matched else ()
+            if not modalities:
+                # Fall back to curated catalog modality hint when API omits input_modalities
+                for preset in MAGNITUDE_CATALOG_PRESETS.values():
+                    if preset.get("id") and _normalize_model_match_key(str(preset["id"])) == _normalize_model_match_key(requested):
+                        modalities = tuple(preset.get("modalities") or ())
+                        break
+            self._active_model_id = resolved_id
+            self._active_modalities = modalities
+            return {
+                "id": resolved_id,
+                "input_modalities": list(modalities),
+                "raw": matched or {"id": resolved_id},
+            }
+
+    def _run_stop_model_cli(self, model_id: str) -> None:
+        if not self._binary_path or not os.path.isfile(self._binary_path):
+            return
+        run_kwargs: dict[str, Any] = {
+            "env": self._env or dict(os.environ),
+            "capture_output": True,
+            "text": True,
+            "timeout": 20.0,
+        }
+        if os.name == "nt":
+            run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        cmd = [self._binary_path, "models", "stop"]
+        if model_id:
+            cmd.append(model_id)
+        try:
+            res = subprocess.run(cmd, **run_kwargs)
+            if res.returncode != 0 and model_id:
+                subprocess.run([self._binary_path, "models", "stop"], **run_kwargs)
+        except Exception:
+            pass
+
+    def _terminate_owned_process(self) -> None:
+        proc = self._proc
+        thread = self._output_thread
+        owns = self._owns_process
+        self._proc = None
+        self._output_thread = None
+        self._owns_process = False
+        if owns and proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5.0)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=2.0)
+            except Exception:
+                pass
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+        if thread is not None and thread.is_alive():
+            try:
+                thread.join(timeout=1.0)
+            except Exception:
+                pass
+
+    def unload(self, *, unload_mode: str = "stop_model", force_stop_server: bool = False) -> None:
+        mode = (unload_mode or "stop_model").strip().lower()
+        with self._lock:
+            model_id = self._active_model_id
+            if mode == "keep_warm" and not force_stop_server:
+                return
+            if model_id or force_stop_server:
+                self._run_stop_model_cli(model_id)
+            self._active_model_id = ""
+            self._active_modalities = ()
+            if mode == "stop_server" or force_stop_server:
+                self._terminate_owned_process()
+
+    def get_runtime_status(self) -> dict[str, Any]:
+        exe = find_magnitude_binary(self._binary_path)
+        healthy = self.probe_health(timeout=1.0)
+        served = self.fetch_served_models(timeout=2.0) if healthy else []
+        return {
+            "installed": bool(exe),
+            "binary_path": exe,
+            "server_running": healthy,
+            "owns_process": self.owns_process,
+            "api_base_url": self._api_base,
+            "active_model_id": self._active_model_id,
+            "served_models": [
+                {
+                    "id": str(m.get("id") or ""),
+                    "input_modalities": list(_extract_modalities(m)),
+                }
+                for m in served
+            ],
+            "catalog_presets": [
+                {
+                    "label": label,
+                    "id": str(meta.get("id") or ""),
+                    "modalities": list(meta.get("modalities") or ()),
+                    "description": str(meta.get("description") or ""),
+                }
+                for label, meta in MAGNITUDE_CATALOG_PRESETS.items()
+                if meta.get("id")
+            ],
+        }
+
+
+MAGNITUDE_RUNTIME = ManagedMagnitudeRuntime()
+atexit.register(lambda: MAGNITUDE_RUNTIME.unload(unload_mode="stop_server", force_stop_server=True))
