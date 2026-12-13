@@ -609,3 +609,46 @@ def test_ensure_model_available_matches_local_display_and_variant_and_waits_for_
     info = rt.ensure_model_available("Qwen4-35B-A3B-UD-Q8_K_XL", auto_pull=False)
     assert info["id"] == "local:qwen4-35b-a3b-q8_0:a68ed44e2834"
     assert info["input_modalities"] == ["text", "image"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Job Object containment is Windows-only")
+def test_windows_job_object_contains_suspended_process_with_kill_on_close():
+    import ctypes
+    import sys
+    import magnitude_backend as mb
+
+    job = mb._WindowsJobObject()
+    assert job.handle
+    try:
+        flags = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            | mb._CREATE_SUSPENDED
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; print('contained'); time.sleep(0.05)"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            creationflags=flags,
+        )
+        try:
+            assigned = job.assign_and_resume(proc)
+            assert assigned is True
+            # Verify kernel reports process is in our Job Object
+            in_job = ctypes.c_int(0)
+            ok = ctypes.windll.kernel32.IsProcessInJob(
+                ctypes.c_void_p(int(proc._handle)),
+                ctypes.c_void_p(job.handle),
+                ctypes.byref(in_job),
+            )
+            assert ok != 0
+            assert in_job.value != 0
+            out, _ = proc.communicate(timeout=10)
+            assert b"contained" in out
+            assert proc.returncode == 0
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2)
+    finally:
+        job.close(terminate=True)
+        assert job.handle == 0

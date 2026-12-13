@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import atexit
 from collections import deque
+import ctypes
 import hashlib
 import json
 import logging
@@ -823,6 +824,141 @@ def _extract_modalities(entry: dict[str, Any]) -> tuple[str, ...]:
     return ()
 
 
+_CREATE_SUSPENDED = 0x00000004
+_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+
+
+if os.name == "nt":
+    class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", ctypes.c_uint32),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", ctypes.c_uint32),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", ctypes.c_uint32),
+            ("SchedulingClass", ctypes.c_uint32),
+        ]
+
+    class _IO_COUNTERS(ctypes.Structure):
+        _fields_ = [
+            ("ReadOperationCount", ctypes.c_uint64),
+            ("WriteOperationCount", ctypes.c_uint64),
+            ("OtherOperationCount", ctypes.c_uint64),
+            ("ReadTransferCount", ctypes.c_uint64),
+            ("WriteTransferCount", ctypes.c_uint64),
+            ("OtherTransferCount", ctypes.c_uint64),
+        ]
+
+    class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+            ("IoInfo", _IO_COUNTERS),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+
+class _WindowsJobObject:
+    """
+    Holds a Windows Job Object configured with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.
+    Required by `magnitude.exe serve` on Windows (`native.guardParent(0)`) so
+    `magnitude-service.exe` and its workers are guaranteed to terminate if ComfyUI
+    stops or crashes. Safely no-ops on non-Windows platforms.
+    """
+
+    def __init__(self) -> None:
+        self.handle: int = 0
+        if os.name != "nt":
+            return
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+        kernel32.CreateJobObjectW.restype = ctypes.c_void_p
+        kernel32.SetInformationJobObject.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+        ]
+        kernel32.SetInformationJobObject.restype = ctypes.c_int
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+
+        h_job = kernel32.CreateJobObjectW(None, None)
+        if not h_job:
+            return
+        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        ok = kernel32.SetInformationJobObject(
+            h_job,
+            _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        )
+        if not ok:
+            kernel32.CloseHandle(h_job)
+            return
+        self.handle = int(h_job)
+
+    def assign_and_resume(self, proc: Any) -> bool:
+        """Assign a suspended Popen process to this Job Object, then resume it."""
+        if os.name != "nt":
+            return False
+        raw_handle = getattr(proc, "_handle", None)
+        if raw_handle is None:
+            return False
+        proc_handle = int(raw_handle)
+        if not proc_handle:
+            return False
+
+        assigned = False
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        kernel32.AssignProcessToJobObject.restype = ctypes.c_int
+
+        ntdll = ctypes.WinDLL("ntdll", use_last_error=True)
+        ntdll.NtResumeProcess.argtypes = [ctypes.c_void_p]
+        ntdll.NtResumeProcess.restype = ctypes.c_long
+
+        try:
+            if self.handle:
+                assigned = bool(
+                    kernel32.AssignProcessToJobObject(
+                        ctypes.c_void_p(self.handle),
+                        ctypes.c_void_p(proc_handle),
+                    )
+                )
+        finally:
+            # Always resume the suspended child so it can never stay frozen
+            ntdll.NtResumeProcess(ctypes.c_void_p(proc_handle))
+        return assigned
+
+    def close(self, *, terminate: bool = True) -> None:
+        h = self.handle
+        self.handle = 0
+        if os.name != "nt" or not h:
+            return
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.TerminateJobObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        kernel32.TerminateJobObject.restype = ctypes.c_int
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+        try:
+            if terminate:
+                kernel32.TerminateJobObject(ctypes.c_void_p(h), 0)
+        except Exception:
+            pass
+        try:
+            kernel32.CloseHandle(ctypes.c_void_p(h))
+        except Exception:
+            pass
+
+
 class ManagedMagnitudeRuntime:
     """
     Manages the portable Magnitude inference service (`magnitude serve`) inside ComfyUI:
@@ -838,6 +974,7 @@ class ManagedMagnitudeRuntime:
         self._api_base = f"{self._origin}/inference/v1"
         self._lock = threading.RLock()
         self._proc: subprocess.Popen | None = None
+        self._win_job: _WindowsJobObject | None = None
         self._owns_process: bool = False
         self._output_tail: deque[str] = deque(maxlen=200)
         self._output_thread: threading.Thread | None = None
@@ -1023,12 +1160,25 @@ class ManagedMagnitudeRuntime:
                 "cwd": os.path.dirname(exe),
                 "env": env,
             }
+            win_job: _WindowsJobObject | None = None
             if os.name == "nt":
-                popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                win_job = _WindowsJobObject()
+                flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                if win_job.handle:
+                    flags |= _CREATE_SUSPENDED
+                popen_kwargs["creationflags"] = flags
 
             log(f"Starting managed Magnitude server ({exe}) with SSD store '{ssd_root}'...")
-            proc = subprocess.Popen([exe, "serve"], **popen_kwargs)
+            try:
+                proc = subprocess.Popen([exe, "serve"], **popen_kwargs)
+            except Exception:
+                if win_job is not None:
+                    win_job.close(terminate=False)
+                raise
+            if win_job is not None and win_job.handle:
+                win_job.assign_and_resume(proc)
             self._proc = proc
+            self._win_job = win_job
             self._owns_process = True
 
             def _drain() -> None:
@@ -1324,9 +1474,11 @@ class ManagedMagnitudeRuntime:
 
     def _terminate_owned_process(self) -> None:
         proc = self._proc
+        win_job = self._win_job
         thread = self._output_thread
         owns = self._owns_process
         self._proc = None
+        self._win_job = None
         self._output_thread = None
         self._owns_process = False
         if owns and proc is not None:
@@ -1345,6 +1497,11 @@ class ManagedMagnitudeRuntime:
                     proc.stdout.close()
                 except Exception:
                     pass
+        if win_job is not None:
+            try:
+                win_job.close(terminate=owns)
+            except Exception:
+                pass
         if thread is not None and thread.is_alive():
             try:
                 thread.join(timeout=1.0)
