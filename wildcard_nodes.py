@@ -43,6 +43,7 @@ from .embedded_model import (
     MODEL_MANAGER,
     EmbeddedLlamaError,
     ModelConfig,
+    find_llama_server_binary,
 )
 from .nodes import (
     NO_MMPROJ,
@@ -50,6 +51,7 @@ from .nodes import (
     NO_MODEL,
     _gguf_files,
     _is_remote_http_request,
+    _normalize_and_validate_split_gguf,
     _resolve_gguf,
     image_to_data_uri,
 )
@@ -2383,12 +2385,14 @@ class ZiggartWildcardVLMEnhancer:
             config = vlm_config
         else:
             model_path = _resolve_gguf(model, model_path_override, "model GGUF")
+            model_path = _normalize_and_validate_split_gguf(model_path)
             mmproj_path = _resolve_gguf(
                 mmproj,
                 mmproj_path_override,
                 "mmproj GGUF",
                 allow_empty=(not has_ref_image or not bool(mmproj_path_override or mmproj)),
             )
+            eff_backend = "auto" if find_llama_server_binary("") else "in_process_gguf"
             config = ModelConfig(
                 model_path=model_path,
                 mmproj_path=mmproj_path if (not has_ref_image or bool(mmproj_path)) else "",
@@ -2397,7 +2401,7 @@ class ZiggartWildcardVLMEnhancer:
                 threads=max(1, (os.cpu_count() or 4) // 2),
                 flash_attention=True,
                 mmproj_on_gpu=True,
-                backend="auto",
+                backend=eff_backend,
             )
 
         style_directives = {

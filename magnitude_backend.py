@@ -910,11 +910,9 @@ class _WindowsJobObject:
         if os.name != "nt":
             return False
         raw_handle = getattr(proc, "_handle", None)
-        if raw_handle is None:
+        if not isinstance(raw_handle, int) or isinstance(raw_handle, bool) or raw_handle <= 0:
             return False
         proc_handle = int(raw_handle)
-        if not proc_handle:
-            return False
 
         assigned = False
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -1132,6 +1130,10 @@ class ManagedMagnitudeRuntime:
                 progress_cb=log,
             )
             env, ssd_root = prepare_magnitude_env(ssd_models_dir, local_gguf_dir)
+            prev_ssd_root = self._ssd_root
+            prev_binary_path = self._binary_path
+            ssd_changed = prev_ssd_root is not None and prev_ssd_root != ssd_root
+            bin_changed = bool(prev_binary_path) and os.path.normcase(prev_binary_path) != os.path.normcase(exe)
             self._binary_path = exe
             self._env = env
             self._ssd_root = ssd_root
@@ -1139,9 +1141,21 @@ class ManagedMagnitudeRuntime:
             candidate_folders = self._collect_candidate_local_folders(ssd_models_dir, local_gguf_dir)
 
             if self._proc is not None and self._proc.poll() is None and self.probe_health(timeout=1.5):
-                if candidate_folders:
-                    self.register_local_model_folders(candidate_folders, progress_cb=log)
-                return self._api_base
+                if self._owns_process and (ssd_changed or bin_changed):
+                    log(
+                        f"Restarting managed Magnitude server to apply updated "
+                        f"{'SSD path' if ssd_changed else 'binary'}..."
+                    )
+                    if self._active_model_id:
+                        self._run_stop_model_cli(self._active_model_id)
+                    self._active_model_id = ""
+                    self._active_modalities = ()
+                    self._registered_folders.clear()
+                    self._terminate_owned_process()
+                else:
+                    if candidate_folders:
+                        self.register_local_model_folders(candidate_folders, progress_cb=log)
+                    return self._api_base
 
             if self.probe_health(timeout=1.5):
                 self._owns_process = False
@@ -1242,18 +1256,29 @@ class ManagedMagnitudeRuntime:
                 or (ename and _normalize_model_match_key(ename) == req_norm)
             ):
                 return entry
-        # 3. Substring match on normalized id or name
-        for entry in served:
-            eid = str(entry.get("id") or "").strip()
-            ename = str(entry.get("name") or "").strip()
-            enorm = _normalize_model_match_key(eid)
-            nnorm = _normalize_model_match_key(ename)
-            if req_norm and len(req_norm) >= 6 and (
-                req_norm in enorm
-                or (enorm and enorm in req_norm)
-                or (nnorm and len(nnorm) >= 6 and (req_norm in nnorm or nnorm in req_norm))
-            ):
-                return entry
+        # 3. Substring match on normalized id (only if unambiguous)
+        id_matches: list[dict[str, Any]] = []
+        if req_norm and len(req_norm) >= 6:
+            for entry in served:
+                eid = str(entry.get("id") or "").strip()
+                enorm = _normalize_model_match_key(eid)
+                if enorm and (req_norm in enorm or enorm in req_norm):
+                    id_matches.append(entry)
+            if len(id_matches) == 1:
+                return id_matches[0]
+
+        # 4. Substring match on normalized display name (only if unambiguous and no
+        #    explicit quantization tag like q4/q8/iq4/fp4/bf16 would be ignored)
+        name_matches: list[dict[str, Any]] = []
+        has_quant_hint = bool(re.search(r"(?:^|[-_])(?:ud[-_])?(?:i?q[2-8]|bf16|f16|fp4|nvfp4|mxfp4)", req_low))
+        if req_norm and len(req_norm) >= 6:
+            for entry in served:
+                ename = str(entry.get("name") or "").strip()
+                nnorm = _normalize_model_match_key(ename)
+                if nnorm and len(nnorm) >= 6 and (req_norm in nnorm or nnorm in req_norm):
+                    name_matches.append(entry)
+            if len(name_matches) == 1 and not has_quant_hint:
+                return name_matches[0]
         return None
 
     def _fetch_cli_models_inventory(self) -> dict[str, Any]:

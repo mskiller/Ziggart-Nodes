@@ -923,7 +923,7 @@ class GGUFVisionPrompt:
         )
         is_text_only = (image is None) or (
             not config.mmproj_path
-            and bool(getattr(config, "uses_local_vram", True))
+            and bool(getattr(config, "requires_explicit_mmproj", getattr(config, "uses_local_vram", True)))
         )
         if isinstance(prompt_bundle, dict):
             eff_system_prompt, eff_prompt = system_prompt, prompt
@@ -1388,14 +1388,14 @@ class ZiggartOpenAIVLMLoader:
                     "STRING",
                     {
                         "default": "http://127.0.0.1:8080/v1",
-                        "tooltip": "Base URL of the OpenAI-compatible server (e.g. http://127.0.0.1:8080/v1 or http://127.0.0.1:11434/v1).",
+                        "tooltip": "Base URL of the OpenAI-compatible server (e.g. http://127.0.0.1:8000/v1 for vLLM, http://127.0.0.1:8080/v1 for llama-server, http://127.0.0.1:11434/v1 for Ollama).",
                     },
                 ),
                 "model_name": (
                     "STRING",
                     {
                         "default": "local-vlm",
-                        "tooltip": "Model identifier served by the endpoint (e.g. qwen3-vl, llava, etc.).",
+                        "tooltip": "Model identifier served by the endpoint (e.g. Qwen/Qwen3-VL-8B-Instruct, or 'auto' / blank to auto-detect from /v1/models).",
                     },
                 ),
                 "context_size": ("INT", {"default": 8192, "min": 1024, "max": 262144, "step": 1024}),
@@ -1423,12 +1423,13 @@ class ZiggartOpenAIVLMLoader:
         verbose_cli: bool = False,
     ) -> tuple[ModelConfig]:
         cleaned_url = _validate_openai_base_url(api_base_url, error_cls=ValueError)
+        cleaned_model = (model_name or "").strip()
         return (
             ModelConfig(
                 backend="openai_compatible",
                 api_base_url=cleaned_url,
                 api_key=(api_key or "").strip(),
-                api_model=(model_name or "local-vlm").strip(),
+                api_model=cleaned_model,
                 context_size=int(context_size),
                 request_timeout=float(request_timeout),
                 verbose_cli=bool(verbose_cli),
@@ -2692,6 +2693,7 @@ class ZiggartGGUFVisionPromptChatGate:
         ) and (
             mmproj not in ("", "[Use vision_session]", NO_MMPROJ)
             or mmproj_path_override.strip()
+            or (image is None and mmproj in ("", NO_MMPROJ_TEXT_ONLY))
         ):
             active_config = _resolve_vlm_node_config(
                 model=model,
@@ -2704,6 +2706,7 @@ class ZiggartGGUFVisionPromptChatGate:
                 flash_attention=flash_attention,
                 mmproj_on_gpu=mmproj_on_gpu,
                 vlm_config=None,
+                allow_empty_mmproj=(image is None or mmproj == NO_MMPROJ_TEXT_ONLY),
             )
         elif base is not None:
             active_config = base.model_config
@@ -2778,6 +2781,7 @@ class ZiggartGGUFVisionPromptChatGate:
         eff_repeat_penalty = base.repeat_penalty if base is not None else None
         eff_presence_penalty = base.presence_penalty if base is not None else None
         eff_seed = int(seed) if int(seed) >= 0 else (base.seed if base else -1)
+        eff_reasoning_effort = str(getattr(base, "reasoning_effort", "auto") or "auto") if base is not None else "auto"
         if enable_thinking == "enable":
             eff_thinking = True
         elif enable_thinking == "disable":
@@ -2804,6 +2808,7 @@ class ZiggartGGUFVisionPromptChatGate:
             "presence_penalty": eff_presence_penalty,
             "seed": eff_seed,
             "enable_thinking": eff_thinking,
+            "reasoning_effort": eff_reasoning_effort,
             "initial_instruction": base.initial_prompt if base is not None else "",
         }
 
@@ -2947,6 +2952,7 @@ class ZiggartGGUFVisionPromptChatGate:
                 min_p=ctx.get("min_p"),
                 repeat_penalty=ctx.get("repeat_penalty"),
                 presence_penalty=ctx.get("presence_penalty"),
+                reasoning_effort=ctx.get("reasoning_effort", "auto"),
             )
 
         nid = str(unique_id) if unique_id is not None else f"ephemeral_{uuid.uuid4().hex[:8]}"
@@ -3117,6 +3123,8 @@ class ZiggartGGUFVisionPromptChatGate:
                             extra_penalty_kwargs["repeat_penalty"] = float(ctx["repeat_penalty"])
                         if ctx.get("presence_penalty") is not None:
                             extra_penalty_kwargs["presence_penalty"] = float(ctx["presence_penalty"])
+                        if str(ctx.get("reasoning_effort", "auto") or "auto") != "auto":
+                            extra_penalty_kwargs["reasoning_effort"] = str(ctx["reasoning_effort"])
 
                         if hasattr(MODEL_MANAGER, "chat_stream"):
                             reply_text = MODEL_MANAGER.chat_stream(

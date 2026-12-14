@@ -13,7 +13,7 @@ import numpy as np
 from PIL import Image
 
 if __package__:
-    from .embedded_model import MODEL_MANAGER, ModelConfig, strip_thinking_tags
+    from .embedded_model import EmbeddedLlamaError, MODEL_MANAGER, ModelConfig, strip_thinking_tags
     from .magnitude_backend import (
         CUSTOM_MAGNITUDE_PRESET,
         MAGNITUDE_CATALOG_PRESETS,
@@ -24,7 +24,7 @@ if __package__:
         scan_local_gguf_folder,
     )
 else:
-    from embedded_model import MODEL_MANAGER, ModelConfig, strip_thinking_tags
+    from embedded_model import EmbeddedLlamaError, MODEL_MANAGER, ModelConfig, strip_thinking_tags
     from magnitude_backend import (
         CUSTOM_MAGNITUDE_PRESET,
         MAGNITUDE_CATALOG_PRESETS,
@@ -57,6 +57,11 @@ _EXTRACT_THINK_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"<\|channel\|?>\s*thought\b([\s\S]*?)<\|?channel\|?>", re.IGNORECASE),
     re.compile(r"<\|?thought\|?>([\s\S]*?)</\|?thought\|?>", re.IGNORECASE),
 )
+_EXTRACT_UNCLOSED_THINK_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"<think>([\s\S]*)$", re.IGNORECASE),
+    re.compile(r"<\|channel\|?>\s*thought\b([\s\S]*)$", re.IGNORECASE),
+    re.compile(r"<\|?thought\|?>([\s\S]*)$", re.IGNORECASE),
+)
 
 _CHAT_HISTORY_LOCK = threading.Lock()
 _CHAT_HISTORIES: dict[str, list[dict[str, Any]]] = {}
@@ -68,18 +73,28 @@ def extract_thinking_and_response(raw_text: str) -> tuple[str, str]:
     """
     Split a raw VLM/LLM reply into `(clean_response, thinking_trace)` across
     `<think>...</think>`, Gemma 4 `<|channel>thought...<channel|>`, and
-    `<thought>...</thought>` formats.
+    `<thought>...</thought>` formats (including truncated unclosed blocks).
     """
     text = (raw_text or "").strip()
     if not text:
         return "", ""
 
     thoughts: list[str] = []
+    remainder = text
     for pat in _EXTRACT_THINK_PATTERNS:
-        for match in pat.finditer(text):
+        for match in pat.finditer(remainder):
             chunk = (match.group(1) or "").strip()
             if chunk:
                 thoughts.append(chunk)
+        remainder = pat.sub("", remainder)
+
+    for pat in _EXTRACT_UNCLOSED_THINK_PATTERNS:
+        match = pat.search(remainder)
+        if match:
+            chunk = (match.group(1) or "").strip()
+            if chunk:
+                thoughts.append(chunk)
+            remainder = pat.sub("", remainder)
 
     clean = strip_thinking_tags(text).strip()
     thinking = "\n\n".join(thoughts).strip()
@@ -386,6 +401,18 @@ class ZiggartMagnitudeChatVision:
             },
         }
 
+    @classmethod
+    def IS_CHANGED(
+        cls,
+        seed: int = 0,
+        conversation_id: str = "",
+        reset_history: bool = False,
+        **kwargs: Any,
+    ) -> Any:
+        if int(seed) < 0 or bool((conversation_id or "").strip()) or bool(reset_history):
+            return float("nan")
+        return None
+
     def run(
         self,
         vlm_config: ModelConfig,
@@ -477,8 +504,8 @@ class ZiggartMagnitudeChatVision:
             and str(getattr(vlm_config, "magnitude_unload_mode", "stop_model")).lower() != "keep_warm"
         )
 
-        MODEL_MANAGER.load(vlm_config, unload_comfy_models=bool(unload_comfy_models))
         try:
+            MODEL_MANAGER.load(vlm_config, unload_comfy_models=bool(unload_comfy_models))
             raw_reply = MODEL_MANAGER.chat(
                 messages,
                 max_tokens=eff_max_tokens,
@@ -495,6 +522,8 @@ class ZiggartMagnitudeChatVision:
                 reasoning_effort=eff_reasoning,
             )
             stats_snapshot = dict(getattr(MODEL_MANAGER, "last_stats", {}) or {})
+        except EmbeddedLlamaError as exc:
+            raise RuntimeError(f"Magnitude Chat & Vision failed: {exc}") from exc
         finally:
             if should_unload:
                 MODEL_MANAGER.unload()

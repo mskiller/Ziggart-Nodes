@@ -191,6 +191,9 @@ def _resolve_model_config_for_request(
         raise ValueError("Requested model is not registered in llm_gguf.")
     try:
         model_path = nodes_mod._resolve_gguf(raw_model, "", "model GGUF")
+        normalize_split = getattr(nodes_mod, "_normalize_and_validate_split_gguf", None)
+        if callable(normalize_split):
+            model_path = normalize_split(model_path)
     except ValueError as exc:
         raise ValueError("Requested model GGUF could not be resolved.") from exc
 
@@ -264,6 +267,10 @@ async def vlm_chat_completions_handler(request: Any) -> Any:
         seed = int(_opt_int(data, "seed", -1))  # type: ignore[arg-type]
         stream = _opt_bool(data, "stream", False)
         enable_thinking = _opt_bool(data, "enable_thinking", False)
+        raw_effort = data.get("reasoning_effort")
+        if raw_effort is not None and not isinstance(raw_effort, str):
+            raise ValueError("reasoning_effort must be a string.")
+        reasoning_effort = (raw_effort or "auto").strip().lower() or "auto"
         keep_alive_seconds = max(0.0, float(_opt_float(data, "keep_alive_seconds", 300.0)))  # type: ignore[arg-type]
         unload_comfy_models = _opt_bool(data, "unload_comfy_models", True)
     except (ValueError, TypeError) as exc:
@@ -271,12 +278,17 @@ async def vlm_chat_completions_handler(request: Any) -> Any:
 
     if response_format is not None:
         enable_thinking = False
+        if reasoning_effort != "auto":
+            reasoning_effort = "off"
 
     cmpl_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
     created_ts = int(time.time())
 
     if not stream:
         try:
+            extra_chat_kw: dict[str, Any] = {}
+            if reasoning_effort != "auto":
+                extra_chat_kw["reasoning_effort"] = reasoning_effort
             answer, stats = await asyncio.to_thread(
                 manager.run_chat,
                 cfg,
@@ -293,6 +305,7 @@ async def vlm_chat_completions_handler(request: Any) -> Any:
                 min_p=min_p,
                 repeat_penalty=repeat_penalty,
                 presence_penalty=presence_penalty,
+                **extra_chat_kw,
             )
         except Exception as exc:
             return web.json_response({"ok": False, "error": str(exc)}, status=500)
@@ -340,6 +353,9 @@ async def vlm_chat_completions_handler(request: Any) -> Any:
 
     def _stream_worker() -> None:
         try:
+            extra_chat_kw: dict[str, Any] = {}
+            if reasoning_effort != "auto":
+                extra_chat_kw["reasoning_effort"] = reasoning_effort
             manager.run_chat_stream(
                 cfg,
                 messages,
@@ -357,6 +373,7 @@ async def vlm_chat_completions_handler(request: Any) -> Any:
                 min_p=min_p,
                 repeat_penalty=repeat_penalty,
                 presence_penalty=presence_penalty,
+                **extra_chat_kw,
             )
             _emit("done", None)
         except Exception as exc:
@@ -409,7 +426,14 @@ async def vlm_unload_handler(request: Any) -> Any:
 
     embedded_mod = _import_root_module("embedded_model")
     manager = embedded_mod.MODEL_MANAGER
-    await asyncio.to_thread(manager.unload)
+
+    def _force_unload() -> None:
+        try:
+            manager.unload(force=True)
+        except TypeError:
+            manager.unload()
+
+    await asyncio.to_thread(_force_unload)
     return web.json_response({"ok": True, "status": manager.get_status()})
 
 
@@ -477,6 +501,13 @@ async def capabilities_handler(request: Any) -> Any:
     except Exception:
         pass
 
+    magnitude_available = False
+    try:
+        mag_mod = _import_root_module("magnitude_backend")
+        magnitude_available = bool(mag_mod.find_magnitude_binary())
+    except Exception:
+        pass
+
     return web.json_response(
         {
             "ok": True,
@@ -491,6 +522,7 @@ async def capabilities_handler(request: Any) -> Any:
             "vram": detect_gpu_vram_info(),
             "vram_policy": get_vram_policy(),
             "llama_server_available": bool(embedded_mod.find_llama_server_binary()),
+            "magnitude_available": magnitude_available,
             "vlm_status": manager.get_status(),
         }
     )

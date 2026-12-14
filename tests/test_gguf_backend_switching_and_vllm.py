@@ -1,0 +1,461 @@
+from __future__ import annotations
+
+import importlib.util
+import io
+import json
+import os
+import subprocess
+import sys
+import types
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+import pytest
+
+
+def _load_pkg_module(name: str):
+    pkg_name = "ziggart_switch_vllm_pkg"
+    root = Path(__file__).resolve().parents[1]
+    if pkg_name not in sys.modules:
+        pkg = types.ModuleType(pkg_name)
+        pkg.__path__ = [str(root)]
+        sys.modules[pkg_name] = pkg
+    full_name = f"{pkg_name}.{name}"
+    if full_name in sys.modules:
+        return sys.modules[full_name]
+    spec = importlib.util.spec_from_file_location(full_name, root / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[full_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class _FakeHTTPResp:
+    def __init__(self, body: bytes, status: int = 200):
+        self._body = body
+        self.status = status
+
+    def read(self) -> bytes:
+        return self._body
+
+    def __iter__(self):
+        return iter(self._body.splitlines(keepends=True))
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+class _FakeProc:
+    def __init__(self, exit_code: int | None = None):
+        self._exit_code = exit_code
+        self.stderr = io.BytesIO(b"")
+        self.stdout = io.BytesIO(b"")
+        self.terminated = False
+
+    def poll(self):
+        return self._exit_code
+
+    def terminate(self):
+        self.terminated = True
+        self._exit_code = 0
+
+    def kill(self):
+        self.terminated = True
+        self._exit_code = -9
+
+    def wait(self, timeout=None):
+        if self._exit_code is None:
+            self._exit_code = 0
+        return self._exit_code
+
+
+def test_magnitude_is_loaded_get_status_and_run_chat(monkeypatch: pytest.MonkeyPatch):
+    import embedded_model as em
+    import magnitude_backend as mb
+
+    mgr = em.EmbeddedModelManager()
+    monkeypatch.setattr(em, "release_comfy_vram", lambda: None)
+    monkeypatch.setattr(em, "release_ziggart_vram", lambda **kw: None)
+    monkeypatch.setattr(em, "release_aux_vram", lambda: None)
+    monkeypatch.setattr(em, "empty_accelerator_cache", lambda: None)
+    monkeypatch.setattr(
+        mb.MAGNITUDE_RUNTIME,
+        "ensure_server_running",
+        lambda **kw: "http://127.0.0.1:10100/inference/v1",
+    )
+    monkeypatch.setattr(
+        mb.MAGNITUDE_RUNTIME,
+        "ensure_model_available",
+        lambda model_id, **kw: {"id": "qwen4-35b-a3b", "input_modalities": ["text", "image"]},
+    )
+    monkeypatch.setattr(mb.MAGNITUDE_RUNTIME, "_proc", _FakeProc(exit_code=None))
+
+    cfg = em.ModelConfig(backend="magnitude", api_model="qwen4-35b-a3b", context_size=8192)
+    mgr.load(cfg, unload_comfy_models=False)
+
+    assert mgr.is_loaded() is True
+    assert mgr._is_remote_openai_active() is False
+    status = mgr.get_status()
+    assert status["loaded"] is True
+    assert status["server_running"] is True
+    assert status["magnitude_active"] is True
+    assert status["resolved_model"] == "qwen4-35b-a3b"
+
+    # run_chat with cfg=None (used by /ziggart/v1/chat/completions model='active') works
+    sse_body = (
+        b'data: {"choices":[{"delta":{"reasoning_content":"step 1"}}]}\n'
+        b'data: {"choices":[{"delta":{"content":"Final answer"},"finish_reason":"stop"}]}\n'
+        b"data: [DONE]\n"
+    )
+    with mock.patch.object(em, "_urlopen_validated", return_value=_FakeHTTPResp(sse_body)):
+        text, stats = mgr.run_chat(
+            None,
+            [{"role": "user", "content": "hi"}],
+            max_tokens=128,
+            temperature=0.7,
+            top_p=0.9,
+            top_k=20,
+            seed=1,
+            enable_thinking=True,
+            strip_thinking=False,
+        )
+    assert stats["backend"] == "magnitude"
+    assert "<think>step 1</think>" in text
+    assert "Final answer" in text
+
+    # If the managed Magnitude process dies unexpectedly, is_loaded() and compat check detect it
+    monkeypatch.setattr(mb.MAGNITUDE_RUNTIME, "_proc", _FakeProc(exit_code=137))
+    assert mgr.is_loaded() is False
+    assert mgr._is_compatible_loaded_config(cfg) is False
+
+
+def test_switching_from_magnitude_keep_warm_to_llama_server_evicts_vram(monkeypatch: pytest.MonkeyPatch):
+    import embedded_model as em
+    import magnitude_backend as mb
+
+    mgr = em.EmbeddedModelManager()
+    events: list[str] = []
+
+    monkeypatch.setattr(em, "release_comfy_vram", lambda: None)
+    monkeypatch.setattr(em, "release_ziggart_vram", lambda **kw: None)
+    monkeypatch.setattr(em, "release_aux_vram", lambda: None)
+    monkeypatch.setattr(em, "empty_accelerator_cache", lambda: None)
+    monkeypatch.setattr(
+        mb.MAGNITUDE_RUNTIME,
+        "ensure_server_running",
+        lambda **kw: "http://127.0.0.1:10100/inference/v1",
+    )
+    monkeypatch.setattr(
+        mb.MAGNITUDE_RUNTIME,
+        "ensure_model_available",
+        lambda model_id, **kw: {"id": model_id, "input_modalities": ["text", "image"]},
+    )
+    monkeypatch.setattr(mb.MAGNITUDE_RUNTIME, "_proc", None)
+    monkeypatch.setattr(
+        mb.MAGNITUDE_RUNTIME,
+        "unload",
+        lambda **kw: events.append(f"mag_unload:{kw.get('unload_mode')}"),
+    )
+
+    mag_cfg = em.ModelConfig(
+        backend="magnitude",
+        api_model="qwen4-35b-a3b",
+        magnitude_unload_mode="keep_warm",
+    )
+    mgr.load(mag_cfg, unload_comfy_models=False)
+    assert mgr.is_loaded() is True
+
+    # Non-forced unload respects keep_warm and preserves manager state
+    mgr.unload()
+    assert events == []
+    assert mgr.is_loaded() is True
+
+    # Switching to llama_server forces Magnitude eviction (overrides keep_warm -> stop_model)
+    llama_cfg = em.ModelConfig(
+        model_path="model.gguf",
+        mmproj_path="mmproj.gguf",
+        backend="llama_server",
+    )
+    monkeypatch.setattr(em, "read_gguf_metadata", lambda _p: {"general.architecture": "qwen35"})
+    monkeypatch.setattr(mgr, "_start_llama_server", lambda cfg, arch: events.append(f"start_llama:{arch}"))
+
+    mgr.load(llama_cfg, unload_comfy_models=False)
+    assert "mag_unload:stop_model" in events
+    assert "start_llama:qwen35" in events
+    assert events.index("mag_unload:stop_model") < events.index("start_llama:qwen35")
+
+
+def test_gguf_vision_prompt_attaches_images_with_magnitude_loader(monkeypatch: pytest.MonkeyPatch):
+    em = _load_pkg_module("embedded_model")
+    nodes = _load_pkg_module("nodes")
+
+    captured: list[list[dict]] = []
+
+    class FakeMgr:
+        last_stats = {}
+
+        def load(self, cfg, unload_comfy):
+            pass
+
+        def chat(self, messages, **kwargs):
+            captured.append(messages)
+            return "vivid armor portrait"
+
+        def unload(self, **kw):
+            pass
+
+    monkeypatch.setattr(nodes, "MODEL_MANAGER", FakeMgr())
+    mag_cfg = em.ModelConfig(backend="magnitude", api_model="qwen4-35b-a3b", context_size=8192)
+    assert mag_cfg.uses_local_vram is True
+    assert mag_cfg.requires_explicit_mmproj is False
+    assert mag_cfg.is_configured is True
+
+    img = np.zeros((1, 32, 32, 3), dtype=np.float32)
+    ans, *_ = nodes.GGUFVisionPrompt().generate(
+        model=nodes.NO_MODEL,
+        mmproj=nodes.NO_MMPROJ_TEXT_ONLY,
+        system_prompt="Sys",
+        prompt="Describe image.",
+        free_vram_after=False,
+        enable_thinking=False,
+        image=img,
+        vlm_config=mag_cfg,
+    )
+    assert ans == "vivid armor portrait"
+    assert len(captured) == 1
+    user_content = captured[0][-1]["content"]
+    assert isinstance(user_content, list)
+    assert any(p.get("type") == "image_url" for p in user_content)
+
+
+def test_addon_has_configured_vlm_accepts_magnitude():
+    em = _load_pkg_module("embedded_model")
+    _load_pkg_module("nodes")
+    _load_pkg_module("detailer_nodes")
+    addon_nodes = _load_pkg_module("addon_nodes")
+
+    mag_cfg = em.ModelConfig(backend="magnitude", api_model="qwen4-35b-a3b")
+    empty_mag = em.ModelConfig(backend="magnitude", api_model="")
+    assert addon_nodes._has_configured_vlm(mag_cfg) is True
+    assert addon_nodes._has_configured_vlm(empty_mag) is False
+
+
+def test_auto_backend_routes_llama_server_only_options_to_llama_server(monkeypatch: pytest.MonkeyPatch):
+    import embedded_model as em
+
+    mgr = em.EmbeddedModelManager()
+    started: list[tuple[str, int]] = []
+    monkeypatch.setattr(em, "release_comfy_vram", lambda: None)
+    monkeypatch.setattr(em, "release_ziggart_vram", lambda **kw: None)
+    monkeypatch.setattr(em, "release_aux_vram", lambda: None)
+    monkeypatch.setattr(em, "empty_accelerator_cache", lambda: None)
+    monkeypatch.setattr(em, "read_gguf_metadata", lambda _p: {"general.architecture": "qwen35moe"})
+    monkeypatch.setattr(em, "find_llama_server_binary", lambda _p="": "C:/bin/llama-server.exe")
+    monkeypatch.setattr(
+        mgr,
+        "_start_llama_server",
+        lambda cfg, arch: started.append((arch, cfg.n_cpu_moe)),
+    )
+
+    cfg = em.ModelConfig(
+        model_path="Qwen3.5-35B-A3B.gguf",
+        mmproj_path="mmproj.gguf",
+        backend="auto",
+        n_cpu_moe=12,
+    )
+    mgr.load(cfg, unload_comfy_models=False)
+    assert started == [("qwen35moe", 12)]
+
+
+def test_llama_server_guards_image_input_without_mmproj():
+    import embedded_model as em
+
+    mgr = em.EmbeddedModelManager()
+    mgr._config = em.ModelConfig(model_path="text.gguf", mmproj_path="", backend="llama_server")
+    mgr._server_proc = _FakeProc(exit_code=None)
+    mgr._server_base_url = "http://127.0.0.1:9999/v1"
+
+    vision_msgs = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "What is this?"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+            ],
+        }
+    ]
+    with pytest.raises(em.EmbeddedLlamaError, match="mmproj"):
+        mgr.chat(
+            vision_msgs,
+            max_tokens=64,
+            temperature=0.2,
+            top_p=0.9,
+            top_k=40,
+            seed=1,
+            enable_thinking=False,
+        )
+
+
+def test_vllm_auto_model_discovery_sampling_reasoning_and_fallback(monkeypatch: pytest.MonkeyPatch):
+    import embedded_model as em
+
+    mgr = em.EmbeddedModelManager()
+    sent_payloads: list[dict] = []
+
+    def fake_urlopen(req, timeout=30.0):
+        url = req.full_url
+        if url.endswith("/models"):
+            return _FakeHTTPResp(
+                json.dumps({"data": [{"id": "Qwen/Qwen3-VL-8B-Instruct"}]}).encode("utf-8")
+            )
+        payload = json.loads(req.data.decode("utf-8"))
+        sent_payloads.append(payload)
+        return _FakeHTTPResp(
+            json.dumps(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "reasoning": "Inspecting lighting and pose.",
+                                "content": "Warm golden-hour portrait.",
+                            },
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 12},
+                }
+            ).encode("utf-8")
+        )
+
+    monkeypatch.setattr(em, "_urlopen_validated", fake_urlopen)
+
+    cfg = em.ModelConfig(
+        backend="openai_compatible",
+        api_base_url="http://127.0.0.1:8000/v1",
+        api_model="auto",
+        context_size=16384,
+    )
+    mgr.load(cfg, unload_comfy_models=False)
+    assert mgr.get_status()["resolved_model"] == "Qwen/Qwen3-VL-8B-Instruct"
+
+    # Non-streaming with strip_thinking=False preserves reasoning in <think> block for thinking pin
+    out_with_think = mgr.chat(
+        [{"role": "user", "content": "Describe"}],
+        max_tokens=256,
+        temperature=0.7,
+        top_p=0.8,
+        top_k=20,
+        seed=42,
+        enable_thinking=False,
+        strip_thinking=False,
+        min_p=0.05,
+        repeat_penalty=1.1,
+        reasoning_effort="off",
+    )
+    assert "<think>Inspecting lighting and pose.</think>" in out_with_think
+    assert "Warm golden-hour portrait." in out_with_think
+    assert sent_payloads[0]["model"] == "Qwen/Qwen3-VL-8B-Instruct"
+    assert sent_payloads[0]["repetition_penalty"] == 1.1
+    assert "repeat_penalty" not in sent_payloads[0]
+    assert sent_payloads[0]["chat_template_kwargs"] == {"enable_thinking": False, "reasoning_effort": "off"}
+
+    # Strict OpenAI server rejecting extra fields (400) falls back cleanly to base_payload
+    strict_attempts: list[dict] = []
+
+    def strict_urlopen(req, timeout=30.0):
+        payload = json.loads(req.data.decode("utf-8"))
+        strict_attempts.append(payload)
+        if "chat_template_kwargs" in payload or "repetition_penalty" in payload or "stream_options" in payload:
+            raise em.urllib.error.HTTPError(
+                req.full_url, 400, "Bad Request", {}, io.BytesIO(b"unknown parameter")
+            )
+        return _FakeHTTPResp(
+            json.dumps({"choices": [{"message": {"content": "Strict API ok"}}]}).encode("utf-8")
+        )
+
+    monkeypatch.setattr(em, "_urlopen_validated", strict_urlopen)
+    out_strict = mgr.chat(
+        [{"role": "user", "content": "Hi"}],
+        max_tokens=64,
+        temperature=0.2,
+        top_p=0.9,
+        top_k=40,
+        seed=1,
+        enable_thinking=False,
+        repeat_penalty=1.05,
+    )
+    assert out_strict == "Strict API ok"
+    assert len(strict_attempts) == 3
+    assert "chat_template_kwargs" not in strict_attempts[-1]
+    assert "repetition_penalty" not in strict_attempts[-1]
+
+
+def test_magnitude_match_served_model_avoids_wrong_quantization():
+    import magnitude_backend as mb
+
+    rt = mb.ManagedMagnitudeRuntime()
+    served = [
+        {"id": "local:qwen4-35b-a3b-q4_0:1111", "name": "Qwen4 35B A3B"},
+        {"id": "local:qwen4-35b-a3b-q8_0:2222", "name": "Qwen4 35B A3B"},
+    ]
+    # Must NOT blindly pick q4_0 when user requested UD-Q8_K_XL; should return None so CLI inventory resolves exact variant
+    assert rt._match_served_model("Qwen4-35B-A3B-UD-Q8_K_XL", served) is None
+
+
+def test_magnitude_ensure_server_restarts_when_ssd_dir_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import magnitude_backend as mb
+
+    exe = tmp_path / ("magnitude.exe" if os.name == "nt" else "magnitude")
+    exe.write_bytes(b"fake")
+    rt = mb.ManagedMagnitudeRuntime()
+
+    procs: list[_FakeProc] = []
+
+    def fake_popen(*a, **kw):
+        p = _FakeProc(exit_code=None)
+        procs.append(p)
+        return p
+
+    def fake_health(timeout=1.5):
+        return any(p.poll() is None for p in procs)
+
+    monkeypatch.setattr(rt, "probe_health", fake_health)
+    monkeypatch.setattr(mb.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(
+        mb.subprocess,
+        "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
+    )
+
+    ssd1 = tmp_path / "ssd1"
+    ssd2 = tmp_path / "ssd2"
+    rt.ensure_server_running(binary_path=str(exe), auto_download=False, ssd_models_dir=str(ssd1))
+    assert len(procs) == 1
+    assert procs[0].terminated is False
+
+    # Same SSD dir -> reuses proc 1
+    rt.ensure_server_running(binary_path=str(exe), auto_download=False, ssd_models_dir=str(ssd1))
+    assert len(procs) == 1
+
+    # Different SSD dir -> stops proc 1 and spawns proc 2
+    rt.ensure_server_running(binary_path=str(exe), auto_download=False, ssd_models_dir=str(ssd2))
+    assert procs[0].terminated is True
+    assert len(procs) == 2
+
+
+def test_magnitude_chat_vision_is_changed_and_unclosed_think():
+    import magnitude_nodes as mn
+
+    assert mn.ZiggartMagnitudeChatVision.IS_CHANGED(seed=-1) != mn.ZiggartMagnitudeChatVision.IS_CHANGED(seed=-1)
+    assert mn.ZiggartMagnitudeChatVision.IS_CHANGED(seed=42, conversation_id="chat1") != mn.ZiggartMagnitudeChatVision.IS_CHANGED(seed=42, conversation_id="chat1")
+    assert mn.ZiggartMagnitudeChatVision.IS_CHANGED(seed=42, conversation_id="", reset_history=False) is None
+
+    clean, thinking = mn.extract_thinking_and_response("<think>partial reasoning that hit max_tokens")
+    assert thinking == "partial reasoning that hit max_tokens"
+    assert clean == "partial reasoning that hit max_tokens"

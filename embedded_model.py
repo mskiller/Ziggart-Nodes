@@ -34,6 +34,8 @@ if __package__:
     from .magnitude_backend import (
         MAGNITUDE_RUNTIME,
         MagnitudeBackendError,
+        _CREATE_SUSPENDED,
+        _WindowsJobObject,
         model_supports_vision as magnitude_model_supports_vision,
     )
     from .ziggart.core.vram import (
@@ -45,6 +47,8 @@ else:
     from magnitude_backend import (
         MAGNITUDE_RUNTIME,
         MagnitudeBackendError,
+        _CREATE_SUSPENDED,
+        _WindowsJobObject,
         model_supports_vision as magnitude_model_supports_vision,
     )
     from ziggart.core.vram import (
@@ -401,6 +405,22 @@ class ModelConfig:
     def uses_local_vram(self) -> bool:
         """True for any backend occupying local GPU VRAM (in_process_gguf, auto, llama_server, magnitude)."""
         return not _is_openai_backend(self.backend)
+
+    @property
+    def requires_explicit_mmproj(self) -> bool:
+        """True only for local GGUF backends that require a separate mmproj GGUF file for vision."""
+        b = (self.backend or "in_process_gguf").strip().lower()
+        return not _is_openai_backend(b) and b != "magnitude"
+
+    @property
+    def is_configured(self) -> bool:
+        """True if this config targets a usable local GGUF, Magnitude model, or OpenAI-compatible endpoint."""
+        b = (self.backend or "in_process_gguf").strip().lower()
+        if _is_openai_backend(b):
+            return bool((self.api_base_url or "").strip())
+        if b == "magnitude":
+            return bool((self.api_model or "").strip())
+        return bool((self.model_path or "").strip())
 
 
 _THINK_BLOCK_RE = re.compile(r"<think>[\s\S]*?</think>", re.IGNORECASE)
@@ -1172,12 +1192,14 @@ class EmbeddedModelManager:
         self._cache: Any = None
         self._config: ModelConfig | None = None
         self._server_proc: subprocess.Popen[bytes] | None = None
+        self._server_win_job: Any = None
         self._server_base_url: str = ""
         self._server_stderr_tail: deque[str] = deque(maxlen=60)
         self._server_stderr_thread: threading.Thread | None = None
         self._magnitude_active: bool = False
         self._magnitude_modalities: tuple[str, ...] = ()
         self._magnitude_resolved_model: str = ""
+        self._resolved_openai_model: str = ""
         self._verbose_cli: bool = False
         self._handler_name: str = ""
         self._arch: str = ""
@@ -1245,8 +1267,7 @@ class EmbeddedModelManager:
                 elif not self.is_loaded():
                     raise EmbeddedLlamaError("No active VLM model is currently loaded.")
                 loaded_or_used = True
-                is_remote_openai = self._server_proc is None and bool(self._active_openai_url())
-                if not is_remote_openai:
+                if not self._is_remote_openai_active():
                     fn = self.chat_stream if stream else self.chat
                     text = fn(messages, **chat_kwargs)
                     return text, dict(self.last_stats)
@@ -1327,6 +1348,35 @@ class EmbeddedModelManager:
             return self._config.api_base_url.rstrip("/")
         return ""
 
+    def _is_remote_openai_active(self) -> bool:
+        """True only for external OpenAI-compatible servers (vLLM, Ollama, LM Studio, remote APIs)."""
+        return (
+            self._server_proc is None
+            and not self._magnitude_active
+            and bool(self._active_openai_url())
+        )
+
+    def _discover_openai_model_id(self, base_url: str, api_key: str = "", timeout: float = 10.0) -> str:
+        """Query `GET {base_url}/models` (e.g. vLLM / Ollama / LM Studio) to auto-detect a served model ID."""
+        models_url = base_url.rstrip("/") + "/models"
+        headers: dict[str, str] = {"Accept": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        req = urllib.request.Request(models_url, headers=headers, method="GET")
+        try:
+            with _urlopen_validated(req, timeout=min(10.0, max(2.0, float(timeout)))) as resp:
+                payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+            data = payload.get("data") if isinstance(payload, dict) else payload
+            if isinstance(data, list):
+                for item in data:
+                    if isinstance(item, dict) and str(item.get("id") or "").strip():
+                        return str(item["id"]).strip()
+                    if isinstance(item, str) and item.strip():
+                        return item.strip()
+        except Exception as exc:
+            self._vlm_log(f"Could not auto-discover model ID from '{models_url}': {exc}")
+        return ""
+
     def cancel_idle_unload(self) -> None:
         """Cancel any pending idle-unload timer in a thread-safe manner."""
         with self._lock:
@@ -1378,13 +1428,22 @@ class EmbeddedModelManager:
                 "loaded": loaded,
                 "backend": getattr(cfg, "backend", "") if cfg is not None else "",
                 "model": self._model_display_name(cfg) if cfg is not None else "",
+                "resolved_model": (
+                    self._magnitude_resolved_model
+                    if self._magnitude_active
+                    else self._resolved_openai_model
+                ),
                 "model_path": getattr(cfg, "model_path", "") if cfg is not None else "",
                 "mmproj_path": getattr(cfg, "mmproj_path", "") if cfg is not None else "",
                 "context_size": int(getattr(cfg, "context_size", 0)) if cfg is not None else 0,
                 "arch": self._arch,
                 "handler": self._handler_name,
                 "uses_local_vram": bool(getattr(cfg, "uses_local_vram", False)) if cfg is not None else False,
-                "server_running": self._server_proc is not None and self._server_proc.poll() is None,
+                "magnitude_active": bool(self._magnitude_active),
+                "server_running": (
+                    (self._server_proc is not None and self._server_proc.poll() is None)
+                    or (self._magnitude_active and bool(self._server_base_url))
+                ),
                 "active_requests": self._active_requests,
                 "idle_unload_scheduled": self._idle_timer is not None,
                 "idle_unload_in_seconds": round(idle_remaining, 2) if idle_remaining is not None else None,
@@ -1396,6 +1455,13 @@ class EmbeddedModelManager:
 
     def is_loaded(self) -> bool:
         with self._lock:
+            if self._magnitude_active:
+                if not self._server_base_url:
+                    return False
+                mag_proc = getattr(MAGNITUDE_RUNTIME, "_proc", None)
+                if mag_proc is not None and mag_proc.poll() is not None:
+                    return False
+                return True
             if self._server_proc is not None:
                 return self._server_proc.poll() is None and bool(self._server_base_url)
             if self._config is not None and _is_openai_backend(self._config.backend):
@@ -1424,11 +1490,18 @@ class EmbeddedModelManager:
         if new_backend == "magnitude":
             if not self._magnitude_active or not self._server_base_url:
                 return False
+            mag_proc = getattr(MAGNITUDE_RUNTIME, "_proc", None)
+            if mag_proc is not None and mag_proc.poll() is not None:
+                return False
             return (
                 cur.api_model == config.api_model
                 and cur.context_size == config.context_size
-                and cur.magnitude_ssd_dir == config.magnitude_ssd_dir
-                and cur.magnitude_local_gguf_dir == config.magnitude_local_gguf_dir
+                and _norm_path_for_compare(getattr(cur, "magnitude_path", ""))
+                == _norm_path_for_compare(getattr(config, "magnitude_path", ""))
+                and _norm_path_for_compare(cur.magnitude_ssd_dir)
+                == _norm_path_for_compare(config.magnitude_ssd_dir)
+                and _norm_path_for_compare(cur.magnitude_local_gguf_dir)
+                == _norm_path_for_compare(config.magnitude_local_gguf_dir)
                 and cur.magnitude_unload_mode == config.magnitude_unload_mode
             )
         if self._server_proc is not None:
@@ -1547,8 +1620,13 @@ class EmbeddedModelManager:
             "stderr": subprocess.PIPE,
             "cwd": os.path.dirname(exe_path),
         }
+        win_job: _WindowsJobObject | None = None
         if os.name == "nt":
-            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            win_job = _WindowsJobObject()
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            if win_job.handle:
+                flags |= _CREATE_SUSPENDED
+            popen_kwargs["creationflags"] = flags
 
         with self._stderr_lock:
             self._server_stderr_tail.clear()
@@ -1560,8 +1638,16 @@ class EmbeddedModelManager:
             f"mmproj={mmproj_name})..."
         )
         t_server_start = time.perf_counter()
-        proc = subprocess.Popen(cmd, **popen_kwargs)
+        try:
+            proc = subprocess.Popen(cmd, **popen_kwargs)
+        except Exception:
+            if win_job is not None:
+                win_job.close(terminate=False)
+            raise
+        if win_job is not None and win_job.handle:
+            win_job.assign_and_resume(proc)
         self._server_proc = proc
+        self._server_win_job = win_job
 
         def _drain_stderr() -> None:
             pipe = proc.stderr
@@ -1627,8 +1713,10 @@ class EmbeddedModelManager:
 
     def _stop_server_process(self) -> None:
         proc = self._server_proc
+        win_job = self._server_win_job
         stderr_thread = self._server_stderr_thread
         self._server_proc = None
+        self._server_win_job = None
         self._server_base_url = ""
         self._server_stderr_thread = None
         if proc is not None:
@@ -1647,6 +1735,11 @@ class EmbeddedModelManager:
                     proc.stderr.close()
                 except Exception:
                     pass
+        if win_job is not None:
+            try:
+                win_job.close(terminate=True)
+            except Exception:
+                pass
         if stderr_thread is not None and stderr_thread.is_alive():
             try:
                 stderr_thread.join(timeout=1.0)
@@ -1666,20 +1759,30 @@ class EmbeddedModelManager:
                     f"ctx={config.context_size})."
                 )
                 return
-            self.unload()
+            self.unload(force=True)
             self._verbose_cli = bool(getattr(config, "verbose_cli", False))
             t_load_start = time.perf_counter()
 
             backend = getattr(config, "backend", "in_process_gguf") or "in_process_gguf"
             if _is_openai_backend(backend):
                 base_url = _validate_openai_base_url(config.api_base_url or "", error_cls=EmbeddedLlamaError)
+                req_model = (config.api_model or "").strip()
+                resolved_model = req_model
+                if not req_model or req_model.lower() == "auto":
+                    discovered = self._discover_openai_model_id(
+                        base_url,
+                        api_key=(config.api_key or "").strip(),
+                        timeout=float(getattr(config, "request_timeout", 30.0)),
+                    )
+                    resolved_model = discovered or "local-model"
+                self._resolved_openai_model = resolved_model
                 self._config = config
                 self._arch = "openai_compatible"
                 self._handler_name = "http"
                 self.load_count += 1
                 self._vlm_log(
                     f"Configured OpenAI-compatible backend '{base_url}' "
-                    f"(model='{config.api_model or 'local-model'}', ctx={config.context_size}, "
+                    f"(model='{resolved_model}', ctx={config.context_size}, "
                     f"timeout={float(getattr(config, 'request_timeout', 120.0)):.0f}s)."
                 )
                 return
@@ -1698,6 +1801,18 @@ class EmbeddedModelManager:
             if backend == "magnitude":
                 self._start_magnitude_server(config)
                 return
+
+            # Safety net: if a previous Magnitude run stayed warm in VRAM (e.g. keep_warm mode),
+            # evict its GPU weights before loading llama-server or in-process GGUF.
+            if getattr(MAGNITUDE_RUNTIME, "active_model_id", ""):
+                self._vlm_log(
+                    f"Evicting warm Magnitude model '{MAGNITUDE_RUNTIME.active_model_id}' before switching to '{backend}'..."
+                )
+                try:
+                    MAGNITUDE_RUNTIME.unload(unload_mode="stop_model")
+                except Exception:
+                    pass
+                empty_accelerator_cache()
 
             meta = read_gguf_metadata(config.model_path)
             arch = str(meta.get("general.architecture") or "").lower()
@@ -1721,6 +1836,29 @@ class EmbeddedModelManager:
                 )
                 self._start_llama_server(config, arch)
                 return
+
+            has_server_only_opts = (
+                int(getattr(config, "n_cpu_moe", 0) or 0) > 0
+                or bool((getattr(config, "override_tensors", "") or "").strip())
+                or bool(getattr(config, "speculative_mtp", False))
+            )
+            if has_server_only_opts:
+                if backend == "in_process_gguf":
+                    self._vlm_log(
+                        "Warning: n_cpu_moe, override_tensors, and speculative_mtp are only supported by "
+                        "'llama_server'/'auto' and will be ignored by 'in_process_gguf'.",
+                        force=True,
+                    )
+                elif backend == "auto" and (
+                    find_llama_server_binary(getattr(config, "llama_server_path", ""))
+                    or getattr(config, "auto_download_llama_server", False)
+                ):
+                    self._vlm_log(
+                        "llama-server options (n_cpu_moe / override_tensors / speculative_mtp) enabled with "
+                        "backend='auto'; routing directly to managed llama-server..."
+                    )
+                    self._start_llama_server(config, arch)
+                    return
 
             has_mmproj = bool((config.mmproj_path or "").strip())
             if (
@@ -2094,6 +2232,26 @@ class EmbeddedModelManager:
                 "(e.g. Qwen4 35B-A3B, Gemma 4 26B-A4B, Nemotron 3.5 Super VL, or GLM-5.3 Flash)."
             )
 
+    def _guard_local_server_modality(self, messages: list[dict[str, Any]]) -> None:
+        if self._server_proc is None or self._config is None:
+            return
+        if _count_message_images(messages) <= 0:
+            return
+        if not (self._config.mmproj_path or "").strip():
+            raise EmbeddedLlamaError(
+                "Image input requires an mmproj GGUF (or an OpenAI-compatible / Magnitude vision model). "
+                "Select a matching mmproj or use text-only prompts."
+            )
+
+    def _read_managed_error_tail(self, limit: int = 10) -> str:
+        if self._magnitude_active:
+            tail = MAGNITUDE_RUNTIME._read_output_tail(limit)
+            return ("\nMagnitude server output:\n" + tail) if tail else ""
+        if self._server_proc is not None:
+            tail = self._read_stderr_tail(limit)
+            return ("\nllama-server stderr:\n" + tail) if tail else ""
+        return ""
+
     def _chat_openai_compatible(
         self,
         messages: list[dict[str, Any]],
@@ -2112,6 +2270,7 @@ class EmbeddedModelManager:
         repeat_penalty: float | None = None,
         presence_penalty: float | None = None,
         reasoning_effort: str = "auto",
+        preserve_reasoning: bool = False,
     ) -> str:
         with self._lock:
             cfg = self._config
@@ -2122,25 +2281,21 @@ class EmbeddedModelManager:
                 raise EmbeddedLlamaError("OpenAI-compatible base URL is missing.")
             endpoint = base_url.rstrip("/") + "/chat/completions"
 
-            is_managed_server = self._server_proc is not None or self._magnitude_active
+            is_magnitude = bool(self._magnitude_active)
+            is_llama_server = self._server_proc is not None
+            is_managed_server = is_llama_server or is_magnitude
             headers: dict[str, str] = {"Content-Type": "application/json"}
             if cfg.api_key and not is_managed_server:
                 headers["Authorization"] = f"Bearer {cfg.api_key}"
 
-            if self._magnitude_active:
+            if is_magnitude:
                 model_id = self._magnitude_resolved_model or cfg.api_model or "local-model"
+            elif is_llama_server and cfg.model_path:
+                model_id = os.path.basename(cfg.model_path)
             else:
-                model_id = (
-                    os.path.basename(cfg.model_path)
-                    if is_managed_server and cfg.model_path
-                    else (cfg.api_model or "local-model")
-                )
+                model_id = self._resolved_openai_model or cfg.api_model or "local-model"
             timeout_s = float(getattr(cfg, "request_timeout", 300.0))
-            stderr_suffix = ""
-            if is_managed_server:
-                tail_txt = self._read_stderr_tail(10)
-                if tail_txt:
-                    stderr_suffix = "\nllama-server stderr:\n" + tail_txt
+            stderr_suffix = self._read_managed_error_tail(10) if is_managed_server else ""
             self.last_schema_fallback = False
 
         base_payload: dict[str, Any] = {
@@ -2156,29 +2311,51 @@ class EmbeddedModelManager:
         if presence_penalty is not None and float(presence_penalty) >= 0.0:
             base_payload["presence_penalty"] = float(presence_penalty)
 
-        extended_payload = dict(base_payload)
-        if int(top_k) >= 0 and (is_managed_server or int(top_k) > 0):
-            extended_payload["top_k"] = int(top_k)
-        if min_p is not None and float(min_p) >= 0.0:
-            extended_payload["min_p"] = float(min_p)
-        if repeat_penalty is not None and float(repeat_penalty) >= 0.0:
-            extended_payload["repeat_penalty"] = float(repeat_penalty)
-
+        think_kwargs = _build_chat_template_kwargs(enable_thinking, reasoning_effort)
         payload_variants: list[dict[str, Any]] = []
+
+        def _append_unique(candidate: dict[str, Any]) -> None:
+            if candidate not in payload_variants:
+                payload_variants.append(candidate)
+
         if is_managed_server:
-            think_kwargs = _build_chat_template_kwargs(enable_thinking, reasoning_effort)
+            extended_payload = dict(base_payload)
+            if int(top_k) >= 0:
+                extended_payload["top_k"] = int(top_k)
+            if min_p is not None and float(min_p) >= 0.0:
+                extended_payload["min_p"] = float(min_p)
+            if repeat_penalty is not None and float(repeat_penalty) >= 0.0:
+                extended_payload["repeat_penalty"] = float(repeat_penalty)
+
             with_think = dict(extended_payload)
             with_think["chat_template_kwargs"] = dict(think_kwargs)
-            payload_variants = [with_think]
-            if extended_payload != base_payload:
-                base_with_think = dict(base_payload)
-                base_with_think["chat_template_kwargs"] = dict(think_kwargs)
-                payload_variants.append(base_with_think)
+            _append_unique(with_think)
+
+            base_with_think = dict(base_payload)
+            base_with_think["chat_template_kwargs"] = dict(think_kwargs)
+            _append_unique(base_with_think)
+            _append_unique(dict(base_payload))
         else:
-            if extended_payload != base_payload:
-                payload_variants = [extended_payload, base_payload]
-            else:
-                payload_variants = [base_payload]
+            # External OpenAI-compatible servers (vLLM, Ollama, LM Studio, external llama-server, cloud APIs):
+            # 1. Full vLLM-friendly payload (chat_template_kwargs + top_k/min_p/repetition_penalty + stream usage)
+            # 2. Mid fallback without extended sampling/stream_options (still honors chat_template_kwargs)
+            # 3. Strict OpenAI base_payload fallback for APIs rejecting extra fields (400/422)
+            vllm_payload = dict(base_payload)
+            if int(top_k) > 0:
+                vllm_payload["top_k"] = int(top_k)
+            if min_p is not None and float(min_p) >= 0.0:
+                vllm_payload["min_p"] = float(min_p)
+            if repeat_penalty is not None and float(repeat_penalty) >= 0.0:
+                vllm_payload["repetition_penalty"] = float(repeat_penalty)
+            vllm_payload["chat_template_kwargs"] = dict(think_kwargs)
+            if stream:
+                vllm_payload["stream_options"] = {"include_usage": True}
+            _append_unique(vllm_payload)
+
+            mid_payload = dict(base_payload)
+            mid_payload["chat_template_kwargs"] = dict(think_kwargs)
+            _append_unique(mid_payload)
+            _append_unique(dict(base_payload))
 
         rf_primary = _to_openai_response_format(response_format, fallback_only=False) if response_format is not None else None
         rf_fallback = _to_openai_response_format(response_format, fallback_only=True) if response_format is not None else None
@@ -2198,7 +2375,14 @@ class EmbeddedModelManager:
             else:
                 attempts.append((variant, "none"))
 
-        backend_kind = "llama_server" if is_managed_server else "openai_compatible"
+        backend_kind = "magnitude" if is_magnitude else ("llama_server" if is_llama_server else "openai_compatible")
+
+        def _combine_content_and_reasoning(content_str: str, reasoning_str: str) -> str:
+            if not content_str and reasoning_str:
+                return reasoning_str
+            if preserve_reasoning and reasoning_str and content_str and "<think" not in content_str.lower():
+                return f"<think>{reasoning_str}</think>\n{content_str}"
+            return content_str
 
         def _record_success(stats_dict: dict[str, Any], rf_mode: str) -> None:
             fell_back = (
@@ -2213,6 +2397,7 @@ class EmbeddedModelManager:
                     f"Warning: endpoint rejected structured response_format; fell back to {rf_mode}.",
                     force=True,
                 )
+            self._thread_local_stats.last = dict(stats_dict)
             with self._lock:
                 self.last_schema_fallback = fell_back
                 self.last_stats = stats_dict
@@ -2234,18 +2419,18 @@ class EmbeddedModelManager:
                             parsed = json.loads(raw_body)
                             choice0 = (parsed.get("choices") or [{}])[0]
                             msg_obj = choice0.get("message") or {}
-                            reasoning_str = msg_obj.get("reasoning_content") or ""
-                            content = msg_obj.get("content")
-                            if not content and reasoning_str and is_managed_server:
-                                content = reasoning_str
-                            text = content if isinstance(content, str) else str(content or "")
+                            raw_reasoning = msg_obj.get("reasoning_content") or msg_obj.get("reasoning") or ""
+                            reasoning_str = raw_reasoning if isinstance(raw_reasoning, str) else str(raw_reasoning or "")
+                            raw_content = msg_obj.get("content")
+                            content_str = raw_content if isinstance(raw_content, str) else str(raw_content or "")
+                            text = _combine_content_and_reasoning(content_str, reasoning_str)
                             _record_success(
                                 {
                                     "backend": backend_kind,
                                     "usage": parsed.get("usage") if isinstance(parsed.get("usage"), dict) else {},
                                     "timings": parsed.get("timings") if isinstance(parsed.get("timings"), dict) else {},
                                     "finish_reason": choice0.get("finish_reason"),
-                                    "reasoning_chars": len(reasoning_str) if isinstance(reasoning_str, str) else 0,
+                                    "reasoning_chars": len(reasoning_str),
                                     "content_chars": len(text),
                                 },
                                 rf_mode,
@@ -2305,24 +2490,22 @@ class EmbeddedModelManager:
                                 if on_token is not None:
                                     on_token(delta_text)
                             else:
-                                delta_reasoning = delta_obj.get("reasoning_content") or ""
+                                delta_reasoning = delta_obj.get("reasoning_content") or delta_obj.get("reasoning") or ""
                                 if delta_reasoning:
                                     if t_first_token is None:
                                         t_first_token = time.perf_counter()
                                     chunk_count += 1
                                     reasoning_chunks.append(delta_reasoning)
-                        out_text = (
-                            "".join(reasoning_chunks)
-                            if not chunks and reasoning_chunks and is_managed_server
-                            else "".join(chunks)
-                        )
+                        content_str = "".join(chunks)
+                        reasoning_str = "".join(reasoning_chunks)
+                        out_text = _combine_content_and_reasoning(content_str, reasoning_str)
                         _record_success(
                             {
                                 "backend": backend_kind,
                                 "usage": usage_obj,
                                 "timings": timings_obj,
                                 "finish_reason": finish_reason,
-                                "reasoning_chars": sum(len(x) for x in reasoning_chunks),
+                                "reasoning_chars": len(reasoning_str),
                                 "content_chars": len(out_text),
                                 "chunk_count": chunk_count,
                                 "ttft_s": (t_first_token - t_req_start) if t_first_token is not None else None,
@@ -2336,8 +2519,7 @@ class EmbeddedModelManager:
                         err_body = http_exc.read().decode("utf-8", errors="replace")
                     except Exception:
                         pass
-                    tail_txt = self._read_stderr_tail(10) if is_managed_server else ""
-                    cur_stderr = ("\nllama-server stderr:\n" + tail_txt) if tail_txt else stderr_suffix
+                    cur_stderr = (self._read_managed_error_tail(10) or stderr_suffix) if is_managed_server else ""
                     last_exc = EmbeddedLlamaError(
                         f"OpenAI-compatible endpoint returned HTTP {http_exc.code}: {err_body or http_exc.reason}{cur_stderr}"
                     )
@@ -2347,6 +2529,8 @@ class EmbeddedModelManager:
                             marker in err_low
                             for marker in (
                                 "exceeds the available context",
+                                "maximum context length",
+                                "max_model_len",
                                 "n_ctx",
                                 "context length",
                                 "invalid image",
@@ -2358,8 +2542,7 @@ class EmbeddedModelManager:
                 except EmbeddedLlamaError:
                     raise
                 except Exception as exc:
-                    tail_txt = self._read_stderr_tail(10) if is_managed_server else ""
-                    cur_stderr = ("\nllama-server stderr:\n" + tail_txt) if tail_txt else stderr_suffix
+                    cur_stderr = (self._read_managed_error_tail(10) or stderr_suffix) if is_managed_server else ""
                     is_timeout = isinstance(exc, (TimeoutError, socket.timeout)) or ("timed out" in str(exc).lower())
                     timeout_hint = (
                         f" (idle timeout={timeout_s:.0f}s; raise request_timeout on GGUF VLM Loader or reduce max_image_dimension/max_tokens)"
@@ -2455,14 +2638,12 @@ class EmbeddedModelManager:
         label_part = f" [{log_label}]" if log_label else ""
 
         with self._lock:
-            self.last_stats = {}
-            self.last_schema_fallback = False
             self._guard_magnitude_modality(messages)
-            is_remote_openai = (
-                self._server_proc is None
-                and not self._magnitude_active
-                and bool(self._active_openai_url())
-            )
+            self._guard_local_server_modality(messages)
+            is_remote_openai = self._is_remote_openai_active()
+            if not is_remote_openai:
+                self.last_stats = {}
+                self.last_schema_fallback = False
             self._vlm_log(
                 f"Generating{label_part} | {mode_desc} | thinking={'ON' if enable_thinking else 'OFF'} | "
                 f"max_tokens={max_tokens}, temp={temperature}, top_p={top_p}, top_k={top_k}, seed={seed} | "
@@ -2470,6 +2651,7 @@ class EmbeddedModelManager:
             )
 
         if is_remote_openai:
+            self._thread_local_stats.last = {}
             try:
                 raw_text = self._chat_openai_compatible(
                     messages,
@@ -2485,6 +2667,7 @@ class EmbeddedModelManager:
                     repeat_penalty=repeat_penalty,
                     presence_penalty=presence_penalty,
                     reasoning_effort=reasoning_effort,
+                    preserve_reasoning=(not strip_thinking),
                 )
             except Exception as exc:
                 self._vlm_log(f"Failed{label_part} after {time.perf_counter() - t0:.2f}s: {exc}")
@@ -2492,12 +2675,14 @@ class EmbeddedModelManager:
             text = raw_text.strip()
             final_text = strip_thinking_tags(text) if strip_thinking else text
             elapsed_s = time.perf_counter() - t0
+            tls_stats = dict(getattr(self._thread_local_stats, "last", None) or {})
+            tls_stats["elapsed_s"] = elapsed_s
+            tls_stats["raw_chars"] = len(text)
+            tls_stats["out_chars"] = len(final_text)
+            self._thread_local_stats.last = dict(tls_stats)
             with self._lock:
-                self.last_stats["elapsed_s"] = elapsed_s
-                self.last_stats["raw_chars"] = len(text)
-                self.last_stats["out_chars"] = len(final_text)
-                stats_snap = dict(self.last_stats)
-                self._thread_local_stats.last = dict(stats_snap)
+                self.last_stats = dict(tls_stats)
+                stats_snap = dict(tls_stats)
             self._vlm_log(
                 _format_vlm_stats_line(
                     stats_snap,
@@ -2526,6 +2711,7 @@ class EmbeddedModelManager:
                         repeat_penalty=repeat_penalty,
                         presence_penalty=presence_penalty,
                         reasoning_effort=reasoning_effort,
+                        preserve_reasoning=(not strip_thinking),
                     )
                 else:
                     if self._model is None:
@@ -2613,14 +2799,12 @@ class EmbeddedModelManager:
         label_part = f" [{log_label}]" if log_label else ""
 
         with self._lock:
-            self.last_stats = {}
-            self.last_schema_fallback = False
             self._guard_magnitude_modality(messages)
-            is_remote_openai = (
-                self._server_proc is None
-                and not self._magnitude_active
-                and bool(self._active_openai_url())
-            )
+            self._guard_local_server_modality(messages)
+            is_remote_openai = self._is_remote_openai_active()
+            if not is_remote_openai:
+                self.last_stats = {}
+                self.last_schema_fallback = False
             self._vlm_log(
                 f"Streaming{label_part} | {mode_desc} | thinking={'ON' if enable_thinking else 'OFF'} | "
                 f"max_tokens={max_tokens}, temp={temperature}, top_p={top_p}, top_k={top_k}, seed={seed} | "
@@ -2628,6 +2812,7 @@ class EmbeddedModelManager:
             )
 
         if is_remote_openai:
+            self._thread_local_stats.last = {}
             try:
                 raw_text = self._chat_openai_compatible(
                     messages,
@@ -2645,6 +2830,7 @@ class EmbeddedModelManager:
                     repeat_penalty=repeat_penalty,
                     presence_penalty=presence_penalty,
                     reasoning_effort=reasoning_effort,
+                    preserve_reasoning=(not strip_thinking),
                 )
             except Exception as exc:
                 self._vlm_log(f"Stream failed{label_part} after {time.perf_counter() - t0:.2f}s: {exc}")
@@ -2652,12 +2838,14 @@ class EmbeddedModelManager:
             text = raw_text.strip()
             final_text = strip_thinking_tags(text) if strip_thinking else text
             elapsed_s = time.perf_counter() - t0
+            tls_stats = dict(getattr(self._thread_local_stats, "last", None) or {})
+            tls_stats["elapsed_s"] = elapsed_s
+            tls_stats["raw_chars"] = len(text)
+            tls_stats["out_chars"] = len(final_text)
+            self._thread_local_stats.last = dict(tls_stats)
             with self._lock:
-                self.last_stats["elapsed_s"] = elapsed_s
-                self.last_stats["raw_chars"] = len(text)
-                self.last_stats["out_chars"] = len(final_text)
-                stats_snap = dict(self.last_stats)
-                self._thread_local_stats.last = dict(stats_snap)
+                self.last_stats = dict(tls_stats)
+                stats_snap = dict(tls_stats)
             self._vlm_log(
                 _format_vlm_stats_line(
                     stats_snap,
@@ -2689,6 +2877,7 @@ class EmbeddedModelManager:
                         repeat_penalty=repeat_penalty,
                         presence_penalty=presence_penalty,
                         reasoning_effort=reasoning_effort,
+                        preserve_reasoning=(not strip_thinking),
                     )
                 else:
                     if self._model is None:
@@ -2846,9 +3035,7 @@ class EmbeddedModelManager:
             has_openai = bool(self._active_openai_url())
             if not has_openai and self._model is None:
                 raise EmbeddedLlamaError("The embedded model is not loaded.")
-            is_remote_openai = (
-                self._server_proc is None and not self._magnitude_active and has_openai
-            )
+            is_remote_openai = self._is_remote_openai_active()
             self.batch_calls_count += 1
 
         def _run_batch() -> list[str]:
@@ -2884,20 +3071,31 @@ class EmbeddedModelManager:
         with self._lock:
             return _run_batch()
 
-    def unload(self) -> None:
+    def unload(self, *, force: bool = False) -> None:
         with self._lock:
             self.cancel_idle_unload()
-            if self._model is not None or self._server_proc is not None or self._magnitude_active:
-                self._vlm_log(f"Unloading '{self._model_display_name()}' and releasing VRAM...")
             if self._magnitude_active:
-                unload_mode = str(getattr(self._config, "magnitude_unload_mode", "stop_model") or "stop_model")
+                unload_mode = str(
+                    getattr(self._config, "magnitude_unload_mode", "stop_model") or "stop_model"
+                ).strip().lower()
+                if unload_mode == "keep_warm" and not force:
+                    self._vlm_log(
+                        f"Keeping Magnitude model '{self._model_display_name()}' warm (unload_mode=keep_warm)."
+                    )
+                    return
+                effective_mode = "stop_model" if unload_mode == "keep_warm" else unload_mode
+                self._vlm_log(
+                    f"Unloading Magnitude '{self._model_display_name()}' (mode={effective_mode}) and releasing VRAM..."
+                )
                 try:
-                    MAGNITUDE_RUNTIME.unload(unload_mode=unload_mode)
+                    MAGNITUDE_RUNTIME.unload(unload_mode=effective_mode)
                 except Exception:
                     pass
                 self._magnitude_active = False
                 self._magnitude_modalities = ()
                 self._magnitude_resolved_model = ""
+            elif self._model is not None or self._server_proc is not None:
+                self._vlm_log(f"Unloading '{self._model_display_name()}' and releasing VRAM...")
             self._stop_server_process()
             model = self._model
             handler = self._handler
@@ -2907,6 +3105,7 @@ class EmbeddedModelManager:
             self._arch = ""
             self._cache = None
             self._config = None
+            self._resolved_openai_model = ""
             self._verbose_cli = False
             if model is not None:
                 try:
@@ -2922,5 +3121,5 @@ class EmbeddedModelManager:
 
 
 MODEL_MANAGER = EmbeddedModelManager()
-register_vram_evictor("vlm", lambda: MODEL_MANAGER.unload())
-atexit.register(MODEL_MANAGER.unload)
+register_vram_evictor("vlm", lambda: MODEL_MANAGER.unload(force=True))
+atexit.register(lambda: MODEL_MANAGER.unload(force=True))

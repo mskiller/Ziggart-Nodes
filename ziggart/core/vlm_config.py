@@ -49,6 +49,9 @@ def resolve_vlm_config_unified(
     mmproj_label = f"{prefix} mmproj GGUF" if prefix != "model" else "mmproj GGUF"
 
     model_path = nodes_mod._resolve_gguf(model, model_override, model_label)
+    normalize_split = getattr(nodes_mod, "_normalize_and_validate_split_gguf", None)
+    if callable(normalize_split):
+        model_path = normalize_split(model_path)
     projector_path = nodes_mod._resolve_gguf(
         mmproj,
         mmproj_override,

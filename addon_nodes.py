@@ -3201,8 +3201,17 @@ def _score_crop_signal_quality(crop_rgb: torch.Tensor) -> float:
 
 
 def _has_configured_vlm(vlm_config: ModelConfig | None) -> bool:
-    return vlm_config is not None and (
+    if vlm_config is None:
+        return False
+    is_cfg = getattr(vlm_config, "is_configured", None)
+    if isinstance(is_cfg, bool):
+        return is_cfg
+    return (
         bool(getattr(vlm_config, "model_path", ""))
+        or (
+            str(getattr(vlm_config, "backend", "") or "").strip().lower() == "magnitude"
+            and bool(getattr(vlm_config, "api_model", ""))
+        )
         or not bool(getattr(vlm_config, "uses_local_vram", True))
     )
 
