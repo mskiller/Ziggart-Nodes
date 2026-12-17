@@ -1276,7 +1276,12 @@ def load_ben_state_dict(checkpoint_path: Path | str) -> dict[str, Any]:
 
     cleaned: dict[str, Any] = {}
     for k, v in raw.items():
-        key = k[7:] if isinstance(k, str) and k.startswith("module.") else k
+        if isinstance(k, str):
+            key = k[7:] if k.startswith("module.") else k
+            if key.startswith("_orig_mod."):
+                key = key[10:]
+        else:
+            key = k
         cleaned[key] = v
     return cleaned
 
@@ -1333,11 +1338,33 @@ def _resolve_device_and_dtype(device_pref: str, precision_pref: str) -> tuple[to
         return dev, torch.float32, "fp32"
     if pref_prec == "fp32":
         return dev, torch.float32, "fp32"
+    bf16_ok = bool(hasattr(torch.cuda, "is_bf16_supported") and torch.cuda.is_bf16_supported())
     if pref_prec == "bf16":
-        if hasattr(torch.cuda, "is_bf16_supported") and torch.cuda.is_bf16_supported():
+        if bf16_ok:
             return dev, torch.bfloat16, "bf16"
         return dev, torch.float16, "fp16"
+    if pref_prec == "auto" and bf16_ok:
+        return dev, torch.bfloat16, "bf16"
     return dev, torch.float16, "fp16"
+
+
+def _remap_ben3_state_dict_keys(model: nn.Module, state_dict: dict[str, Any]) -> dict[str, Any]:
+    """Align `encoder.layer.*` vs `encoder.model.layer.*` across transformers versions."""
+    expected_keys = set(model.state_dict().keys())
+    remapped: dict[str, Any] = {}
+    for k, v in state_dict.items():
+        new_k = k
+        if new_k not in expected_keys:
+            if new_k.startswith("encoder.") and not new_k.startswith("encoder.model."):
+                cand = "encoder.model." + new_k[len("encoder.") :]
+                if cand in expected_keys and cand not in state_dict and cand not in remapped:
+                    new_k = cand
+            elif new_k.startswith("encoder.model."):
+                cand = "encoder." + new_k[len("encoder.model.") :]
+                if cand in expected_keys and cand not in state_dict and cand not in remapped:
+                    new_k = cand
+        remapped[new_k] = v
+    return remapped
 
 
 def get_or_load_ben_model(
@@ -1359,21 +1386,21 @@ def get_or_load_ben_model(
 
     if arch == "ben3":
         model: nn.Module = BEN3_DPTSegmentation()
+        state_dict = _remap_ben3_state_dict_keys(model, state_dict)
         model.load_state_dict(state_dict, strict=True)
     else:
         model = BEN_Base()
         model.load_state_dict(state_dict, strict=True)
 
+    # Evict any previously cached model before allocating the replacement on GPU.
+    unload_ben_model()
     model = model.to(device=device, dtype=dtype).eval()
 
     with _BEN_CACHE_LOCK:
-        old = _BEN_CACHE.get("model")
         _BEN_CACHE["model"] = model
         _BEN_CACHE["arch"] = arch
         _BEN_CACHE["version"] = version
         _BEN_CACHE["key"] = cache_key
-    if old is not None and old is not model:
-        del old
     return model, arch, version
 
 
@@ -1534,40 +1561,42 @@ def predict_ben_alpha_batch(
         else nullcontext()
     )
 
-    with torch.inference_mode():
-        for start in range(0, b, chunk):
-            sub = rgb_batch[start : start + chunk].permute(0, 3, 1, 2).to(device=dev, dtype=torch.float32)
-            resized = F.interpolate(
-                sub,
-                size=(BEN_INPUT_SIZE, BEN_INPUT_SIZE),
-                mode="bilinear",
-                align_corners=False,
-                antialias=True,
-            )
-            normed = (resized - mean) / std
-            with amp_ctx:
-                if arch == "ben3":
-                    pred_masks, aux_out = model(normed)
-                    prob = select_ben3_hypothesis(pred_masks, aux_out, hypothesis_mode=ben3_hypothesis)
+    try:
+        with torch.inference_mode():
+            for start in range(0, b, chunk):
+                sub = rgb_batch[start : start + chunk].permute(0, 3, 1, 2).to(device=dev, dtype=torch.float32)
+                resized = F.interpolate(
+                    sub,
+                    size=(BEN_INPUT_SIZE, BEN_INPUT_SIZE),
+                    mode="bilinear",
+                    align_corners=False,
+                    antialias=True,
+                )
+                normed = (resized - mean) / std
+                with amp_ctx:
+                    if arch == "ben3":
+                        pred_masks, aux_out = model(normed.to(dtype=dtype))
+                        prob = select_ben3_hypothesis(pred_masks, aux_out, hypothesis_mode=ben3_hypothesis)
+                    else:
+                        prob = model(normed.to(dtype=dtype))
+                        if prob.ndim == 4:
+                            prob = prob[:, 0]
+
+                if prob.ndim == 3:
+                    prob_4d = prob.unsqueeze(1).float()
                 else:
-                    prob = model(normed.to(dtype=dtype))
-                    if prob.ndim == 4:
-                        prob = prob[:, 0]
+                    prob_4d = prob.float()
 
-            if prob.ndim == 3:
-                prob_4d = prob.unsqueeze(1).float()
-            else:
-                prob_4d = prob.float()
-
-            restored = F.interpolate(prob_4d, size=(orig_h, orig_w), mode="bilinear", align_corners=False)
-            alpha_chunks.append(restored.squeeze(1).cpu().clamp(0.0, 1.0))
+                restored = F.interpolate(prob_4d, size=(orig_h, orig_w), mode="bilinear", align_corners=False)
+                alpha_chunks.append(restored.squeeze(1).cpu().clamp(0.0, 1.0))
+    finally:
+        if not (keep_model_warm and should_keep_aux_warm(1400)):
+            unload_ben_model()
 
     alphas = torch.cat(alpha_chunks, dim=0)
-    if not (keep_model_warm and should_keep_aux_warm(1400)):
-        unload_ben_model()
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-    stats = {
+    stats: dict[str, Any] = {
         "version": version,
         "arch": arch,
         "checkpoint": ckpt_path.name,
@@ -1577,4 +1606,6 @@ def predict_ben_alpha_batch(
         "batch_size": chunk,
         "elapsed_ms": elapsed_ms,
     }
+    if arch == "ben3":
+        stats["ben3_hypothesis"] = ben3_hypothesis
     return alphas, stats

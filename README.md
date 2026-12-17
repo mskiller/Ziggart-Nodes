@@ -1342,7 +1342,7 @@ ComfyUI/
   - Recommended presets: **Diagram / Logo (`temp 0.0`)** for logos, icons, charts, and CAD; **Illustration (`temp 0.25`)** for flat/vector art; **Photo / Natural (`temp 0.65`)** for photos to prevent path-repetition loops. Chain `ZiggartAlphaMatteAndCutout` (`alpha_mask` with `invert_mask=True`) or `Load Image` (`MASK` with `invert_mask=False`) to composite transparent areas cleanly onto white before vectorizing.
 - **BEN / BEN2 / BEN3 Background Removal Models (`Ziggart/Detector`)** *(auto-downloaded on first run into `ComfyUI/models/rembg/` or manual drop-in)*:
   - [PramaLLC/BEN2 (`model.safetensors` saved as `BEN2_Base.safetensors`, ~380 MB, MIT License)](https://huggingface.co/PramaLLC/BEN2) — Zero extra dependencies; default recommended model.
-  - [PramaLLC/BEN3 (`ben3.pth`, ~465 MB, MIT License)](https://huggingface.co/PramaLLC/BEN3) — Multi-hypothesis DINOv3 ViT-B/16 segmentation ([BEN3 Research](https://backgrounderase.com/research/ben3)); requires `transformers>=4.56.0` (`pip install -e ".[ben3]"`).
+  - [PramaLLC/BEN3 (`ben3.pth`, ~465 MB, MIT License)](https://huggingface.co/PramaLLC/BEN3) — Multi-hypothesis DINOv3 ViT-B/16 segmentation ([BEN3 Research](https://backgrounderase.com/research/ben3)); requires `transformers>=4.56.0` (`pip install -e ".[ben3]"`), with automatic cross-version `encoder.layer.*` ↔ `encoder.model.layer.*` checkpoint key alignment and `bf16` auto-precision on supported CUDA GPUs.
   - [PramaLLC/BEN (`BEN_Base.pth`, ~1.13 GB, Apache-2.0 License)](https://huggingface.co/PramaLLC/BEN) — Original Confidence-Guided Matting base model ([GitHub](https://github.com/PramaLLC/BEN)).
 
 ---

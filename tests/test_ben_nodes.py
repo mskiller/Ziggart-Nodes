@@ -133,6 +133,165 @@ def test_ben3_dpt_segmentation_and_hypothesis_selection():
             ben_backend.BEN3_DPTSegmentation()
 
 
+def test_ben3_state_dict_key_remapping_bidirectional_and_strict_load():
+    _, _, ben_backend, _, _ = _get_modules()
+
+    class _FakeBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.norm1 = nn.LayerNorm(4)
+
+    class _FakeConfig:
+        def __init__(self, **_kw):
+            self.hidden_size = 768
+            self.num_register_tokens = 4
+
+    class _NestedDINOv3(nn.Module):
+        """Mimics newer transformers where blocks live under encoder.model.layer.*."""
+
+        def __init__(self, cfg):
+            super().__init__()
+            self.config = cfg
+            self.embeddings = nn.Linear(4, 4)
+            self.model = nn.Module()
+            self.model.layer = nn.ModuleList([_FakeBlock(), _FakeBlock()])
+            self.norm = nn.LayerNorm(4)
+
+    class _FlatDINOv3(nn.Module):
+        """Mimics older transformers where blocks live directly under encoder.layer.*."""
+
+        def __init__(self, cfg):
+            super().__init__()
+            self.config = cfg
+            self.embeddings = nn.Linear(4, 4)
+            self.layer = nn.ModuleList([_FakeBlock(), _FakeBlock()])
+            self.norm = nn.LayerNorm(4)
+
+    # 1. Newer transformers (encoder.model.layer.*) loading official ben3.pth (encoder.layer.*)
+    fake_tf_nested = types.SimpleNamespace(DINOv3ViTConfig=_FakeConfig, DINOv3ViTModel=_NestedDINOv3)
+    with mock.patch.dict(sys.modules, {"transformers": fake_tf_nested}):
+        nested_model = ben_backend.BEN3_DPTSegmentation().eval()
+        canonical_sd = {k: v.clone() for k, v in nested_model.state_dict().items()}
+        flat_ckpt_sd = {
+            (
+                "encoder." + k[len("encoder.model.") :]
+                if k.startswith("encoder.model.")
+                else k
+            ): v.clone()
+            for k, v in canonical_sd.items()
+        }
+        assert any(k.startswith("encoder.layer.0.") for k in flat_ckpt_sd)
+        assert not any(k.startswith("encoder.model.") for k in flat_ckpt_sd)
+
+        remapped = ben_backend._remap_ben3_state_dict_keys(nested_model, flat_ckpt_sd)
+        incompatible = nested_model.load_state_dict(remapped, strict=True)
+        assert not incompatible.missing_keys
+        assert not incompatible.unexpected_keys
+
+        # Collision guard: existing valid key must not be overwritten by a stale alias
+        target_key = "encoder.model.layer.0.norm1.weight"
+        sentinel = torch.full_like(canonical_sd[target_key], 7.5)
+        colliding_sd = dict(canonical_sd)
+        colliding_sd[target_key] = sentinel
+        colliding_sd["encoder.layer.0.norm1.weight"] = torch.zeros_like(sentinel)
+        remapped_col = ben_backend._remap_ben3_state_dict_keys(nested_model, colliding_sd)
+        assert torch.allclose(remapped_col[target_key], sentinel)
+
+        # End-to-end get_or_load_ben_model() with saved .pth (including _orig_mod. prefix)
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "ben3.pth"
+            torch.save({f"_orig_mod.{k}": v for k, v in flat_ckpt_sd.items()}, ckpt)
+            ben_backend.unload_ben_model()
+            try:
+                loaded_model, arch, version = ben_backend.get_or_load_ben_model(
+                    ckpt, "BEN3", torch.device("cpu"), torch.float32
+                )
+                assert arch == "ben3"
+                assert version == "BEN3"
+                assert isinstance(loaded_model, ben_backend.BEN3_DPTSegmentation)
+            finally:
+                ben_backend.unload_ben_model()
+
+    # 2. Reverse direction: older transformers (encoder.layer.*) loading encoder.model.layer.*
+    fake_tf_flat = types.SimpleNamespace(DINOv3ViTConfig=_FakeConfig, DINOv3ViTModel=_FlatDINOv3)
+    with mock.patch.dict(sys.modules, {"transformers": fake_tf_flat}):
+        flat_model = ben_backend.BEN3_DPTSegmentation().eval()
+        nested_ckpt_sd = {
+            (
+                "encoder.model." + k[len("encoder.") :]
+                if k.startswith("encoder.layer.")
+                else k
+            ): v.clone()
+            for k, v in flat_model.state_dict().items()
+        }
+        assert any(k.startswith("encoder.model.layer.0.") for k in nested_ckpt_sd)
+        remapped_rev = ben_backend._remap_ben3_state_dict_keys(flat_model, nested_ckpt_sd)
+        incompatible_rev = flat_model.load_state_dict(remapped_rev, strict=True)
+        assert not incompatible_rev.missing_keys
+        assert not incompatible_rev.unexpected_keys
+
+
+def test_ben_predict_unloads_on_error_and_records_ben3_hypothesis():
+    _, _, ben_backend, _, _ = _get_modules()
+
+    class _DummyBen3(nn.Module):
+        def forward(self, x):
+            b, _, h, w = x.shape
+            return torch.zeros((b, 3, h, w), dtype=x.dtype), torch.tensor([[0.1, 0.9, 0.2]] * b, dtype=x.dtype)
+
+    class _FailingBen3(nn.Module):
+        def forward(self, _x):
+            raise RuntimeError("simulated OOM")
+
+    img = torch.rand((1, 32, 32, 3), dtype=torch.float32)
+
+    with (
+        mock.patch.object(ben_backend, "resolve_ben_checkpoint", return_value=(Path("ben3.pth"), "BEN3")),
+        mock.patch.object(
+            ben_backend,
+            "_resolve_device_and_dtype",
+            return_value=(torch.device("cpu"), torch.float32, "fp32"),
+        ),
+        mock.patch.object(
+            ben_backend,
+            "get_or_load_ben_model",
+            return_value=(_DummyBen3(), "ben3", "BEN3"),
+        ),
+        mock.patch.object(ben_backend, "unload_ben_model") as m_unload,
+    ):
+        alphas, stats = ben_backend.predict_ben_alpha_batch(
+            img,
+            model_name=ben_backend.AUTO_DOWNLOAD_BEN3,
+            keep_model_warm=False,
+            ben3_hypothesis="hypothesis_1",
+        )
+        assert alphas.shape == (1, 32, 32)
+        assert stats["ben3_hypothesis"] == "hypothesis_1"
+        assert m_unload.call_count == 1
+
+    with (
+        mock.patch.object(ben_backend, "resolve_ben_checkpoint", return_value=(Path("ben3.pth"), "BEN3")),
+        mock.patch.object(
+            ben_backend,
+            "_resolve_device_and_dtype",
+            return_value=(torch.device("cpu"), torch.float32, "fp32"),
+        ),
+        mock.patch.object(
+            ben_backend,
+            "get_or_load_ben_model",
+            return_value=(_FailingBen3(), "ben3", "BEN3"),
+        ),
+        mock.patch.object(ben_backend, "unload_ben_model") as m_unload_err,
+    ):
+        with pytest.raises(RuntimeError, match="simulated OOM"):
+            ben_backend.predict_ben_alpha_batch(
+                img,
+                model_name=ben_backend.AUTO_DOWNLOAD_BEN3,
+                keep_model_warm=False,
+            )
+        assert m_unload_err.call_count == 1
+
+
 def test_checkpoint_detection_loading_and_path_confinement():
     _, _, ben_backend, _, _ = _get_modules()
 
