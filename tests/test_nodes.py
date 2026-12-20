@@ -751,7 +751,7 @@ class NodeExecutionTests(unittest.TestCase):
 
         loader_opt = nodes.ZiggartGGUFVLMLoader.INPUT_TYPES()["optional"]
         self.assertEqual(
-            list(loader_opt.keys())[-6:],
+            list(loader_opt.keys())[-8:],
             [
                 "verbose_cli",
                 "request_timeout",
@@ -759,6 +759,8 @@ class NodeExecutionTests(unittest.TestCase):
                 "n_cpu_moe",
                 "override_tensors",
                 "speculative_mtp",
+                "draft_model",
+                "speculative_dflash",
             ],
         )
         self.assertEqual(loader_opt["verbose_cli"][0], "BOOLEAN")

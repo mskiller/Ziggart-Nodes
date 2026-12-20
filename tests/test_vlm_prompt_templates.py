@@ -52,13 +52,15 @@ EXPECTED_MODELS = [
     "Ministral-3 (3B / 8B)",
     "Pixtral-12B",
     "MiMo-VL-7B",
+    "NemoChonk-Nano-95B-A7B (Mistral 5 MoE)",
+    "Muse-Glimmer-1.5-30B",
     "Generic VLM (Universal Fallback)",
 ]
 
 
 class VLMPromptTemplatesTests(unittest.TestCase):
     def test_all_expected_models_present_in_catalog_and_input_types(self):
-        self.assertEqual(len(EXPECTED_MODELS), 25)
+        self.assertEqual(len(EXPECTED_MODELS), 27)
         catalog_keys = list(vlm_prompt_templates.VLM_PROMPT_TEMPLATES.keys())
         self.assertEqual(catalog_keys, EXPECTED_MODELS)
 
@@ -244,6 +246,45 @@ class VLMPromptTemplatesTests(unittest.TestCase):
         self.assertEqual(min_off["temperature"], 0.15)
         self.assertEqual(min_on["temperature"], 0.7)
 
+        # NemoChonk-Nano-95B-A7B (reasoning-only, strict min_p=0.005 & top_p=1.0)
+        nc_off = vlm_prompt_templates.get_vlm_sampling_defaults("NemoChonk-Nano-95B-A7B (Mistral 5 MoE)", thinking_mode=False)
+        nc_on = vlm_prompt_templates.get_vlm_sampling_defaults("NemoChonk-Nano-95B-A7B (Mistral 5 MoE)", thinking_mode=True)
+        self.assertEqual((nc_off["temperature"], nc_off["top_p"], nc_off["top_k"], nc_off["min_p"]), (1.0, 1.0, 0, 0.005))
+        self.assertEqual((nc_on["temperature"], nc_on["top_p"], nc_on["top_k"], nc_on["min_p"]), (1.0, 1.0, 0, 0.005))
+        nc_sys_on, nc_user_on, nc_flag_on = vlm_prompt_templates.get_vlm_prompt_template(
+            "NemoChonk-Nano-95B-A7B (Mistral 5 MoE)", thinking_mode=True
+        )
+        self.assertTrue(nc_flag_on)
+        self.assertIn("[THINK]", nc_sys_on)
+        self.assertIn("[/THINK]", nc_user_on)
+        node = vlm_prompt_templates.ZiggartGGUFVisionPromptTemplates()
+        nc_bundle_off = node.build_prompts("NemoChonk-Nano-95B-A7B (Mistral 5 MoE)", False, "medium", "", "")[-1]
+        nc_bundle_on = node.build_prompts("NemoChonk-Nano-95B-A7B (Mistral 5 MoE)", True, "medium", "", "")[-1]
+        self.assertEqual(nc_bundle_off["reasoning_effort"], "low")
+        self.assertEqual(nc_bundle_on["reasoning_effort"], "high")
+        self.assertAlmostEqual(
+            vlm_prompt_templates.ZiggartGGUFVisionPromptTemplates.INPUT_TYPES()["required"]["min_p"][1]["step"],
+            0.005,
+        )
+
+        # Muse-Glimmer-1.5-30B (ATEM to=self/to=user, Reasoning strength header, top_k=64)
+        mg_off = vlm_prompt_templates.get_vlm_sampling_defaults("Muse-Glimmer-1.5-30B", thinking_mode=False)
+        mg_on = vlm_prompt_templates.get_vlm_sampling_defaults("Muse-Glimmer-1.5-30B", thinking_mode=True)
+        self.assertEqual((mg_off["temperature"], mg_off["top_p"], mg_off["top_k"]), (1.0, 0.95, 64))
+        self.assertEqual((mg_on["temperature"], mg_on["top_p"], mg_on["top_k"]), (1.0, 0.95, 64))
+        mg_sys_off, _, _ = vlm_prompt_templates.get_vlm_prompt_template("Muse-Glimmer-1.5-30B", thinking_mode=False)
+        mg_sys_on, _, _ = vlm_prompt_templates.get_vlm_prompt_template("Muse-Glimmer-1.5-30B", thinking_mode=True)
+        self.assertIn("Reasoning strength: low", mg_sys_off)
+        self.assertIn("Reasoning strength: high", mg_sys_on)
+        mg_bundle_off = node.build_prompts("Muse-Glimmer-1.5-30B", False, "medium", "", "")[-1]
+        mg_bundle_on = node.build_prompts("Muse-Glimmer-1.5-30B", True, "medium", "", "")[-1]
+        self.assertEqual(mg_bundle_off["reasoning_effort"], "low")
+        self.assertEqual(mg_bundle_on["reasoning_effort"], "high")
+
+        # Verify extended reasoning_effort choices include max and medium
+        for level in ("auto", "max", "xhigh", "high", "medium", "low", "off"):
+            self.assertIn(level, vlm_prompt_templates.REASONING_EFFORT_LEVELS)
+
     def test_node_preserves_manual_edits_falls_back_when_blank_and_appends_extra(self):
         node = vlm_prompt_templates.ZiggartGGUFVisionPromptTemplates()
 
@@ -313,7 +354,13 @@ class VLMPromptTemplatesTests(unittest.TestCase):
         self.assertEqual(decoded["default_model"], vlm_prompt_templates.DEFAULT_MODEL_PRESET)
         self.assertEqual(list(decoded["models"].keys()), EXPECTED_MODELS)
 
-        for model_name in ("Qwen3.5-9B", "Inkling-2-Mini", "GLM-4.1V-9B-Thinking"):
+        for model_name in (
+            "Qwen3.5-9B",
+            "Inkling-2-Mini",
+            "GLM-4.1V-9B-Thinking",
+            "NemoChonk-Nano-95B-A7B (Mistral 5 MoE)",
+            "Muse-Glimmer-1.5-30B",
+        ):
             for mode_bool, mode_key in ((False, "non_thinking"), (True, "thinking")):
                 for detail_level in ("short", "medium", "detailed"):
                     py_sys, py_user, _ = vlm_prompt_templates.get_vlm_prompt_template(

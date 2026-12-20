@@ -459,3 +459,202 @@ def test_magnitude_chat_vision_is_changed_and_unclosed_think():
     clean, thinking = mn.extract_thinking_and_response("<think>partial reasoning that hit max_tokens")
     assert thinking == "partial reasoning that hit max_tokens"
     assert clean == "partial reasoning that hit max_tokens"
+
+
+def test_strip_thinking_tags_mistral_think_and_atem_cleanup():
+    import embedded_model as em
+
+    assert em.strip_thinking_tags("[THINK]hidden reasoning[/THINK]\nFinal Krea 2 prompt.") == "Final Krea 2 prompt."
+    assert em.strip_thinking_tags("orphan prefix[/THINK]Clean output.") == "Clean output."
+    assert em.strip_thinking_tags("[THINK]truncated reasoning") == "truncated reasoning"
+    assert (
+        em.strip_thinking_tags("<atem:call to=self>note</atem:call>Sunlit wooden table.")
+        == "noteSunlit wooden table."
+    )
+
+
+def test_server_preferred_archs_include_muse_glimmer_and_nemochonk():
+    import embedded_model as em
+
+    for arch in ("muse-glimmer", "muse_glimmer", "mistral5", "nemochonk"):
+        assert arch in em._SERVER_PREFERRED_ARCHS
+
+
+def test_nemochonk_reasoning_payload_and_min_p_preserved_on_500_jinja_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import embedded_model as em
+
+    mgr = em.EmbeddedModelManager()
+    cfg = em.ModelConfig(
+        backend="magnitude",
+        api_model="AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF:Q4_K_M",
+        context_size=8192,
+    )
+    mgr._config = cfg
+    mgr._magnitude_active = True
+    mgr._magnitude_resolved_model = "AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF:Q4_K_M"
+    mgr._server_base_url = "http://127.0.0.1:10100/inference/v1"
+    mgr._arch = "magnitude"
+
+    sent: list[dict] = []
+
+    def fake_urlopen(req, timeout=30.0):
+        payload = json.loads(req.data.decode("utf-8"))
+        sent.append(payload)
+        if "chat_template_kwargs" in payload:
+            raise em.urllib.error.HTTPError(
+                req.full_url,
+                500,
+                "Internal Server Error",
+                {},
+                io.BytesIO(b"jinja chat_template error"),
+            )
+        return _FakeHTTPResp(
+            b'data: {"choices": [{"delta": {"content": "NemoChonk ok"}, "finish_reason": "stop"}]}\n\ndata: [DONE]\n\n'
+        )
+
+    monkeypatch.setattr(em, "_urlopen_validated", fake_urlopen)
+    out = mgr.chat(
+        [{"role": "user", "content": "Expand scene"}],
+        max_tokens=256,
+        temperature=1.0,
+        top_p=1.0,
+        top_k=0,
+        min_p=0.005,
+        seed=0,
+        enable_thinking=False,
+        reasoning_effort="off",
+    )
+    assert out == "NemoChonk ok"
+    assert len(sent) == 2
+    first = sent[0]
+    assert "enable_thinking" not in first["chat_template_kwargs"]
+    assert first["chat_template_kwargs"]["reasoning_effort"] == "low"
+    assert first["reasoning_effort"] == "low"
+    assert first["min_p"] == 0.005
+    # Fallback stripped chat_template_kwargs but preserved min_p=0.005 and top-level reasoning_effort
+    second = sent[1]
+    assert "chat_template_kwargs" not in second
+    assert second["reasoning_effort"] == "low"
+    assert second["min_p"] == 0.005
+
+
+def test_muse_glimmer_reasoning_effort_mapping():
+    import embedded_model as em
+
+    assert em._detect_reasoning_family("muse-glimmer", "Muse-Glimmer-1.5-30B-IQ3_XXS.gguf") == "muse_glimmer"
+    assert em._resolve_model_reasoning_payload(True, "max", "muse_glimmer") == (
+        {"reasoning_effort": "xhigh"},
+        "xhigh",
+    )
+    assert em._resolve_model_reasoning_payload(False, "off", "muse_glimmer") == (
+        {"reasoning_effort": "low"},
+        "low",
+    )
+    assert em._resolve_model_reasoning_payload(True, "medium", "muse_glimmer") == (
+        {"reasoning_effort": "medium"},
+        "medium",
+    )
+    assert em._resolve_model_reasoning_payload(True, "xhigh", "nemochonk") == (
+        {"reasoning_effort": "max"},
+        "max",
+    )
+    assert em._resolve_model_reasoning_payload(True, "medium", "nemochonk") == (
+        {"reasoning_effort": "high"},
+        "high",
+    )
+
+
+def test_gguf_loader_draft_model_and_speculative_dflash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    em = _load_pkg_module("embedded_model")
+    nodes = _load_pkg_module("nodes")
+
+    main_gguf = tmp_path / "Muse-Glimmer-1.5-30B-IQ3_XXS.gguf"
+    draft_gguf = tmp_path / "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf"
+    main_gguf.write_bytes(b"GGUF\x03\x00\x00\x00" + b"\x00" * 16)
+    draft_gguf.write_bytes(b"GGUF\x03\x00\x00\x00" + b"\x00" * 16)
+
+    loader = nodes.ZiggartGGUFVLMLoader()
+
+    # Conflict with speculative_mtp
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        loader.create_config(
+            model="[None]",
+            mmproj=nodes.NO_MMPROJ_TEXT_ONLY,
+            model_path_override=str(main_gguf),
+            speculative_mtp=True,
+            draft_model=str(draft_gguf),
+            speculative_dflash="draft-dflash2",
+        )
+
+    # Requires draft_model
+    with pytest.raises(ValueError, match="requires draft_model"):
+        loader.create_config(
+            model="[None]",
+            mmproj=nodes.NO_MMPROJ_TEXT_ONLY,
+            model_path_override=str(main_gguf),
+            draft_model="",
+            speculative_dflash="draft-dflash2",
+        )
+
+    # Rejects in_process_gguf
+    with pytest.raises(ValueError, match="in_process_gguf"):
+        loader.create_config(
+            model="[None]",
+            mmproj=nodes.NO_MMPROJ_TEXT_ONLY,
+            model_path_override=str(main_gguf),
+            backend="in_process_gguf",
+            draft_model=str(draft_gguf),
+            speculative_dflash="draft-dflash2",
+        )
+
+    # Valid config
+    (cfg,) = loader.create_config(
+        model="[None]",
+        mmproj=nodes.NO_MMPROJ_TEXT_ONLY,
+        model_path_override=str(main_gguf),
+        backend="auto",
+        draft_model=str(draft_gguf),
+        speculative_dflash="draft-dflash2",
+    )
+    assert Path(cfg.draft_model_path) == draft_gguf.resolve()
+    assert cfg.speculative_dflash == "draft-dflash2"
+
+    # Verify backend="auto" routes directly to _start_llama_server and passes CLI flags
+    mgr = em.EmbeddedModelManager()
+    routed: list[str] = []
+    captured_cmd: list[str] = []
+
+    monkeypatch.setattr(em, "find_llama_server_binary", lambda _p="": str(tmp_path / "llama-server.exe"))
+    monkeypatch.setattr(em, "read_gguf_metadata", lambda _p: {"general.architecture": "qwen3"})
+    monkeypatch.setattr(em, "release_comfy_vram", lambda: None)
+    monkeypatch.setattr(em, "release_ziggart_vram", lambda **kw: None)
+    monkeypatch.setattr(em, "release_aux_vram", lambda: None)
+    monkeypatch.setattr(em, "empty_accelerator_cache", lambda: None)
+
+    def fake_popen(cmd, **kw):
+        captured_cmd.extend(cmd)
+        return _FakeProc(exit_code=None)
+
+    monkeypatch.setattr(em.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(em.urllib.request, "urlopen", lambda *a, **kw: _FakeHTTPResp(b"ok", status=200))
+
+    orig_start = mgr._start_llama_server
+
+    def spy_start(c, arch):
+        routed.append(arch)
+        return orig_start(c, arch)
+
+    monkeypatch.setattr(mgr, "_start_llama_server", spy_start)
+    mgr.load(cfg, unload_comfy_models=False)
+    try:
+        assert routed == ["qwen3"]
+        idx_md = captured_cmd.index("--model-draft")
+        assert Path(captured_cmd[idx_md + 1]) == draft_gguf.resolve()
+        idx_st = captured_cmd.index("--spec-type")
+        assert captured_cmd[idx_st + 1] == "draft-dflash2"
+    finally:
+        mgr.unload(force=True)

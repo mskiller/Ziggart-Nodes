@@ -13,7 +13,13 @@ import numpy as np
 from PIL import Image
 
 if __package__:
-    from .embedded_model import EmbeddedLlamaError, MODEL_MANAGER, ModelConfig, strip_thinking_tags
+    from .embedded_model import (
+        EmbeddedLlamaError,
+        MODEL_MANAGER,
+        ModelConfig,
+        VALID_REASONING_EFFORTS,
+        strip_thinking_tags,
+    )
     from .magnitude_backend import (
         CUSTOM_MAGNITUDE_PRESET,
         MAGNITUDE_CATALOG_PRESETS,
@@ -24,7 +30,13 @@ if __package__:
         scan_local_gguf_folder,
     )
 else:
-    from embedded_model import EmbeddedLlamaError, MODEL_MANAGER, ModelConfig, strip_thinking_tags
+    from embedded_model import (
+        EmbeddedLlamaError,
+        MODEL_MANAGER,
+        ModelConfig,
+        VALID_REASONING_EFFORTS,
+        strip_thinking_tags,
+    )
     from magnitude_backend import (
         CUSTOM_MAGNITUDE_PRESET,
         MAGNITUDE_CATALOG_PRESETS,
@@ -54,11 +66,13 @@ except Exception:  # pragma: no cover
 
 _EXTRACT_THINK_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"<think>([\s\S]*?)</think>", re.IGNORECASE),
+    re.compile(r"\[THINK\]([\s\S]*?)\[/THINK\]", re.IGNORECASE),
     re.compile(r"<\|channel\|?>\s*thought\b([\s\S]*?)<\|?channel\|?>", re.IGNORECASE),
     re.compile(r"<\|?thought\|?>([\s\S]*?)</\|?thought\|?>", re.IGNORECASE),
 )
 _EXTRACT_UNCLOSED_THINK_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"<think>([\s\S]*)$", re.IGNORECASE),
+    re.compile(r"\[THINK\]([\s\S]*)$", re.IGNORECASE),
     re.compile(r"<\|channel\|?>\s*thought\b([\s\S]*)$", re.IGNORECASE),
     re.compile(r"<\|?thought\|?>([\s\S]*)$", re.IGNORECASE),
 )
@@ -150,9 +164,10 @@ class ZiggartMagnitudeMoELoader:
     """
 
     DESCRIPTION = (
-        "Loads large SSD-tiered MoE models via Magnitude (Qwen4 35B-A3B, Gemma 4 26B-A4B, "
+        "Loads large SSD-tiered MoE and HF GGUF models via Magnitude (Qwen4 35B-A3B, Gemma 4 26B-A4B, "
         "Qwen3.8 Flash Next 180B-A6B, Nemotron 3.5 Super VL 120B-A12B, GLM-5.3 Flash 321B-A18B, "
-        "DeepSeek V4.1 Flash, or local GGUFs) automatically inside ComfyUI without manual installation."
+        "DeepSeek V4.1 Flash, NemoChonk-Nano 95B-A7B Uncensored, Muse-Glimmer 1.5 30B Uncensored, "
+        "or local GGUFs) automatically inside ComfyUI without manual installation."
     )
     CATEGORY = "Ziggart/LLM"
     FUNCTION = "create_config"
@@ -375,7 +390,7 @@ class ZiggartMagnitudeChatVision:
                     },
                 ),
                 "thinking_mode": (["auto", "non_thinking", "thinking"], {"default": "auto"}),
-                "reasoning_effort": (["auto", "xhigh", "high", "low", "off"], {"default": "auto"}),
+                "reasoning_effort": (list(VALID_REASONING_EFFORTS), {"default": "auto"}),
                 "conversation_id": (
                     "STRING",
                     {

@@ -127,6 +127,11 @@ app.registerExtension({
                         }
                     }
 
+                    const effortWidget = getW("reasoning_effort");
+                    if (effortWidget) {
+                        setWidgetValue(effortWidget, modePrompts.default_reasoning_effort || "auto");
+                    }
+
                     app.graph?.setDirtyCanvas?.(true, true);
                 } catch (_err) {
                     // Keep existing widget contents if backend catalog fetch fails

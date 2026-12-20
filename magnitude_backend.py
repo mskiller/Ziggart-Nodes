@@ -88,6 +88,16 @@ MAGNITUDE_CATALOG_PRESETS: dict[str, dict[str, Any]] = {
         "modalities": ("text",),
         "description": "DeepSeek V4.1 Flash reasoning MoE (text-only chat & prompt writing).",
     },
+    "NemoChonk-Nano 95B-A7B Uncensored Q4 (MoE · HF)": {
+        "id": "AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF:Q4_K_M",
+        "modalities": (),
+        "description": "Mistral 5 Nano 95B total / 6.7B active uncensored MoE (~59 GB Q4_K_M, SSD streaming; add mmproj locally for vision).",
+    },
+    "Muse-Glimmer 1.5 30B Uncensored (Dense · Vision + Chat)": {
+        "id": "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF:Q4_K_M",
+        "modalities": (),
+        "description": "Meta Muse-Glimmer 1.5 30B uncensored multimodal dense model (ATEM reasoning, 1M ctx, DFlash2).",
+    },
     CUSTOM_MAGNITUDE_PRESET: {
         "id": "",
         "modalities": (),

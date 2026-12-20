@@ -360,3 +360,23 @@ def test_magnitude_loader_resolves_relative_local_gguf_subfolder(tmp_path: Path)
         local_gguf_dir="Qwen4-35B-A3B-UD-Q8_K_XL",
     )
     assert Path(cfg.magnitude_local_gguf_dir) == sub.resolve()
+
+
+def test_extract_thinking_supports_mistral_think_blocks_and_extended_efforts():
+    import magnitude_nodes as mn
+
+    resp, think = mn.extract_thinking_and_response(
+        "[THINK]step 1: subject.\nstep 2: light.[/THINK]\nCrisp studio portrait."
+    )
+    assert resp == "Crisp studio portrait."
+    assert "step 1: subject." in think
+
+    resp_unclosed, think_unclosed = mn.extract_thinking_and_response(
+        "[THINK]truncated reasoning trace"
+    )
+    assert resp_unclosed == "truncated reasoning trace"
+    assert think_unclosed == "truncated reasoning trace"
+
+    efforts = mn.ZiggartMagnitudeChatVision.INPUT_TYPES()["optional"]["reasoning_effort"][0]
+    for level in ("auto", "max", "xhigh", "high", "medium", "low", "off"):
+        assert level in efforts

@@ -191,7 +191,9 @@
         "",
         0,
         "",
-        false
+        false,
+        "",
+        "off"
       ],
       "widgets_values_named": {
         "model": "WeVisOne-VL-4B-Q4_K_M.gguf",

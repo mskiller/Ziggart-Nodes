@@ -652,3 +652,24 @@ def test_windows_job_object_contains_suspended_process_with_kill_on_close():
     finally:
         job.close(terminate=True)
         assert job.handle == 0
+
+
+def test_magnitude_catalog_includes_nemochonk_and_muse_glimmer():
+    import magnitude_backend as mb
+
+    nc_label = "NemoChonk-Nano 95B-A7B Uncensored Q4 (MoE · HF)"
+    mg_label = "Muse-Glimmer 1.5 30B Uncensored (Dense · Vision + Chat)"
+    assert nc_label in mb.MAGNITUDE_CATALOG_PRESETS
+    assert mg_label in mb.MAGNITUDE_CATALOG_PRESETS
+    assert (
+        mb.MAGNITUDE_CATALOG_PRESETS[nc_label]["id"]
+        == "AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF:Q4_K_M"
+    )
+    assert (
+        mb.MAGNITUDE_CATALOG_PRESETS[mg_label]["id"]
+        == "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF:Q4_K_M"
+    )
+    assert mb.MAGNITUDE_CATALOG_PRESETS[nc_label]["modalities"] == ()
+    assert mb.MAGNITUDE_CATALOG_PRESETS[mg_label]["modalities"] == ()
+    assert mb.resolve_preset_model_id(nc_label) == "AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF:Q4_K_M"
+    assert mb.resolve_preset_model_id(mg_label) == "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF:Q4_K_M"

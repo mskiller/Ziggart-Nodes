@@ -23,7 +23,7 @@ except Exception:  # pragma: no cover
 
 
 DETAIL_LEVELS: tuple[str, ...] = ("medium", "short", "detailed")
-REASONING_EFFORT_LEVELS: tuple[str, ...] = ("auto", "xhigh", "high", "low", "off")
+REASONING_EFFORT_LEVELS: tuple[str, ...] = ("auto", "max", "xhigh", "high", "medium", "low", "off")
 
 DETAIL_LEVEL_GUIDANCE: dict[str, str] = {
     "short": (
@@ -1207,6 +1207,118 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
             },
         },
     },
+    "NemoChonk-Nano-95B-A7B (Mistral 5 MoE)": {
+        "family": "Mistral 5 MoE",
+        "supports_native_thinking": True,
+        "notes": "Mistral 5 Nano 95B / 6.7B active reasoning-only MoE ([THINK]...[/THINK]); uses temperature=1.0, top_p=1.0, min_p=0.005 and reasoning_effort low/high/max.",
+        "non_thinking": {
+            "default_reasoning_effort": "low",
+            "system": (
+                "You are an expert Krea 2 prompt writer targeting the Qwen3-VL-4B text encoder. "
+                "Keep internal [THINK] reasoning ultra-brief (2-3 short lines checking subject, materials, "
+                "and positive-only phrasing), then immediately close [/THINK] and emit the final prompt. "
+                "If no image is attached, expand the user scene notes directly into a physically grounded prompt. "
+                + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": (
+                "Use minimal internal reasoning, then output ONLY the single plain-text Krea 2 paragraph. "
+                + _KREA2_USER_FLOW
+            ),
+            "sampling": {
+                "temperature": 1.0,
+                "top_p": 1.0,
+                "top_k": 0,
+                "min_p": 0.005,
+                "repeat_penalty": 1.0,
+                "presence_penalty": 0.0,
+                "max_tokens": 1536,
+                "context_size": 8192,
+            },
+        },
+        "thinking": {
+            "default_reasoning_effort": "high",
+            "system": (
+                "You are an expert Krea 2 prompt writer targeting the Qwen3-VL-4B text encoder. "
+                "Inside your internal [THINK]...[/THINK] reasoning block, run a concise 5-step audit: "
+                "(1) identify primary subject, pose, expression, and concrete tactile materials; "
+                "(2) map foreground/midground/background and physical contact anchors; "
+                "(3) inspect light direction, shadows, camera optics, and artistic medium; "
+                "(4) transcribe any visible text verbatim in double quotes with exact placement; "
+                "(5) rewrite negations into positive visual cues, strip buzzwords, and stay well under 512 tokens. "
+                "After [/THINK], " + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": (
+                "Run a concise 5-step audit inside [THINK]...[/THINK] (working from the attached image or "
+                "provided scene notes), then emit ONLY the single plain-text Krea 2 prompt paragraph. "
+                + _KREA2_USER_FLOW
+            ),
+            "sampling": {
+                "temperature": 1.0,
+                "top_p": 1.0,
+                "top_k": 0,
+                "min_p": 0.005,
+                "repeat_penalty": 1.0,
+                "presence_penalty": 0.0,
+                "max_tokens": 4096,
+                "context_size": 16384,
+            },
+        },
+    },
+    "Muse-Glimmer-1.5-30B": {
+        "family": "Muse Glimmer",
+        "supports_native_thinking": True,
+        "notes": "Meta Muse-Glimmer 1.5 30B dense multimodal model (ATEM to=self/to=user, DFlash2); uses temperature=1.0, top_p=0.95, top_k=64 and Reasoning strength low/medium/high/xhigh.",
+        "non_thinking": {
+            "default_reasoning_effort": "low",
+            "system": (
+                "Reasoning strength: low\n"
+                "You are an expert Krea 2 image-prompt writer targeting the Qwen3-VL-4B text encoder. "
+                "Never emit tool calls, plans, XML tags, ATEM tags, or agent commentary. "
+                + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": (
+                "Respond directly on the user channel with ONLY the single plain-text Krea 2 paragraph. "
+                + _KREA2_USER_FLOW
+            ),
+            "sampling": {
+                "temperature": 1.0,
+                "top_p": 0.95,
+                "top_k": 64,
+                "min_p": -1.0,
+                "repeat_penalty": 1.0,
+                "presence_penalty": 0.0,
+                "max_tokens": 1024,
+                "context_size": 8192,
+            },
+        },
+        "thinking": {
+            "default_reasoning_effort": "high",
+            "system": (
+                "Reasoning strength: high\n"
+                "You are an expert Krea 2 image-prompt writer targeting the Qwen3-VL-4B text encoder. "
+                "Confine all visual verification strictly to your private internal reasoning channel (to=self): "
+                "audit subject identity and per-subject attribute ownership, tactile materials, physical contact "
+                "anchors, lighting geometry, lens optics, exact quoted typography, and positive-only compression "
+                "under 512 tokens. Never emit tool calls, plans, XML tags, ATEM tags, or commentary to the user. "
+                "On the user channel, " + _KREA2_OUTPUT_CONTRACT
+            ),
+            "user": (
+                "Verify composition, materials, lighting, and literal text strictly in your private internal "
+                "reasoning channel, then emit ONLY the single plain-text Krea 2 paragraph to the user. "
+                + _KREA2_USER_FLOW
+            ),
+            "sampling": {
+                "temperature": 1.0,
+                "top_p": 0.95,
+                "top_k": 64,
+                "min_p": -1.0,
+                "repeat_penalty": 1.0,
+                "presence_penalty": 0.0,
+                "max_tokens": 4096,
+                "context_size": 16384,
+            },
+        },
+    },
     "Generic VLM (Universal Fallback)": {
         "family": "Universal",
         "supports_native_thinking": True,
@@ -1339,20 +1451,28 @@ def build_templates_payload() -> dict[str, Any]:
     """Build the JSON-serializable template catalog served to the ComfyUI frontend."""
     models_payload: dict[str, Any] = {}
     for name, spec in VLM_PROMPT_TEMPLATES.items():
+        non_think_entry: dict[str, Any] = {
+            "system": spec["non_thinking"]["system"],
+            "user": spec["non_thinking"]["user"],
+            "sampling": dict(spec["non_thinking"]["sampling"]),
+        }
+        if spec["non_thinking"].get("default_reasoning_effort"):
+            non_think_entry["default_reasoning_effort"] = spec["non_thinking"]["default_reasoning_effort"]
+
+        think_entry: dict[str, Any] = {
+            "system": spec["thinking"]["system"],
+            "user": spec["thinking"]["user"],
+            "sampling": dict(spec["thinking"]["sampling"]),
+        }
+        if spec["thinking"].get("default_reasoning_effort"):
+            think_entry["default_reasoning_effort"] = spec["thinking"]["default_reasoning_effort"]
+
         models_payload[name] = {
             "family": spec["family"],
             "supports_native_thinking": bool(spec["supports_native_thinking"]),
             "notes": spec["notes"],
-            "non_thinking": {
-                "system": spec["non_thinking"]["system"],
-                "user": spec["non_thinking"]["user"],
-                "sampling": dict(spec["non_thinking"]["sampling"]),
-            },
-            "thinking": {
-                "system": spec["thinking"]["system"],
-                "user": spec["thinking"]["user"],
-                "sampling": dict(spec["thinking"]["sampling"]),
-            },
+            "non_thinking": non_think_entry,
+            "thinking": think_entry,
         }
     return {
         "default_model": DEFAULT_MODEL_PRESET,
@@ -1368,7 +1488,7 @@ class ZiggartGGUFVisionPromptTemplates:
     DESCRIPTION = (
         "Provides prebuilt, editable System Prompt, User Prompt, and official recommended sampling settings "
         "(temperature, top_p, top_k, min_p, repeat_penalty, presence_penalty, max_tokens, context_size) "
-        "for 20 popular GGUF VLMs optimized for Krea 2 (Qwen3-VL-4B CLIP). Includes a 1-wire prompt_bundle "
+        "for 27 popular GGUF & Magnitude VLMs optimized for Krea 2 (Qwen3-VL-4B CLIP). Includes a 1-wire prompt_bundle "
         "pipe alongside individual outputs."
     )
     CATEGORY = "Ziggart/LLM"
@@ -1494,8 +1614,8 @@ class ZiggartGGUFVisionPromptTemplates:
                         "default": default_sampling["min_p"],
                         "min": -1.0,
                         "max": 1.0,
-                        "step": 0.01,
-                        "tooltip": "Recommended min_p (-1.0 = backend default; 0.0 = disabled).",
+                        "step": 0.005,
+                        "tooltip": "Recommended min_p (-1.0 = backend default; 0.0 = disabled; 0.005 for NemoChonk-Nano).",
                     },
                 ),
                 "repeat_penalty": (
@@ -1552,7 +1672,7 @@ class ZiggartGGUFVisionPromptTemplates:
                     list(REASONING_EFFORT_LEVELS),
                     {
                         "default": "auto",
-                        "tooltip": "Optional reasoning effort level passed in prompt_bundle for models like Qwen4 (auto = follow thinking_mode; xhigh/high/low/off).",
+                        "tooltip": "Optional reasoning effort level passed in prompt_bundle for models like Qwen4, NemoChonk-Nano, and Muse-Glimmer (auto = preset default / follow thinking_mode; max/xhigh/high/medium/low/off).",
                     },
                 ),
             },
@@ -1637,6 +1757,12 @@ class ZiggartGGUFVisionPromptTemplates:
         eff_reasoning_effort = str(reasoning_effort or "auto").strip().lower()
         if eff_reasoning_effort not in REASONING_EFFORT_LEVELS:
             eff_reasoning_effort = "auto"
+        if eff_reasoning_effort == "auto":
+            entry = VLM_PROMPT_TEMPLATES.get(model_preset) or VLM_PROMPT_TEMPLATES[_FALLBACK_MODEL_PRESET]
+            mode_key = "thinking" if bool(thinking_mode) else "non_thinking"
+            preset_effort = str(entry.get(mode_key, {}).get("default_reasoning_effort") or "").strip().lower()
+            if preset_effort in REASONING_EFFORT_LEVELS:
+                eff_reasoning_effort = preset_effort
         if eff_reasoning_effort == "off":
             eff_thinking = False
 

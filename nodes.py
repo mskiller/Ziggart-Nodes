@@ -161,6 +161,49 @@ def _resolve_extra_shards(raw: str) -> tuple[str, ...]:
     return tuple(resolved)
 
 
+_VALID_SPECULATIVE_DFLASH_MODES: tuple[str, ...] = ("off", "draft-dflash", "draft-dflash2")
+
+
+def _resolve_draft_model_gguf(raw: str) -> str:
+    """
+    Resolve an optional draft GGUF path (absolute path or filename in `models/LLM/GGUF`)
+    for llama-server speculative decoding (`--model-draft`). Returns empty string if unset.
+    """
+    cleaned = (raw or "").strip().strip('"').strip("'")
+    if not cleaned or cleaned in ("[None]", NO_MODEL):
+        return ""
+    direct = Path(os.path.expandvars(os.path.expanduser(cleaned))).resolve()
+    if direct.is_file():
+        if direct.suffix.lower() != ".gguf":
+            raise ValueError(f"draft_model must be a .gguf file: {direct}")
+        return str(direct)
+    if folder_paths is not None:
+        full_path = folder_paths.get_full_path(MODEL_FOLDER, cleaned)
+        if full_path:
+            fp = Path(full_path).resolve()
+            if not fp.is_file():
+                raise ValueError(f"draft_model does not exist or is not a file: {fp}")
+            if fp.suffix.lower() != ".gguf":
+                raise ValueError(f"draft_model must be a .gguf file: {fp}")
+            return str(fp)
+    raise ValueError(
+        f"draft_model does not exist or could not be found in {MODEL_FOLDER}: {cleaned}"
+    )
+
+
+def _normalize_speculative_dflash(raw: str | bool) -> str:
+    if isinstance(raw, bool):
+        return "draft-dflash2" if raw else "off"
+    cleaned = str(raw or "off").strip().lower()
+    if cleaned in ("", "none"):
+        cleaned = "off"
+    if cleaned not in _VALID_SPECULATIVE_DFLASH_MODES:
+        raise ValueError(
+            f"Invalid speculative_dflash value {raw!r}. Expected one of {_VALID_SPECULATIVE_DFLASH_MODES}."
+        )
+    return cleaned
+
+
 def _normalize_and_validate_split_gguf(
     model_path: str,
     extra_shards: tuple[str, ...] = (),
@@ -679,8 +722,8 @@ class GGUFVisionPrompt:
                         "default": -1.0,
                         "min": -1.0,
                         "max": 1.0,
-                        "step": 0.01,
-                        "tooltip": "-1.0 = backend default; 0.0 = disabled.",
+                        "step": 0.005,
+                        "tooltip": "-1.0 = backend default; 0.0 = disabled (recommended 0.005 for NemoChonk-Nano).",
                     },
                 ),
                 "repeat_penalty": (
@@ -728,7 +771,7 @@ class GGUFVisionPrompt:
                     list(VALID_REASONING_EFFORTS),
                     {
                         "default": "auto",
-                        "tooltip": "Optional reasoning effort level for models like Qwen4 (auto = follow enable_thinking; xhigh/high/low/off).",
+                        "tooltip": "Optional reasoning effort level for models like Qwen4, NemoChonk-Nano, and Muse-Glimmer (auto = follow enable_thinking; max/xhigh/high/medium/low/off).",
                     },
                 ),
                 "extra_shards": (
@@ -1296,6 +1339,20 @@ class ZiggartGGUFVLMLoader:
                         "tooltip": "Enable built-in MTP speculative decoding (--spec-type draft-mtp --spec-draft-n-max 2) for ~1.5x faster generation on Qwen4.",
                     },
                 ),
+                "draft_model": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "tooltip": "Optional draft GGUF path or filename in models/LLM/GGUF for speculative decoding (--model-draft, e.g. dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf).",
+                    },
+                ),
+                "speculative_dflash": (
+                    list(_VALID_SPECULATIVE_DFLASH_MODES),
+                    {
+                        "default": "off",
+                        "tooltip": "Enable DFlash / DFlash2 speculative decoding (--spec-type draft-dflash / draft-dflash2) with draft_model on llama-server (ideal for Muse-Glimmer-1.5-30B).",
+                    },
+                ),
             },
         }
 
@@ -1324,15 +1381,32 @@ class ZiggartGGUFVLMLoader:
         n_cpu_moe: int = 0,
         override_tensors: str = "",
         speculative_mtp: bool = False,
+        draft_model: str = "",
+        speculative_dflash: str | bool = "off",
     ) -> tuple[ModelConfig]:
         parsed_shards = _resolve_extra_shards(extra_shards)
         ot_clean = (override_tensors or "").strip()
         if ot_clean:
             validate_override_tensors(ot_clean)
+        eff_dflash = _normalize_speculative_dflash(speculative_dflash)
+        resolved_draft = _resolve_draft_model_gguf(draft_model)
+        if eff_dflash != "off" and not resolved_draft:
+            raise ValueError(
+                f"speculative_dflash='{eff_dflash}' requires draft_model to be set."
+            )
+        if bool(speculative_mtp) and eff_dflash != "off":
+            raise ValueError(
+                "speculative_mtp and speculative_dflash are mutually exclusive. Enable only one speculative decoding mode."
+            )
         eff_backend = str(backend or "auto")
         if parsed_shards and eff_backend == "in_process_gguf":
             raise ValueError(
                 "extra_shards (--shard / --ple) is only supported by 'auto' or 'llama_server' backend, "
+                "not 'in_process_gguf'."
+            )
+        if (resolved_draft or eff_dflash != "off") and eff_backend == "in_process_gguf":
+            raise ValueError(
+                "draft_model / speculative_dflash is only supported by 'auto' or 'llama_server' backend, "
                 "not 'in_process_gguf'."
             )
         model_path = _resolve_gguf(model, model_path_override, "model GGUF")
@@ -1363,6 +1437,8 @@ class ZiggartGGUFVLMLoader:
                 n_cpu_moe=max(0, int(n_cpu_moe)),
                 override_tensors=ot_clean,
                 speculative_mtp=bool(speculative_mtp),
+                draft_model_path=resolved_draft,
+                speculative_dflash=eff_dflash,
             ),
         )
 
