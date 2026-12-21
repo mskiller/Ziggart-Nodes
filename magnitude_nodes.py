@@ -68,6 +68,10 @@ _EXTRACT_THINK_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"<think>([\s\S]*?)</think>", re.IGNORECASE),
     re.compile(r"\[THINK\]([\s\S]*?)\[/THINK\]", re.IGNORECASE),
     re.compile(r"<\|channel\|?>\s*thought\b([\s\S]*?)<\|?channel\|?>", re.IGNORECASE),
+    re.compile(
+        r"<\|channel\|?>\s*analysis\s*<\|message\|>([\s\S]*?)(?:<\|end\|>|<\|return\|>|(?=<\|start\|>)|(?=<\|channel\|?>))",
+        re.IGNORECASE,
+    ),
     re.compile(r"<\|?thought\|?>([\s\S]*?)</\|?thought\|?>", re.IGNORECASE),
     re.compile(
         r"<\|start\|>\s*assistant\s+to\s*=\s*self\s*<\|message\|>([\s\S]*?)(?:<\|eom\|>|<\|eot\|>|<\|end\|>|(?=<\|start\|>))",
@@ -77,11 +81,16 @@ _EXTRACT_THINK_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"<(atem:[a-z0-9_-]+)\b[^>]*\bto\s*=\s*['\"]?self['\"]?[^>]*>([\s\S]*?)</\1>",
         re.IGNORECASE,
     ),
+    re.compile(
+        r"(?:^|\n)\s*(?:assistant\s+)?to\s*=\s*self\b([\s\S]*?)(?:^|\n)\s*(?:assistant\s+)?to\s*=\s*user\b\s*:?\s*",
+        re.IGNORECASE,
+    ),
 )
 _EXTRACT_UNCLOSED_THINK_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"<think>([\s\S]*)$", re.IGNORECASE),
     re.compile(r"\[THINK\]([\s\S]*)$", re.IGNORECASE),
     re.compile(r"<\|channel\|?>\s*thought\b([\s\S]*)$", re.IGNORECASE),
+    re.compile(r"<\|channel\|?>\s*analysis\s*<\|message\|>([\s\S]*)$", re.IGNORECASE),
     re.compile(r"<\|?thought\|?>([\s\S]*)$", re.IGNORECASE),
     re.compile(
         r"<\|start\|>\s*assistant\s+to\s*=\s*self\s*<\|message\|>([\s\S]*)$",
@@ -126,7 +135,11 @@ def extract_thinking_and_response(raw_text: str) -> tuple[str, str]:
                 thoughts.append(chunk)
             remainder = pat.sub("", remainder)
 
-    clean = strip_thinking_tags(text).strip()
+    clean = (
+        strip_thinking_tags(remainder, fallback_to_inner=False).strip()
+        if thoughts
+        else strip_thinking_tags(text, fallback_to_inner=False).strip()
+    )
     thinking = "\n\n".join(thoughts).strip()
     return clean, thinking
 
@@ -566,6 +579,14 @@ class ZiggartMagnitudeChatVision:
                 MODEL_MANAGER.unload()
 
         response_text, thinking_text = extract_thinking_and_response(raw_reply)
+        truncated_in_thinking = bool(thinking_text and not response_text)
+        if truncated_in_thinking:
+            print(
+                f"[Ziggart VLM] Warning: Model exhausted max_tokens={eff_max_tokens} during internal "
+                f"reasoning ({len(thinking_text)} chars) without emitting a final response. "
+                "Raise max_tokens or lower reasoning_effort.",
+                flush=True,
+            )
 
         # Store text-only compact turns in history to avoid retaining multi-MB base64 payloads in RAM
         user_history_text = (
@@ -589,6 +610,7 @@ class ZiggartMagnitudeChatVision:
             "images_attached": len(image_uris),
             "thinking_chars": len(thinking_text),
             "response_chars": len(response_text),
+            "truncated_in_thinking": truncated_in_thinking,
             **stats_snapshot,
         }
 

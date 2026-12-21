@@ -493,6 +493,68 @@ class VLMPromptTemplatesTests(unittest.TestCase):
             self.assertEqual(out_thinking, expected_thinking)
             self.assertEqual(out_bundle["reasoning_effort"], effort)
 
+    def test_audited_official_sampling_and_reasoning_effort_max_tokens_floor(self):
+        node = vlm_prompt_templates.ZiggartGGUFVisionPromptTemplates()
+
+        # Official sampling alignment checks across audited families
+        glm53_off = vlm_prompt_templates.get_vlm_sampling_defaults("GLM-5.3-Flash (321B-A18B)", False)
+        glm53_on = vlm_prompt_templates.get_vlm_sampling_defaults("GLM-5.3-Flash (321B-A18B)", True)
+        self.assertEqual((glm53_off["temperature"], glm53_off["top_p"], glm53_off["top_k"], glm53_off["repeat_penalty"]), (0.7, 0.95, 0, 1.0))
+        self.assertEqual((glm53_on["temperature"], glm53_on["top_p"], glm53_on["top_k"], glm53_on["repeat_penalty"]), (1.0, 0.95, 0, 1.0))
+
+        ink_s_off = vlm_prompt_templates.get_vlm_sampling_defaults("Inkling-2-Small", False)
+        ink_s_on = vlm_prompt_templates.get_vlm_sampling_defaults("Inkling-2-Small", True)
+        self.assertEqual((ink_s_off["temperature"], ink_s_off["top_p"], ink_s_off["top_k"]), (1.0, 1.0, 0))
+        self.assertEqual((ink_s_on["temperature"], ink_s_on["top_p"], ink_s_on["top_k"]), (1.0, 1.0, 0))
+
+        nemo_off = vlm_prompt_templates.get_vlm_sampling_defaults("Nemotron-3.5-Super-VL (120B-A12B)", False)
+        nemo_on = vlm_prompt_templates.get_vlm_sampling_defaults("Nemotron-3.5-Super-VL (120B-A12B)", True)
+        self.assertEqual((nemo_off["temperature"], nemo_off["top_p"], nemo_off["top_k"]), (0.6, 0.95, 0))
+        self.assertEqual((nemo_on["temperature"], nemo_on["top_p"], nemo_on["top_k"]), (1.0, 0.95, 0))
+
+        ds41_on = vlm_prompt_templates.get_vlm_sampling_defaults("DeepSeek-V4.1-Flash (Text-Only MoE)", True)
+        self.assertEqual((ds41_on["temperature"], ds41_on["top_p"], ds41_on["top_k"]), (1.0, 1.0, 0))
+
+        g4_12b_on = vlm_prompt_templates.get_vlm_sampling_defaults("Gemma-4-12B", True)
+        self.assertEqual(g4_12b_on["repeat_penalty"], 1.0)
+
+        # Muse-Glimmer-1.5 & NemoChonk-Nano have >=2048 max_tokens even in low-effort mode
+        # and Muse-Glimmer avoids leaking channel plumbing words like 'to=self' or 'user channel'
+        mg_off = vlm_prompt_templates.get_vlm_sampling_defaults("Muse-Glimmer-1.5-30B", False)
+        nc_off = vlm_prompt_templates.get_vlm_sampling_defaults("NemoChonk-Nano-95B-A7B (Mistral 5 MoE)", False)
+        self.assertGreaterEqual(mg_off["max_tokens"], 2048)
+        self.assertGreaterEqual(nc_off["max_tokens"], 2048)
+        for mode in (False, True):
+            mg_sys, mg_user, _ = vlm_prompt_templates.get_vlm_prompt_template("Muse-Glimmer-1.5-30B", mode)
+            self.assertNotIn("to=self", mg_sys.lower())
+            self.assertNotIn("user channel", mg_sys.lower())
+            self.assertNotIn("user channel", mg_user.lower())
+
+        # Raising reasoning_effort='high' while thinking_mode=False auto-raises preset max_tokens to >=4096
+        mg_res = node.build_prompts(
+            model_preset="Muse-Glimmer-1.5-30B",
+            thinking_mode=False,
+            detail_level="detailed",
+            system_prompt="",
+            user_prompt="",
+            reasoning_effort="high",
+        )
+        self.assertTrue(mg_res[0].startswith("Reasoning strength: high"))
+        self.assertGreaterEqual(mg_res[9], 4096)
+        self.assertGreaterEqual(mg_res[-1]["max_tokens"], 4096)
+
+        # Inkling-2-Mini/Small sync Thinking effort level with reasoning_effort
+        ink_res = node.build_prompts(
+            model_preset="Inkling-2-Small",
+            thinking_mode=False,
+            detail_level="medium",
+            system_prompt="",
+            user_prompt="",
+            reasoning_effort="high",
+        )
+        self.assertTrue(ink_res[0].startswith("Thinking effort level: high"))
+        self.assertGreaterEqual(ink_res[9], 4096)
+
 
 if __name__ == "__main__":
     unittest.main()

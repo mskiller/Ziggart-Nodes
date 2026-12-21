@@ -47,14 +47,15 @@ _FALLBACK_MODEL_PRESET = "Generic VLM (Universal Fallback)"
 
 _KREA2_OUTPUT_CONTRACT = (
     "Output ONLY one continuous plain-text paragraph of natural descriptive prose for Krea 2 "
-    "(Qwen3-VL-4B text encoder). Use zero markdown, zero bullet points, zero headings, and zero "
-    "preamble such as 'This image shows' or 'Here is your prompt'. Front-load the primary subject, "
-    "identity, expression, and action in the first sentence, then flow smoothly through attire and "
-    "tactile surface materials, foreground/midground/background physical contact anchors, lighting "
-    "direction and quality, camera focal length and depth of field, and artistic medium/color palette. "
-    "Use strictly positive phrasing—never write 'no blur', 'without glasses', or 'avoid'—and never use "
-    "empty quality buzzwords like 'masterpiece', '8k', 'best quality', 'photorealistic', or "
-    "'ultra-detailed'. Enclose any visible text in double quotes (\"...\") with font style and exact surface placement."
+    "(Qwen3-VL-4B text encoder). Use zero markdown, zero bullet points, zero headings, zero "
+    "reasoning notes or self-talk, and zero preamble such as 'This image shows' or 'Here is your prompt'. "
+    "Start immediately with the primary subject, identity, expression, and action in the first sentence, "
+    "then flow smoothly through attire and tactile surface materials, foreground/midground/background "
+    "physical contact anchors, lighting direction and quality, camera focal length and depth of field, "
+    "and artistic medium/color palette. Use strictly positive phrasing—never write 'no blur', "
+    "'without glasses', or 'avoid'—and never use empty quality buzzwords like 'masterpiece', '8k', "
+    "'best quality', 'photorealistic', or 'ultra-detailed'. Enclose any visible text in double quotes "
+    "(\"...\") with font style and exact surface placement."
 )
 
 _KREA2_USER_FLOW = (
@@ -261,7 +262,7 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
                 "min_p": 0.0,
                 "repeat_penalty": 1.0,
                 "presence_penalty": 0.0,
-                "max_tokens": 3072,
+                "max_tokens": 4096,
                 "context_size": 16384,
             },
         },
@@ -271,6 +272,7 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
         "supports_native_thinking": True,
         "notes": "Native multimodal Qwen 4 MoE (35B / 3B active + engram); supports reasoning_effort (xhigh/high/low/off).",
         "non_thinking": {
+            "default_reasoning_effort": "off",
             "system": (
                 "You are an elite Krea 2 visual prompt architect writing for the Qwen3-VL-4B text encoder. "
                 "Deliver crisp attribute binding, concrete tactile material vocabulary, physical contact "
@@ -292,6 +294,7 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
             },
         },
         "thinking": {
+            "default_reasoning_effort": "high",
             "system": (
                 "You are an elite Krea 2 visual prompt architect writing for the Qwen3-VL-4B text encoder. "
                 "Keep your internal reasoning concise and focused: verify subject identity and attribute "
@@ -500,7 +503,7 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
                 "top_p": 0.95,
                 "top_k": 64,
                 "min_p": -1.0,
-                "repeat_penalty": 1.05,
+                "repeat_penalty": 1.0,
                 "presence_penalty": 0.0,
                 "max_tokens": 4096,
                 "context_size": 16384,
@@ -671,7 +674,7 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
                 "min_p": -1.0,
                 "repeat_penalty": 1.1,
                 "presence_penalty": 0.0,
-                "max_tokens": 1024,
+                "max_tokens": 1536,
                 "context_size": 8192,
             },
         },
@@ -713,11 +716,11 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
                 "depth, lighting, and camera optics with zero preamble. " + _KREA2_USER_FLOW
             ),
             "sampling": {
-                "temperature": 0.6,
-                "top_p": 0.9,
-                "top_k": 40,
+                "temperature": 0.7,
+                "top_p": 0.95,
+                "top_k": 0,
                 "min_p": 0.0,
-                "repeat_penalty": 1.05,
+                "repeat_penalty": 1.0,
                 "presence_penalty": 0.0,
                 "max_tokens": 1024,
                 "context_size": 16384,
@@ -728,19 +731,19 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
                 "CRITICAL LANGUAGE RULE: Reason strictly in English inside <think>...</think> and write the "
                 "final Krea 2 prompt strictly in English. Never switch to Chinese. "
                 "You are an expert Krea 2 visual prompt director for the Qwen3-VL-4B text encoder. "
-                "Audit subject attributes, materials, physical contact anchors, lighting, optics, and exact "
-                "quoted text inside <think>, then " + _KREA2_OUTPUT_CONTRACT
+                "Keep internal reasoning brief and focused on subject attributes, materials, physical contact "
+                "anchors, lighting, optics, and exact quoted text, then " + _KREA2_OUTPUT_CONTRACT
             ),
             "user": (
-                "Reason in English through the scene layers, materials, lighting, and typography, then emit "
+                "Reason briefly in English through the scene layers, materials, lighting, and typography, then emit "
                 "ONLY the single final English Krea 2 plain-text prompt. " + _KREA2_USER_FLOW
             ),
             "sampling": {
-                "temperature": 0.8,
-                "top_p": 0.9,
-                "top_k": 40,
+                "temperature": 1.0,
+                "top_p": 0.95,
+                "top_k": 0,
                 "min_p": 0.0,
-                "repeat_penalty": 1.05,
+                "repeat_penalty": 1.0,
                 "presence_penalty": 0.0,
                 "max_tokens": 4096,
                 "context_size": 16384,
@@ -792,20 +795,20 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
     "Inkling-2-Small": {
         "family": "Inkling 2",
         "supports_native_thinking": True,
-        "notes": "Magnitude Inkling 2 Small multimodal MoE; higher visual detail & scene synthesis than Inkling-2-Mini.",
+        "notes": "Magnitude Inkling 2 Small multimodal MoE; official temp=1.0, top_p=1.0, top_k=0 with concise system prompt.",
         "non_thinking": {
             "system": (
                 "Thinking effort level: minimal\n"
-                "You are a factual Krea 2 prompt writer for Qwen3-VL-4B. "
+                "You write concise, factual English image prompts for Krea 2 (Qwen3-VL-4B). "
                 "Capture subjects, tactile materials, spatial anchors, lighting, and camera framing in one plain-text paragraph."
             ),
             "user": (
                 "Describe the visible scene cleanly as a direct Krea 2 generation prompt. " + _KREA2_USER_FLOW
             ),
             "sampling": {
-                "temperature": 0.7,
-                "top_p": 0.9,
-                "top_k": 20,
+                "temperature": 1.0,
+                "top_p": 1.0,
+                "top_k": 0,
                 "min_p": 0.0,
                 "repeat_penalty": 1.0,
                 "presence_penalty": 0.0,
@@ -816,8 +819,8 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
         "thinking": {
             "system": (
                 "Thinking effort level: low\n"
-                "You are a factual Krea 2 prompt writer for Qwen3-VL-4B. "
-                "Verify subject identity, textures, contact anchors, lighting, optics, and exact quoted text briefly, "
+                "You write factual English image prompts for Krea 2 (Qwen3-VL-4B). "
+                "Verify subject identity, textures, contact anchors, lighting, optics, and quoted text briefly, "
                 "then output one clean plain-text paragraph."
             ),
             "user": (
@@ -825,9 +828,9 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
                 "output ONLY the final plain-text Krea 2 paragraph. " + _KREA2_USER_FLOW
             ),
             "sampling": {
-                "temperature": 0.8,
-                "top_p": 0.9,
-                "top_k": 20,
+                "temperature": 1.0,
+                "top_p": 1.0,
+                "top_k": 0,
                 "min_p": 0.0,
                 "repeat_penalty": 1.0,
                 "presence_penalty": 0.3,
@@ -839,7 +842,7 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
     "Nemotron-3.5-Super-VL (120B-A12B)": {
         "family": "Nemotron 3.5 VL",
         "supports_native_thinking": True,
-        "notes": "NVIDIA 120B / 12B active hybrid MoE VLM (1M ctx); elite spatial grounding, GUI/document OCR, and dense scene fidelity.",
+        "notes": "NVIDIA 120B / 12B active hybrid MoE VLM (1M ctx); temp=0.6 vision / temp=1.0 reasoning, top_p=0.95.",
         "non_thinking": {
             "system": (
                 "You are an expert Krea 2 visual prompt engineer writing for the Qwen3-VL-4B text encoder. "
@@ -853,7 +856,7 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
             "sampling": {
                 "temperature": 0.6,
                 "top_p": 0.95,
-                "top_k": 40,
+                "top_k": 0,
                 "min_p": 0.0,
                 "repeat_penalty": 1.0,
                 "presence_penalty": 0.0,
@@ -864,19 +867,19 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
         "thinking": {
             "system": (
                 "You are an expert Krea 2 visual prompt engineer writing for the Qwen3-VL-4B text encoder. "
-                "Inside internal thinking, verify spatial geometry, left-to-right subject grounding, tactile "
+                "Keep internal reasoning concise: verify spatial geometry, left-to-right subject grounding, tactile "
                 "surface finishes, light sources, camera lens characteristics, and exact quoted typography, "
                 "then synthesize under 512 tokens with strictly positive wording. After thinking, "
                 + _KREA2_OUTPUT_CONTRACT
             ),
             "user": (
-                "Analyze spatial grounding, fine textures, lighting geometry, and exact text inside your "
+                "Analyze spatial grounding, fine textures, lighting geometry, and exact text concisely inside your "
                 "thinking pass, then emit ONLY the final Krea 2 prompt paragraph. " + _KREA2_USER_FLOW
             ),
             "sampling": {
-                "temperature": 0.7,
+                "temperature": 1.0,
                 "top_p": 0.95,
-                "top_k": 40,
+                "top_k": 0,
                 "min_p": 0.0,
                 "repeat_penalty": 1.0,
                 "presence_penalty": 0.0,
@@ -888,7 +891,7 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
     "DeepSeek-V4.1-Flash (Text-Only MoE)": {
         "family": "DeepSeek V4.1 MoE",
         "supports_native_thinking": True,
-        "notes": "Magnitude SSD-tiered text-only reasoning MoE; ideal for Krea 2 prompt expansion, wildcard harmonizing, and chat (no image input).",
+        "notes": "Magnitude SSD-tiered text-only reasoning MoE; temp=1.0, top_p=1.0 in reasoning mode (no image input).",
         "non_thinking": {
             "system": (
                 "You are an expert text-only Krea 2 prompt architect writing for the Qwen3-VL-4B text encoder. "
@@ -903,9 +906,9 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
                 "(6) artistic medium and color palette. Use strictly positive phrasing and output one paragraph only."
             ),
             "sampling": {
-                "temperature": 0.6,
+                "temperature": 0.7,
                 "top_p": 0.95,
-                "top_k": 40,
+                "top_k": 0,
                 "min_p": 0.0,
                 "repeat_penalty": 1.0,
                 "presence_penalty": 0.0,
@@ -916,18 +919,18 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
         "thinking": {
             "system": (
                 "You are an expert text-only Krea 2 prompt architect writing for the Qwen3-VL-4B text encoder. "
-                "In your internal thinking pass, resolve conflicting wildcard clauses, lock character-to-outfit "
+                "In a concise internal thinking pass, resolve conflicting wildcard clauses, lock character-to-outfit "
                 "attribute ownership, enrich tactile materials and lighting physics, remove negations and buzzwords, "
                 "and keep the result tightly under 512 tokens. After thinking, " + _KREA2_OUTPUT_CONTRACT
             ),
             "user": (
-                "Reason step by step to harmonize all scene concepts, resolve conflicts, and enrich lighting "
+                "Reason concisely to harmonize all scene concepts, resolve conflicts, and enrich lighting "
                 "and material realism, then emit ONLY the single final Krea 2 plain-text prompt paragraph."
             ),
             "sampling": {
-                "temperature": 0.7,
-                "top_p": 0.95,
-                "top_k": 40,
+                "temperature": 1.0,
+                "top_p": 1.0,
+                "top_k": 0,
                 "min_p": 0.0,
                 "repeat_penalty": 1.0,
                 "presence_penalty": 0.0,
@@ -1217,7 +1220,7 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
             "system": (
                 "You are an expert Krea 2 prompt writer targeting the Qwen3-VL-4B text encoder. "
                 "Keep internal [THINK] reasoning ultra-brief (2-3 short lines checking subject, materials, "
-                "and positive-only phrasing), then immediately close [/THINK] and emit the final prompt. "
+                "and positive-only phrasing), then immediately finish reasoning and emit the final prompt. "
                 "If no image is attached, expand the user scene notes directly into a physically grounded prompt. "
                 + _KREA2_OUTPUT_CONTRACT
             ),
@@ -1232,7 +1235,7 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
                 "min_p": 0.005,
                 "repeat_penalty": 1.0,
                 "presence_penalty": 0.0,
-                "max_tokens": 1536,
+                "max_tokens": 2048,
                 "context_size": 8192,
             },
         },
@@ -1240,16 +1243,15 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
             "default_reasoning_effort": "high",
             "system": (
                 "You are an expert Krea 2 prompt writer targeting the Qwen3-VL-4B text encoder. "
-                "Inside your internal [THINK]...[/THINK] reasoning block, run a concise 5-step audit: "
-                "(1) identify primary subject, pose, expression, and concrete tactile materials; "
-                "(2) map foreground/midground/background and physical contact anchors; "
-                "(3) inspect light direction, shadows, camera optics, and artistic medium; "
-                "(4) transcribe any visible text verbatim in double quotes with exact placement; "
-                "(5) rewrite negations into positive visual cues, strip buzzwords, and stay well under 512 tokens. "
+                "Inside your internal [THINK]...[/THINK] reasoning block, keep reasoning concise (under 250 words) "
+                "across 5 quick checks: (1) primary subject, pose, expression, and concrete tactile materials; "
+                "(2) foreground/midground/background and physical contact anchors; (3) light direction, shadows, "
+                "camera optics, and artistic medium; (4) verbatim double-quoted visible text if present; "
+                "(5) strictly positive phrasing with zero buzzwords and well under 512 tokens. "
                 "After [/THINK], " + _KREA2_OUTPUT_CONTRACT
             ),
             "user": (
-                "Run a concise 5-step audit inside [THINK]...[/THINK] (working from the attached image or "
+                "Run a brief 5-step audit inside [THINK]...[/THINK] (working from the attached image or "
                 "provided scene notes), then emit ONLY the single plain-text Krea 2 prompt paragraph. "
                 + _KREA2_USER_FLOW
             ),
@@ -1268,19 +1270,17 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
     "Muse-Glimmer-1.5-30B": {
         "family": "Muse Glimmer",
         "supports_native_thinking": True,
-        "notes": "Meta Muse-Glimmer 1.5 30B dense multimodal model (ATEM to=self/to=user, DFlash2); uses temperature=1.0, top_p=0.95, top_k=64 and Reasoning strength low/medium/high/xhigh.",
+        "notes": "Meta Muse-Glimmer 1.5 30B dense multimodal model (always-on reasoning low/medium/high/xhigh, DFlash2); official temperature=1.0, top_p=0.95, top_k=64.",
         "non_thinking": {
             "default_reasoning_effort": "low",
             "system": (
                 "Reasoning strength: low\n"
                 "You are an expert Krea 2 image-prompt writer targeting the Qwen3-VL-4B text encoder. "
-                "Never emit tool calls, plans, XML tags, ATEM tags, or agent commentary. "
+                "Keep internal reasoning minimal (at most 2-3 brief lines), never emit tool calls, plans, "
+                "XML tags, or commentary, and immediately deliver the finished prompt. "
                 + _KREA2_OUTPUT_CONTRACT
             ),
-            "user": (
-                "Respond directly on the user channel with ONLY the single plain-text Krea 2 paragraph. "
-                + _KREA2_USER_FLOW
-            ),
+            "user": _KREA2_USER_FLOW,
             "sampling": {
                 "temperature": 1.0,
                 "top_p": 0.95,
@@ -1288,7 +1288,7 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
                 "min_p": -1.0,
                 "repeat_penalty": 1.0,
                 "presence_penalty": 0.0,
-                "max_tokens": 1024,
+                "max_tokens": 2048,
                 "context_size": 8192,
             },
         },
@@ -1297,16 +1297,15 @@ VLM_PROMPT_TEMPLATES: dict[str, dict[str, Any]] = {
             "system": (
                 "Reasoning strength: high\n"
                 "You are an expert Krea 2 image-prompt writer targeting the Qwen3-VL-4B text encoder. "
-                "Confine all visual verification strictly to your private internal reasoning channel (to=self): "
-                "audit subject identity and per-subject attribute ownership, tactile materials, physical contact "
-                "anchors, lighting geometry, lens optics, exact quoted typography, and positive-only compression "
-                "under 512 tokens. Never emit tool calls, plans, XML tags, ATEM tags, or commentary to the user. "
-                "On the user channel, " + _KREA2_OUTPUT_CONTRACT
+                "Keep internal reasoning concise (under 250 words) to verify subject identity, per-subject "
+                "attribute ownership, tactile materials, physical contact anchors, lighting geometry, lens "
+                "optics, exact quoted typography, and positive-only compression under 512 tokens. "
+                "Never emit tool calls, plans, XML tags, or analysis in your final reply. "
+                + _KREA2_OUTPUT_CONTRACT
             ),
             "user": (
-                "Verify composition, materials, lighting, and literal text strictly in your private internal "
-                "reasoning channel, then emit ONLY the single plain-text Krea 2 paragraph to the user. "
-                + _KREA2_USER_FLOW
+                "Verify composition, materials, lighting, and literal text briefly, then write ONLY the "
+                "single plain-text Krea 2 paragraph. " + _KREA2_USER_FLOW
             ),
             "sampling": {
                 "temperature": 1.0,
@@ -1767,6 +1766,14 @@ class ZiggartGGUFVisionPromptTemplates:
         if eff_reasoning_effort == "off":
             eff_thinking = False
 
+        # Ensure preset max_tokens never starves reasoning when reasoning_effort is raised
+        # above non-thinking defaults (e.g. Muse-Glimmer/NemoChonk with thinking_mode=False + reasoning_effort=high).
+        if use_preset_sampling or max_tokens is None:
+            if eff_reasoning_effort in ("high", "xhigh", "max") and out_max_tokens < 4096:
+                out_max_tokens = 4096
+            elif eff_reasoning_effort == "medium" and out_max_tokens < 3072:
+                out_max_tokens = 3072
+
         if model_preset == "Muse-Glimmer-1.5-30B" and re.match(r"^Reasoning strength:\s*\S+", out_sys, flags=re.IGNORECASE):
             if eff_reasoning_effort in ("low", "medium", "high", "xhigh"):
                 mg_strength = eff_reasoning_effort
@@ -1779,6 +1786,25 @@ class ZiggartGGUFVisionPromptTemplates:
             out_sys = re.sub(
                 r"^Reasoning strength:\s*\S+",
                 f"Reasoning strength: {mg_strength}",
+                out_sys,
+                count=1,
+                flags=re.IGNORECASE,
+            )
+
+        if model_preset in ("Inkling-2-Mini", "Inkling-2-Small") and re.match(
+            r"^Thinking effort level:\s*\S+", out_sys, flags=re.IGNORECASE
+        ):
+            if eff_reasoning_effort in ("low", "medium", "high"):
+                ink_effort = eff_reasoning_effort
+            elif eff_reasoning_effort in ("xhigh", "max"):
+                ink_effort = "high"
+            elif eff_reasoning_effort == "off":
+                ink_effort = "minimal"
+            else:  # auto
+                ink_effort = "low" if eff_thinking else "minimal"
+            out_sys = re.sub(
+                r"^Thinking effort level:\s*\S+",
+                f"Thinking effort level: {ink_effort}",
                 out_sys,
                 count=1,
                 flags=re.IGNORECASE,

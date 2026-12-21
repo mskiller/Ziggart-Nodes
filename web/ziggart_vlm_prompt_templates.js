@@ -156,6 +156,71 @@ app.registerExtension({
                 };
             }
 
+            const effortWidget = getW("reasoning_effort");
+            if (effortWidget) {
+                const origEffortCb = effortWidget.callback;
+                effortWidget.callback = function () {
+                    const cbRes = origEffortCb ? origEffortCb.apply(this, arguments) : undefined;
+                    if (!node._ziggartConfiguring) {
+                        const modelName = getW("model_preset")?.value || "";
+                        const thinkingOn = Boolean(getW("thinking_mode")?.value);
+                        const eff = String(effortWidget.value || "auto").trim().toLowerCase();
+                        const sysW = getW("system_prompt");
+                        const maxTokW = getW("max_tokens");
+
+                        if (sysW && typeof sysW.value === "string") {
+                            if (modelName === "Muse-Glimmer-1.5-30B" && /^Reasoning strength:\s*\S+/i.test(sysW.value)) {
+                                const mg =
+                                    eff === "low" || eff === "medium" || eff === "high" || eff === "xhigh"
+                                        ? eff
+                                        : eff === "max"
+                                          ? "xhigh"
+                                          : eff === "off"
+                                            ? "low"
+                                            : thinkingOn
+                                              ? "high"
+                                              : "low";
+                                setWidgetValue(
+                                    sysW,
+                                    sysW.value.replace(/^Reasoning strength:\s*\S+/i, `Reasoning strength: ${mg}`)
+                                );
+                            } else if (
+                                (modelName === "Inkling-2-Mini" || modelName === "Inkling-2-Small") &&
+                                /^Thinking effort level:\s*\S+/i.test(sysW.value)
+                            ) {
+                                const ink =
+                                    eff === "low" || eff === "medium" || eff === "high"
+                                        ? eff
+                                        : eff === "xhigh" || eff === "max"
+                                          ? "high"
+                                          : eff === "off"
+                                            ? "minimal"
+                                            : thinkingOn
+                                              ? "low"
+                                              : "minimal";
+                                setWidgetValue(
+                                    sysW,
+                                    sysW.value.replace(
+                                        /^Thinking effort level:\s*\S+/i,
+                                        `Thinking effort level: ${ink}`
+                                    )
+                                );
+                            }
+                        }
+
+                        if (maxTokW) {
+                            const curMax = Number(maxTokW.value) || 0;
+                            if ((eff === "high" || eff === "xhigh" || eff === "max") && curMax < 4096) {
+                                setWidgetValue(maxTokW, 4096);
+                            } else if (eff === "medium" && curMax < 3072) {
+                                setWidgetValue(maxTokW, 3072);
+                            }
+                        }
+                    }
+                    return cbRes;
+                };
+            }
+
             if (typeof node.addWidget === "function") {
                 const resetBtn = node.addWidget(
                     "button",

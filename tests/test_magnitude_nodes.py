@@ -374,7 +374,7 @@ def test_extract_thinking_supports_mistral_think_blocks_and_extended_efforts():
     resp_unclosed, think_unclosed = mn.extract_thinking_and_response(
         "[THINK]truncated reasoning trace"
     )
-    assert resp_unclosed == "truncated reasoning trace"
+    assert resp_unclosed == ""
     assert think_unclosed == "truncated reasoning trace"
 
     efforts = mn.ZiggartMagnitudeChatVision.INPUT_TYPES()["optional"]["reasoning_effort"][0]

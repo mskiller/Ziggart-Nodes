@@ -528,8 +528,22 @@ _MUSE_SELF_CHANNEL_UNCLOSED_RE = re.compile(
     r"<\|start\|>\s*assistant\s+to\s*=\s*self\s*<\|message\|>[\s\S]*$",
     re.IGNORECASE,
 )
+_MUSE_PLAIN_CHANNEL_RE = re.compile(
+    r"(?:^|\n)\s*(?:assistant\s+)?to\s*=\s*self\b[\s\S]*?(?:^|\n)\s*(?:assistant\s+)?to\s*=\s*user\b\s*:?\s*",
+    re.IGNORECASE,
+)
+_HARMONY_ANALYSIS_BLOCK_RE = re.compile(
+    r"<\|channel\|?>\s*analysis\s*<\|message\|>[\s\S]*?(?:<\|end\|>|<\|return\|>|(?=<\|start\|>)|(?=<\|channel\|?>))",
+    re.IGNORECASE,
+)
+_HARMONY_ANALYSIS_UNCLOSED_RE = re.compile(
+    r"<\|channel\|?>\s*analysis\s*<\|message\|>[\s\S]*$",
+    re.IGNORECASE,
+)
 _MUSE_CHANNEL_MARKER_RE = re.compile(
-    r"<\|start\|>\s*assistant(?:\s+to\s*=\s*[\w.:-]+)?\s*<\|message\|>|<\|(?:eom|eot|end|start|message)\|>",
+    r"<\|start\|>\s*assistant(?:\s+to\s*=\s*[\w.:-]+)?\s*<\|message\|>"
+    r"|<\|channel\|?>\s*(?:final|commentary|analysis)\s*<\|message\|>"
+    r"|<\|(?:eom|eot|end|start|message|return)\|>",
     re.IGNORECASE,
 )
 _ATEM_FUNC_CALLS_BLOCK_RE = re.compile(
@@ -553,14 +567,14 @@ _ALL_THINK_MARKERS_RE = re.compile(
 _ANSWER_TAG_RE = re.compile(r"</?answer>", re.IGNORECASE)
 
 
-def strip_thinking_tags(text: str) -> str:
+def strip_thinking_tags(text: str, *, fallback_to_inner: bool = True) -> str:
     """
     Removes <think>...</think>, Mistral [THINK]...[/THINK], Gemma 4 <|channel>thought...<channel|>,
-    Muse-Glimmer ATEM to=self channels & <atem:function_calls>...</atem:function_calls>, and
-    <thought>...</thought> reasoning blocks emitted by thinking VLMs, unwraps
-    <answer>...</answer> tags (e.g. GLM-4.1V-9B-Thinking), handles truncated
-    unclosed blocks, and preserves fallback content if the entire response was
-    inside a thinking block.
+    Harmony <|channel|>analysis<|message|>..., Muse-Glimmer ATEM to=self channels &
+    <atem:function_calls>...</atem:function_calls>, and <thought>...</thought> reasoning blocks
+    emitted by thinking VLMs, unwraps <answer>...</answer> tags (e.g. GLM-4.1V-9B-Thinking),
+    and handles truncated unclosed blocks. When `fallback_to_inner=False`, returns "" instead of
+    leaking raw internal thoughts if no final answer was emitted outside the reasoning block.
     """
     if not isinstance(text, str) or not text:
         return ""
@@ -585,6 +599,7 @@ def strip_thinking_tags(text: str) -> str:
         and "<|eom|>" not in low
         and "<|eot|>" not in low
         and "<|end|>" not in low
+        and not ("to=self" in low and "to=user" in low)
     ):
         return text.strip()
 
@@ -592,10 +607,13 @@ def strip_thinking_tags(text: str) -> str:
     cleaned = _THINK_BLOCK_RE.sub("", cleaned)
     cleaned = _MISTRAL_THINK_BLOCK_RE.sub("", cleaned)
     cleaned = _GEMMA_CHANNEL_BLOCK_RE.sub("", cleaned)
+    cleaned = _HARMONY_ANALYSIS_BLOCK_RE.sub("", cleaned)
     cleaned = _THOUGHT_TAG_BLOCK_RE.sub("", cleaned)
     cleaned = _MUSE_SELF_CHANNEL_BLOCK_RE.sub("", cleaned)
     cleaned = _ATEM_FUNC_CALLS_BLOCK_RE.sub("", cleaned)
     cleaned = _ATEM_SELF_BLOCK_RE.sub("", cleaned)
+    if "to=self" in cleaned.lower() and "to=user" in cleaned.lower():
+        cleaned = _MUSE_PLAIN_CHANNEL_RE.sub("", cleaned)
 
     if "</think>" in cleaned.lower():
         cleaned = _UNCLOSED_THINK_CLOSE_RE.sub("", cleaned)
@@ -611,7 +629,8 @@ def strip_thinking_tags(text: str) -> str:
         before_open = _MISTRAL_UNCLOSED_OPEN_RE.sub("", cleaned).strip()
         cleaned = before_open if before_open else ""
     if "<|channel" in cleaned.lower():
-        before_open = _GEMMA_CHANNEL_UNCLOSED_RE.sub("", cleaned).strip()
+        before_open = _HARMONY_ANALYSIS_UNCLOSED_RE.sub("", cleaned).strip()
+        before_open = _GEMMA_CHANNEL_UNCLOSED_RE.sub("", before_open).strip()
         cleaned = before_open if before_open else ""
     if "<thought>" in cleaned.lower() or "<|thought|>" in cleaned.lower():
         before_open = _THOUGHT_TAG_UNCLOSED_RE.sub("", cleaned).strip()
@@ -625,6 +644,9 @@ def strip_thinking_tags(text: str) -> str:
     cleaned = _ANSWER_TAG_RE.sub("", cleaned).strip()
     if cleaned:
         return cleaned
+
+    if not fallback_to_inner:
+        return ""
 
     # Fallback: if the model only emitted text inside a reasoning tag before hitting max_tokens,
     # unwrap the inner text (returning "" if there were only empty markers).
@@ -2789,7 +2811,18 @@ class EmbeddedModelManager:
 
         def _combine_content_and_reasoning(content_str: str, reasoning_str: str) -> str:
             if not content_str and reasoning_str:
-                return reasoning_str
+                self._vlm_log(
+                    f"Warning: model exhausted max_tokens={int(max_tokens)} inside internal reasoning "
+                    f"({len(reasoning_str)} chars) without emitting a final answer. "
+                    "Increase max_tokens or lower reasoning_effort.",
+                    force=True,
+                )
+                if preserve_reasoning:
+                    low_r = reasoning_str.lstrip().lower()
+                    if low_r.startswith(("<think", "[think]", "<|channel", "<|start|>")):
+                        return reasoning_str
+                    return f"<think>{reasoning_str}</think>"
+                return ""
             if preserve_reasoning and reasoning_str and content_str and "<think" not in content_str.lower():
                 return f"<think>{reasoning_str}</think>\n{content_str}"
             return content_str
@@ -2892,6 +2925,12 @@ class EmbeddedModelManager:
                                 finish_reason = choices[0].get("finish_reason")
                             delta_obj = choices[0].get("delta") or choices[0].get("message") or {}
                             delta_text = delta_obj.get("content") or ""
+                            delta_reasoning = delta_obj.get("reasoning_content") or delta_obj.get("reasoning") or ""
+                            if delta_reasoning:
+                                if t_first_token is None:
+                                    t_first_token = time.perf_counter()
+                                chunk_count += 1
+                                reasoning_chunks.append(delta_reasoning)
                             if delta_text:
                                 if t_first_token is None:
                                     t_first_token = time.perf_counter()
@@ -2899,13 +2938,6 @@ class EmbeddedModelManager:
                                 chunks.append(delta_text)
                                 if on_token is not None:
                                     on_token(delta_text)
-                            else:
-                                delta_reasoning = delta_obj.get("reasoning_content") or delta_obj.get("reasoning") or ""
-                                if delta_reasoning:
-                                    if t_first_token is None:
-                                        t_first_token = time.perf_counter()
-                                    chunk_count += 1
-                                    reasoning_chunks.append(delta_reasoning)
                         content_str = "".join(chunks)
                         reasoning_str = "".join(reasoning_chunks)
                         out_text = _combine_content_and_reasoning(content_str, reasoning_str)

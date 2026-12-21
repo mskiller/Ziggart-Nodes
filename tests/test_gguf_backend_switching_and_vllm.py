@@ -458,7 +458,7 @@ def test_magnitude_chat_vision_is_changed_and_unclosed_think():
 
     clean, thinking = mn.extract_thinking_and_response("<think>partial reasoning that hit max_tokens")
     assert thinking == "partial reasoning that hit max_tokens"
-    assert clean == "partial reasoning that hit max_tokens"
+    assert clean == ""
 
 
 def test_strip_thinking_tags_mistral_think_and_atem_cleanup():
@@ -1125,3 +1125,84 @@ def test_download_official_llama_server_force_update_overwrites_nested_binary_an
     assert Path(out_exe_2).resolve() == old_exe.resolve()
     assert len(url_calls) == 1
     assert "api.github.com" in url_calls[0]
+
+
+def test_reasoning_only_exhausted_max_tokens_never_leaks_into_response(monkeypatch: pytest.MonkeyPatch):
+    import embedded_model as em
+    import magnitude_nodes as mn
+
+    mgr = em.EmbeddedModelManager()
+    mgr._server_proc = _FakeProc(exit_code=None)
+    mgr._server_base_url = "http://127.0.0.1:10100/v1"
+    mgr._config = em.ModelConfig(backend="llama_server", model_path="Muse-Glimmer-1.5-30B-Uncensored-IQ3_XXS.gguf")
+    mgr._arch = "muse-glimmer"
+
+    # Server returned only reasoning_content (model exhausted max_tokens inside to=self channel)
+    sse_reasoning_only = (
+        b'data: {"choices":[{"delta":{"reasoning_content":"Let me inspect the subject step by step..."}}]}\n'
+        b'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n'
+        b"data: [DONE]\n"
+    )
+    with mock.patch.object(em, "_urlopen_validated", return_value=_FakeHTTPResp(sse_reasoning_only)):
+        raw_preserve = mgr._chat_openai_compatible(
+            [{"role": "user", "content": "Describe"}],
+            max_tokens=1024,
+            temperature=1.0,
+            top_p=0.95,
+            top_k=64,
+            seed=1,
+            enable_thinking=True,
+            stream=True,
+            preserve_reasoning=True,
+        )
+    assert raw_preserve.startswith("<think>") and raw_preserve.endswith("</think>")
+    resp, think = mn.extract_thinking_and_response(raw_preserve)
+    assert resp == ""
+    assert "Let me inspect the subject" in think
+
+    with mock.patch.object(em, "_urlopen_validated", return_value=_FakeHTTPResp(sse_reasoning_only)):
+        raw_stripped = mgr._chat_openai_compatible(
+            [{"role": "user", "content": "Describe"}],
+            max_tokens=1024,
+            temperature=1.0,
+            top_p=0.95,
+            top_k=64,
+            seed=1,
+            enable_thinking=True,
+            stream=True,
+            preserve_reasoning=False,
+        )
+    assert raw_stripped == ""
+
+    # Single SSE chunk containing BOTH reasoning_content and content preserves both
+    sse_combined_chunk = (
+        b'data: {"choices":[{"delta":{"reasoning_content":"quick check","content":"Sunlit brick alley."},"finish_reason":"stop"}]}\n'
+        b"data: [DONE]\n"
+    )
+    with mock.patch.object(em, "_urlopen_validated", return_value=_FakeHTTPResp(sse_combined_chunk)):
+        raw_both = mgr._chat_openai_compatible(
+            [{"role": "user", "content": "Describe"}],
+            max_tokens=1024,
+            temperature=1.0,
+            top_p=0.95,
+            top_k=64,
+            seed=1,
+            enable_thinking=True,
+            stream=True,
+            preserve_reasoning=True,
+        )
+    resp_b, think_b = mn.extract_thinking_and_response(raw_both)
+    assert resp_b == "Sunlit brick alley."
+    assert think_b == "quick check"
+
+    # Plain-text ATEM and Harmony channel stripping
+    assert (
+        em.strip_thinking_tags("assistant to=self\nprivate notes\nassistant to=user\nWarm copper kettle.")
+        == "Warm copper kettle."
+    )
+    assert (
+        em.strip_thinking_tags(
+            "<|channel|>analysis<|message|>check lighting<|end|><|channel|>final<|message|>Golden hour coast."
+        )
+        == "Golden hour coast."
+    )
