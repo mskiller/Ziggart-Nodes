@@ -501,6 +501,7 @@ class WildcardEngineTests(unittest.TestCase):
 
         with (
             mock.patch.object(wildcard_nodes, "discover_default_wildcard_dirs", return_value=[str(self.wc_root)]),
+            mock.patch.object(wildcard_nodes, "find_llama_server_binary", return_value="/fake/llama-server"),
             mock.patch.object(wildcard_nodes, "_resolve_gguf", side_effect=["dummy.gguf", ""]),
             mock.patch.object(wildcard_nodes, "MODEL_MANAGER", FakeMgr()),
         ):
@@ -517,6 +518,22 @@ class WildcardEngineTests(unittest.TestCase):
             self.assertEqual(out_h, "Harmonized text.")
             self.assertEqual(captured_configs[0].backend, "auto")
             self.assertIsInstance(captured_messages[0][1]["content"], str)
+
+        with (
+            mock.patch.object(wildcard_nodes, "discover_default_wildcard_dirs", return_value=[str(self.wc_root)]),
+            mock.patch.object(wildcard_nodes, "find_llama_server_binary", return_value=""),
+            mock.patch.object(wildcard_nodes, "_resolve_gguf", side_effect=["dummy.gguf", ""]),
+            mock.patch.object(wildcard_nodes, "MODEL_MANAGER", FakeMgr()),
+        ):
+            enhancer = wildcard_nodes.ZiggartWildcardVLMEnhancer()
+            enhancer.harmonize(
+                wildcard_or_populated_text="brave hero",
+                model="model.gguf",
+                mmproj=wildcard_nodes.NO_MMPROJ_TEXT_ONLY,
+                reference_image=empty_batch,
+                seed=1,
+            )
+            self.assertEqual(captured_configs[1].backend, "in_process_gguf")
 
         saver = wildcard_nodes.ZiggartWildcardRecipeSaver()
         img_1ch_nan = torch.full((1, 32, 32, 1), float("nan"), dtype=torch.float32)
