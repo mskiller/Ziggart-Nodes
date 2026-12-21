@@ -894,3 +894,163 @@ def test_ensure_model_available_synthesizes_ready_cli_model_when_served_lags(
     )
     assert info["id"] == "local:nemochonk-nano-95b-a7b-preview-uncensored-q4_k_m:8252e17fd6b6"
     assert info["input_modalities"] == ["text", "image"]
+
+
+def test_ensure_model_available_calls_models_load_when_assessing_stalls_and_succeeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import subprocess
+    import magnitude_backend as mb
+
+    exe = tmp_path / "cli" / "0.3.47" / "magnitude.exe"
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"")
+    rt = mb.ManagedMagnitudeRuntime()
+    rt._binary_path = str(exe)
+    rt._ssd_root = tmp_path
+
+    cid = "local:nemochonk-nano-95b-a7b-preview-uncensored-q4_k_m:8252e17fd6b6"
+    load_cmds: list[list[str]] = []
+
+    def fake_run(cmd, **kw):
+        load_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="Loaded", stderr="")
+
+    monkeypatch.setattr(rt, "fetch_served_models", lambda: [])
+    monkeypatch.setattr(
+        rt,
+        "_fetch_cli_models_inventory",
+        lambda: {
+            "models": [
+                {
+                    "modelId": cid,
+                    "presentation": {
+                        "displayName": "NemoChonk-Nano-95B-A7B-Preview-Uncensored",
+                        "variantLabel": "Q4_K_M",
+                    },
+                    "servingState": {"_tag": "Assessing", "profile": {"contextLength": 1048576}},
+                }
+            ]
+        },
+    )
+    monkeypatch.setattr(mb.subprocess, "run", fake_run)
+    monkeypatch.setattr(mb.time, "sleep", lambda _s: None)
+
+    info = rt.ensure_model_available(
+        "NemoChonk-Nano-95B-A7B-Preview-Uncensored-Q4_K_M",
+        auto_pull=False,
+        assess_timeout=10.0,
+    )
+    assert info["id"] == cid
+    assert any(cmd[-3:] == ["models", "load", cid] for cmd in load_cmds)
+
+
+def test_ensure_model_available_reports_models_load_error_and_server_tail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import subprocess
+    import magnitude_backend as mb
+
+    exe = tmp_path / "cli" / "0.3.47" / "magnitude.exe"
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"")
+    rt = mb.ManagedMagnitudeRuntime()
+    rt._binary_path = str(exe)
+    rt._ssd_root = tmp_path
+    rt._output_tail.append("engine: nemochonk fit check failed for 1048576 ctx")
+
+    cid = "local:nemochonk-nano-95b-a7b-preview-uncensored-q4_k_m:8252e17fd6b6"
+
+    def fake_run(cmd, **kw):
+        return subprocess.CompletedProcess(
+            cmd,
+            1,
+            stdout="",
+            stderr="Error: Model requires 64 GiB RAM+VRAM for 1048576 context",
+        )
+
+    monkeypatch.setattr(rt, "fetch_served_models", lambda: [])
+    monkeypatch.setattr(
+        rt,
+        "_fetch_cli_models_inventory",
+        lambda: {
+            "models": [
+                {
+                    "modelId": cid,
+                    "presentation": {
+                        "displayName": "NemoChonk-Nano-95B-A7B-Preview-Uncensored",
+                        "variantLabel": "Q4_K_M",
+                    },
+                    "servingState": {"_tag": "Assessing", "profile": {"contextLength": 1048576}},
+                }
+            ]
+        },
+    )
+    monkeypatch.setattr(mb.subprocess, "run", fake_run)
+    monkeypatch.setattr(mb.time, "sleep", lambda _s: None)
+
+    with pytest.raises(mb.MagnitudeBackendError) as exc_info:
+        rt.ensure_model_available(
+            "NemoChonk-Nano-95B-A7B-Preview-Uncensored-Q4_K_M",
+            auto_pull=False,
+            allow_runtime_upgrade=False,
+            assess_timeout=10.0,
+        )
+    msg = str(exc_info.value)
+    assert "Model requires 64 GiB RAM+VRAM" in msg
+    assert "nemochonk fit check failed" in msg
+
+
+def test_ensure_model_available_proceeds_on_demand_when_assessing_and_load_subcmd_unsupported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import subprocess
+    import magnitude_backend as mb
+
+    exe = tmp_path / "cli" / "0.3.47" / "magnitude.exe"
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"")
+    rt = mb.ManagedMagnitudeRuntime()
+    rt._binary_path = str(exe)
+    rt._ssd_root = tmp_path
+
+    cid = "local:nemochonk-nano-95b-a7b-preview-uncensored-q4_k_m:8252e17fd6b6"
+
+    def fake_run(cmd, **kw):
+        return subprocess.CompletedProcess(
+            cmd,
+            2,
+            stdout="",
+            stderr="error: unrecognized subcommand 'load'",
+        )
+
+    monkeypatch.setattr(rt, "fetch_served_models", lambda: [])
+    monkeypatch.setattr(
+        rt,
+        "_fetch_cli_models_inventory",
+        lambda: {
+            "models": [
+                {
+                    "modelId": cid,
+                    "presentation": {
+                        "displayName": "NemoChonk-Nano-95B-A7B-Preview-Uncensored",
+                        "variantLabel": "Q4_K_M",
+                    },
+                    "servingState": {"_tag": "Assessing", "profile": {"contextLength": 1048576}},
+                }
+            ]
+        },
+    )
+    monkeypatch.setattr(mb.subprocess, "run", fake_run)
+    monkeypatch.setattr(mb.time, "sleep", lambda _s: None)
+
+    # Simulate wall-clock passing the assess deadline after a few polls
+    ticks = iter([0.0, 0.0, 0.5, 1.0, 1.5, 2.0, 4.0, 5.0, 20.0, 25.0, 30.0])
+    monkeypatch.setattr(mb.time, "monotonic", lambda: next(ticks, 30.0))
+
+    info = rt.ensure_model_available(
+        "NemoChonk-Nano-95B-A7B-Preview-Uncensored-Q4_K_M",
+        auto_pull=False,
+        assess_timeout=10.0,
+    )
+    assert info["id"] == cid

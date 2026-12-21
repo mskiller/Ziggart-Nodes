@@ -2542,15 +2542,21 @@ class EmbeddedModelManager:
                 and not bool((getattr(config, "magnitude_path", "") or "").strip())
             )
             progress_fn = lambda msg: self._vlm_log(msg, force=True)
+            assess_timeout = min(
+                max(60.0, float(getattr(config, "request_timeout", 600.0)) * 0.25),
+                180.0,
+            )
             try:
                 model_info = MAGNITUDE_RUNTIME.ensure_model_available(
                     requested_model,
                     auto_pull=bool(getattr(config, "magnitude_auto_pull", True)),
+                    assess_timeout=assess_timeout,
                     allow_runtime_upgrade=allow_runtime_upgrade,
                     progress_cb=progress_fn,
                 )
             except TypeError as type_exc:
-                if "allow_runtime_upgrade" not in str(type_exc):
+                err_txt = str(type_exc)
+                if "allow_runtime_upgrade" not in err_txt and "assess_timeout" not in err_txt:
                     raise
                 model_info = MAGNITUDE_RUNTIME.ensure_model_available(
                     requested_model,

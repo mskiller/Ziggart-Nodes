@@ -1484,21 +1484,76 @@ class ManagedMagnitudeRuntime:
             )
             return new_exe
 
+    def _run_load_model_cli(
+        self,
+        model_id: str,
+        *,
+        timeout: float = 120.0,
+    ) -> tuple[bool, str, bool]:
+        """
+        Explicitly invoke `magnitude models load <model_id>` to prioritize/load a local model.
+        Returns `(ok, error_detail, subcommand_unsupported)`.
+        """
+        if not model_id or not self._binary_path or not os.path.isfile(self._binary_path):
+            return False, "", True
+        run_kwargs: dict[str, Any] = {
+            "env": self._env or dict(os.environ),
+            "capture_output": True,
+            "text": True,
+            "timeout": max(15.0, float(timeout)),
+        }
+        if os.name == "nt":
+            run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        try:
+            res = subprocess.run(
+                [self._binary_path, "models", "load", model_id],
+                **run_kwargs,
+            )
+        except subprocess.TimeoutExpired:
+            return False, f"'magnitude models load' timed out after {timeout:.0f}s", False
+        except Exception as exc:
+            return False, str(exc), True
+        if res.returncode == 0:
+            return True, "", False
+        detail = (res.stderr or res.stdout or "").strip()
+        if len(detail) > 600:
+            detail = detail[-600:]
+        low = detail.lower()
+        unsupported = any(
+            marker in low
+            for marker in (
+                "unrecognized subcommand",
+                "unknown command",
+                "unknown subcommand",
+                "not a valid command",
+                "no such command",
+                "unexpected argument 'load'",
+            )
+        )
+        return False, detail or f"exit code {res.returncode}", unsupported
+
     def _resolve_model_via_cli_inventory(
         self,
         requested: str,
         *,
         log: Callable[[str], None],
-        max_attempts: int = 60,
+        max_attempts: int = 80,
+        assess_timeout: float = 120.0,
         wait_if_preparing: bool = True,
-    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]], dict[str, Any] | None]:
-        """Resolve `requested` via `magnitude models list --json --all` and wait for assessment if active."""
+    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]], dict[str, Any] | None, str]:
+        """Resolve `requested` via `magnitude models list --json --all` and wait/load if assessing."""
         matched: dict[str, Any] | None = None
         served: list[dict[str, Any]] = []
         cli_canonical_id = ""
         last_cli_hit: dict[str, Any] | None = None
+        load_error = ""
         logged_assess = False
+        tried_explicit_load = False
         servable_retries = 0
+        t_start = time.monotonic()
+        last_heartbeat = t_start
+        effective_deadline = t_start + max(5.0, float(assess_timeout))
+
         for _attempt in range(max_attempts):
             cli_doc = self._fetch_cli_models_inventory()
             cli_models = cli_doc.get("models") if isinstance(cli_doc.get("models"), list) else []
@@ -1517,13 +1572,65 @@ class ManagedMagnitudeRuntime:
                 if matched is not None:
                     break
                 if serving_tag == "assessing":
+                    now = time.monotonic()
                     if not logged_assess:
                         log(
                             f"Waiting for Magnitude to finish assessing local model "
                             f"'{cli_canonical_id or requested}'..."
                         )
                         logged_assess = True
-                    time.sleep(0.5)
+                        last_heartbeat = now
+                    elif now - last_heartbeat >= 15.0:
+                        log(
+                            f"Still waiting for Magnitude to finish assessing "
+                            f"'{cli_canonical_id or requested}' ({now - t_start:.0f}s elapsed)..."
+                        )
+                        last_heartbeat = now
+
+                    if (
+                        not tried_explicit_load
+                        and cli_canonical_id
+                        and (_attempt >= 4 or (now - t_start) >= 3.0)
+                    ):
+                        tried_explicit_load = True
+                        log(
+                            f"Requesting Magnitude to load local model '{cli_canonical_id}'..."
+                        )
+                        remaining = max(30.0, effective_deadline - time.monotonic())
+                        ok, err, unsupported_cmd = self._run_load_model_cli(
+                            cli_canonical_id,
+                            timeout=min(remaining, 180.0),
+                        )
+                        if ok:
+                            served = self.fetch_served_models()
+                            matched = (
+                                self._match_served_model(cli_canonical_id, served)
+                                or self._match_served_model(requested, served)
+                            )
+                            if matched is None:
+                                matched = {
+                                    "id": cli_canonical_id,
+                                    "input_modalities": list(_extract_modalities(cli_hit)),
+                                    "raw": cli_hit,
+                                }
+                            break
+                        if err and not unsupported_cmd:
+                            load_error = err
+                            log(f"Magnitude 'models load' failed for '{cli_canonical_id}': {err}")
+                            refreshed = self._fetch_cli_models_inventory()
+                            ref_models = (
+                                refreshed.get("models")
+                                if isinstance(refreshed.get("models"), list)
+                                else []
+                            )
+                            ref_hit = self._match_cli_model(requested, ref_models)
+                            if ref_hit is not None:
+                                last_cli_hit = ref_hit
+                            break
+
+                    if time.monotonic() >= effective_deadline:
+                        break
+                    time.sleep(0.5 if _attempt < 4 else 1.5)
                     continue
                 if serving_tag in _SERVABLE_CLI_TAGS and servable_retries < 6:
                     servable_retries += 1
@@ -1550,7 +1657,7 @@ class ManagedMagnitudeRuntime:
         if matched is None and cli_canonical_id:
             served = self.fetch_served_models()
             matched = self._match_served_model(cli_canonical_id, served)
-            if matched is None and last_cli_hit is not None:
+            if matched is None and last_cli_hit is not None and not load_error:
                 last_tag = str(
                     (last_cli_hit.get("servingState") or {}).get("_tag") or ""
                 ).strip().lower()
@@ -1560,7 +1667,18 @@ class ManagedMagnitudeRuntime:
                         "input_modalities": list(_extract_modalities(last_cli_hit)),
                         "raw": last_cli_hit,
                     }
-        return matched, served, last_cli_hit
+                elif last_tag == "assessing":
+                    log(
+                        f"Magnitude still reports '{cli_canonical_id}' as 'Assessing' after "
+                        f"{time.monotonic() - t_start:.0f}s; proceeding with canonical model ID "
+                        "to trigger on-demand loading..."
+                    )
+                    matched = {
+                        "id": cli_canonical_id,
+                        "input_modalities": list(_extract_modalities(last_cli_hit)),
+                        "raw": last_cli_hit,
+                    }
+        return matched, served, last_cli_hit, load_error
 
     def ensure_model_available(
         self,
@@ -1568,6 +1686,7 @@ class ManagedMagnitudeRuntime:
         *,
         auto_pull: bool = True,
         pull_timeout: float = 3600.0,
+        assess_timeout: float = 120.0,
         allow_runtime_upgrade: bool = False,
         progress_cb: Callable[[str], None] | None = None,
     ) -> dict[str, Any]:
@@ -1580,12 +1699,17 @@ class ManagedMagnitudeRuntime:
             served = self.fetch_served_models()
             matched = self._match_served_model(requested, served)
             cli_hit: dict[str, Any] | None = None
+            load_error = ""
 
             # Check Magnitude CLI inventory (`models list --json --all`) to resolve local
             # displayName + variantLabel (e.g. Qwen4-35B-A3B-UD-Q8_K_XL -> local:qwen4-35b-a3b-q8_0:...)
             # and wait cleanly while Magnitude finishes background hardware assessment.
             if matched is None:
-                matched, cli_served, cli_hit = self._resolve_model_via_cli_inventory(requested, log=log)
+                matched, cli_served, cli_hit, load_error = self._resolve_model_via_cli_inventory(
+                    requested,
+                    log=log,
+                    assess_timeout=assess_timeout,
+                )
                 if cli_served:
                     served = cli_served
 
@@ -1607,8 +1731,10 @@ class ManagedMagnitudeRuntime:
                         served = self.fetch_served_models()
                         matched = self._match_served_model(requested, served)
                         if matched is None:
-                            matched, post_upg_served, cli_hit = self._resolve_model_via_cli_inventory(
-                                requested, log=log
+                            matched, post_upg_served, cli_hit, load_error = self._resolve_model_via_cli_inventory(
+                                requested,
+                                log=log,
+                                assess_timeout=assess_timeout,
                             )
                             if post_upg_served:
                                 served = post_upg_served
@@ -1619,11 +1745,14 @@ class ManagedMagnitudeRuntime:
                     ver = _extract_installed_magnitude_version(self._binary_path)
                     ver_str = f"v{ver}" if ver else "(current runtime)"
                     detail_part = f": {detail}" if detail else ""
+                    load_err_part = f"\nMagnitude models load output: {load_error}" if load_error else ""
+                    server_tail = self._read_output_tail(12)
+                    tail_part = f"\nMagnitude server log:\n{server_tail}" if server_tail else ""
                     raise MagnitudeBackendError(
                         f"Local Magnitude model '{cid}' was discovered on disk, but Magnitude {ver_str} "
-                        f"cannot serve it (servingState={tag or 'unservable'}{detail_part}). "
+                        f"cannot serve it (servingState={tag or 'unservable'}{detail_part}).{load_err_part} "
                         "Check RAM/VRAM fit, verify all split GGUF shards are complete, or update Magnitude "
-                        "to the latest release (delete bin/magnitude/ and re-run with auto_download_runtime=True)."
+                        f"to the latest release (delete bin/magnitude/ and re-run with auto_download_runtime=True).{tail_part}"
                     )
 
             if matched is None:
@@ -1670,7 +1799,11 @@ class ManagedMagnitudeRuntime:
                 served = self.fetch_served_models()
                 matched = self._match_served_model(requested, served)
                 if matched is None:
-                    matched, post_served, _ = self._resolve_model_via_cli_inventory(requested, log=log)
+                    matched, post_served, _, _ = self._resolve_model_via_cli_inventory(
+                        requested,
+                        log=log,
+                        assess_timeout=assess_timeout,
+                    )
                     if post_served:
                         served = post_served
 
