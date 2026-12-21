@@ -469,7 +469,25 @@ def test_strip_thinking_tags_mistral_think_and_atem_cleanup():
     assert em.strip_thinking_tags("[THINK]truncated reasoning") == "truncated reasoning"
     assert (
         em.strip_thinking_tags("<atem:call to=self>note</atem:call>Sunlit wooden table.")
-        == "noteSunlit wooden table."
+        == "Sunlit wooden table."
+    )
+    assert (
+        em.strip_thinking_tags(
+            "<|start|>assistant to=self<|message|>private audit<|eom|>"
+            "<|start|>assistant to=user<|message|>Final Krea 2 prompt.<|eot|>"
+        )
+        == "Final Krea 2 prompt."
+    )
+    assert (
+        em.strip_thinking_tags("Visible start.<|start|>assistant to=self<|message|>truncated thought")
+        == "Visible start."
+    )
+    assert (
+        em.strip_thinking_tags(
+            '<atem:function_calls><atem:invoke name="search"><atem:parameter name="q">x</atem:parameter>'
+            "</atem:invoke></atem:function_calls>Warm ceramic bowl."
+        )
+        == "Warm ceramic bowl."
     )
 
 
@@ -579,7 +597,18 @@ def test_gguf_loader_draft_model_and_speculative_dflash(
 
     loader = nodes.ZiggartGGUFVLMLoader()
 
-    # Conflict with speculative_mtp
+    # Conflict with speculative_mtp (even when speculative_dflash='off' if draft_model is set)
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        loader.create_config(
+            model="[None]",
+            mmproj=nodes.NO_MMPROJ_TEXT_ONLY,
+            model_path_override=str(main_gguf),
+            speculative_mtp=True,
+            draft_model=str(draft_gguf),
+            speculative_dflash="off",
+        )
+
+    # Conflict with speculative_mtp + speculative_dflash
     with pytest.raises(ValueError, match="mutually exclusive"):
         loader.create_config(
             model="[None]",
@@ -658,3 +687,214 @@ def test_gguf_loader_draft_model_and_speculative_dflash(
         assert captured_cmd[idx_st + 1] == "draft-dflash2"
     finally:
         mgr.unload(force=True)
+
+
+def test_qwen4_reasoning_effort_maps_max_and_medium():
+    import embedded_model as em
+
+    assert em._detect_reasoning_family("qwen4exp", "Qwen4-35B-A3B.gguf") == "qwen4"
+    assert em._resolve_model_reasoning_payload(True, "max", "qwen4") == (
+        {"enable_thinking": True, "reasoning_effort": "xhigh"},
+        "",
+    )
+    assert em._resolve_model_reasoning_payload(True, "medium", "qwen4") == (
+        {"enable_thinking": True, "reasoning_effort": "high"},
+        "",
+    )
+    assert em._resolve_model_reasoning_payload(False, "max", "qwen4") == (
+        {"enable_thinking": False, "reasoning_effort": "off"},
+        "",
+    )
+
+
+def test_nemochonk_and_muse_glimmer_fallback_without_top_level_reasoning_effort(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import embedded_model as em
+
+    for model_id, extra_kw, check_key, check_val in (
+        ("local:opaque-hash", {"min_p": 0.005, "top_k": 0}, "min_p", 0.005),
+        ("AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF:Q4_K_M", {"top_k": 64}, "top_k", 64),
+    ):
+        mgr = em.EmbeddedModelManager()
+        mgr._config = em.ModelConfig(
+            backend="magnitude",
+            api_model=(
+                "AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF:Q4_K_M"
+                if check_key == "min_p"
+                else model_id
+            ),
+            context_size=8192,
+        )
+        mgr._magnitude_active = True
+        mgr._magnitude_resolved_model = model_id
+        mgr._server_base_url = "http://127.0.0.1:10100/inference/v1"
+        mgr._arch = "magnitude"
+
+        sent: list[dict] = []
+
+        def fake_urlopen(req, timeout=30.0):
+            payload = json.loads(req.data.decode("utf-8"))
+            sent.append(payload)
+            if "reasoning_effort" in payload:
+                raise em.urllib.error.HTTPError(
+                    req.full_url,
+                    400,
+                    "Bad Request",
+                    {},
+                    io.BytesIO(b"unknown field reasoning_effort"),
+                )
+            return _FakeHTTPResp(
+                b'data: {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}\n\ndata: [DONE]\n\n'
+            )
+
+        monkeypatch.setattr(em, "_urlopen_validated", fake_urlopen)
+        out = mgr.chat(
+            [{"role": "user", "content": "Describe"}],
+            max_tokens=128,
+            temperature=1.0,
+            top_p=0.95,
+            seed=0,
+            enable_thinking=True,
+            reasoning_effort="high",
+            **extra_kw,
+        )
+        assert out == "ok"
+        assert "reasoning_effort" not in sent[-1]
+        assert "chat_template_kwargs" in sent[-1]
+        assert sent[-1][check_key] == check_val
+
+
+def test_auto_backend_does_not_double_start_llama_server_and_hints_nemochonk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import embedded_model as em
+
+    model_file = tmp_path / "NemoChonk-Nano-95B-A7B.gguf"
+    model_file.write_bytes(b"GGUF\x03\x00\x00\x00" + b"\x00" * 16)
+    cfg = em.ModelConfig(model_path=str(model_file), backend="auto", context_size=8192)
+    mgr = em.EmbeddedModelManager()
+
+    monkeypatch.setattr(em, "find_llama_server_binary", lambda _p="": str(tmp_path / "llama-server.exe"))
+    monkeypatch.setattr(em, "read_gguf_metadata", lambda _p: {"general.architecture": "nemochonk"})
+    monkeypatch.setattr(em, "release_comfy_vram", lambda: None)
+    monkeypatch.setattr(em, "release_ziggart_vram", lambda **kw: None)
+    monkeypatch.setattr(em, "release_aux_vram", lambda: None)
+    monkeypatch.setattr(em, "empty_accelerator_cache", lambda: None)
+
+    calls = {"server": 0}
+
+    def fake_popen(cmd, **kw):
+        calls["server"] += 1
+        proc = _FakeProc(exit_code=1)
+        proc.stderr = io.BytesIO(b"error: unknown model architecture: 'nemochonk'\n")
+        return proc
+
+    fake_llama_mod = types.ModuleType("llama_cpp")
+    fake_llama_mod.__version__ = "0.3.35"
+
+    class _ExplodingLlama:
+        def __init__(self, **kw):
+            raise RuntimeError("unknown model architecture: nemochonk")
+
+    fake_llama_mod.Llama = _ExplodingLlama
+    monkeypatch.setattr(em.subprocess, "Popen", fake_popen)
+    monkeypatch.setitem(sys.modules, "llama_cpp", fake_llama_mod)
+
+    with pytest.raises(em.EmbeddedLlamaError, match="b13465"):
+        mgr.load(cfg, unload_comfy_models=False)
+    assert calls["server"] == 1
+
+
+def test_start_llama_server_rejects_invalid_dflash_and_mtp_with_draft_model(tmp_path: Path):
+    import embedded_model as em
+
+    mgr = em.EmbeddedModelManager()
+    draft_gguf = tmp_path / "draft.gguf"
+    draft_gguf.write_bytes(b"GGUF\x03\x00\x00\x00")
+    fake_exe = tmp_path / "llama-server.exe"
+    fake_exe.write_bytes(b"")
+
+    cfg_bad_dflash = em.ModelConfig(
+        model_path=str(draft_gguf),
+        backend="llama_server",
+        llama_server_path=str(fake_exe),
+        draft_model_path=str(draft_gguf),
+        speculative_dflash="invalid-mode",
+    )
+    with pytest.raises(em.EmbeddedLlamaError, match="Invalid speculative_dflash"):
+        mgr._start_llama_server(cfg_bad_dflash, "muse-glimmer")
+
+    cfg_mtp_draft = em.ModelConfig(
+        model_path=str(draft_gguf),
+        backend="llama_server",
+        llama_server_path=str(fake_exe),
+        speculative_mtp=True,
+        draft_model_path=str(draft_gguf),
+        speculative_dflash="off",
+    )
+    with pytest.raises(em.EmbeddedLlamaError, match="cannot be combined"):
+        mgr._start_llama_server(cfg_mtp_draft, "muse-glimmer")
+
+
+def test_vlm_api_validates_reasoning_effort_and_forces_off():
+    import asyncio
+    from ziggart.api import vlm_routes
+
+    class FakeReq:
+        def __init__(self, body: dict):
+            self._body = body
+            self.remote = "127.0.0.1"
+            self.headers = {"Host": "127.0.0.1:8188"}
+            self.scheme = "http"
+
+        async def json(self):
+            return self._body
+
+    em = vlm_routes._import_root_module("embedded_model")
+    captured: dict = {}
+
+    class FakeManager:
+        def get_active_config(self):
+            return em.ModelConfig(backend="llama_server", model_path="fake.gguf")
+
+        def is_loaded(self):
+            return True
+
+        def run_chat(self, cfg, messages, **kw):
+            captured.update(kw)
+            return "ok", {"usage": {}, "finish_reason": "stop"}
+
+    orig_mgr = em.MODEL_MANAGER
+    em.MODEL_MANAGER = FakeManager()
+    try:
+        # Invalid reasoning_effort -> HTTP 400
+        resp_bad = asyncio.run(
+            vlm_routes.vlm_chat_completions_handler(
+                FakeReq(
+                    {
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "reasoning_effort": "bogus",
+                    }
+                )
+            )
+        )
+        assert resp_bad.status == 400
+
+        # reasoning_effort='off' forces enable_thinking=False
+        resp_ok = asyncio.run(
+            vlm_routes.vlm_chat_completions_handler(
+                FakeReq(
+                    {
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "enable_thinking": True,
+                        "reasoning_effort": "off",
+                    }
+                )
+            )
+        )
+        assert resp_ok.status == 200
+        assert captured["enable_thinking"] is False
+        assert captured["reasoning_effort"] == "off"
+    finally:
+        em.MODEL_MANAGER = orig_mgr

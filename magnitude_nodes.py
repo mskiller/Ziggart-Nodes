@@ -69,25 +69,39 @@ _EXTRACT_THINK_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\[THINK\]([\s\S]*?)\[/THINK\]", re.IGNORECASE),
     re.compile(r"<\|channel\|?>\s*thought\b([\s\S]*?)<\|?channel\|?>", re.IGNORECASE),
     re.compile(r"<\|?thought\|?>([\s\S]*?)</\|?thought\|?>", re.IGNORECASE),
+    re.compile(
+        r"<\|start\|>\s*assistant\s+to\s*=\s*self\s*<\|message\|>([\s\S]*?)(?:<\|eom\|>|<\|eot\|>|<\|end\|>|(?=<\|start\|>))",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"<(atem:[a-z0-9_-]+)\b[^>]*\bto\s*=\s*['\"]?self['\"]?[^>]*>([\s\S]*?)</\1>",
+        re.IGNORECASE,
+    ),
 )
 _EXTRACT_UNCLOSED_THINK_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"<think>([\s\S]*)$", re.IGNORECASE),
     re.compile(r"\[THINK\]([\s\S]*)$", re.IGNORECASE),
     re.compile(r"<\|channel\|?>\s*thought\b([\s\S]*)$", re.IGNORECASE),
     re.compile(r"<\|?thought\|?>([\s\S]*)$", re.IGNORECASE),
+    re.compile(
+        r"<\|start\|>\s*assistant\s+to\s*=\s*self\s*<\|message\|>([\s\S]*)$",
+        re.IGNORECASE,
+    ),
 )
 
 _CHAT_HISTORY_LOCK = threading.Lock()
 _CHAT_HISTORIES: dict[str, list[dict[str, Any]]] = {}
 _MAX_HISTORY_MESSAGES = 40  # 20 user/assistant turns
 _MAX_BATCH_IMAGES = 4
+_DEFAULT_USER_PROMPT = "Describe this image in detail."
 
 
 def extract_thinking_and_response(raw_text: str) -> tuple[str, str]:
     """
     Split a raw VLM/LLM reply into `(clean_response, thinking_trace)` across
-    `<think>...</think>`, Gemma 4 `<|channel>thought...<channel|>`, and
-    `<thought>...</thought>` formats (including truncated unclosed blocks).
+    `<think>...</think>`, Mistral `[THINK]...[/THINK]`, Gemma 4 `<|channel>thought...<channel|>`,
+    Muse-Glimmer ATEM `to=self` channels, and `<thought>...</thought>` formats
+    (including truncated unclosed blocks).
     """
     text = (raw_text or "").strip()
     if not text:
@@ -97,7 +111,8 @@ def extract_thinking_and_response(raw_text: str) -> tuple[str, str]:
     remainder = text
     for pat in _EXTRACT_THINK_PATTERNS:
         for match in pat.finditer(remainder):
-            chunk = (match.group(1) or "").strip()
+            group_idx = match.lastindex or 1
+            chunk = (match.group(group_idx) or "").strip()
             if chunk:
                 thoughts.append(chunk)
         remainder = pat.sub("", remainder)
@@ -105,7 +120,8 @@ def extract_thinking_and_response(raw_text: str) -> tuple[str, str]:
     for pat in _EXTRACT_UNCLOSED_THINK_PATTERNS:
         match = pat.search(remainder)
         if match:
-            chunk = (match.group(1) or "").strip()
+            group_idx = match.lastindex or 1
+            chunk = (match.group(group_idx) or "").strip()
             if chunk:
                 thoughts.append(chunk)
             remainder = pat.sub("", remainder)
@@ -355,7 +371,7 @@ class ZiggartMagnitudeChatVision:
                     "STRING",
                     {
                         "multiline": True,
-                        "default": "Describe this image in detail.",
+                        "default": _DEFAULT_USER_PROMPT,
                         "tooltip": "Chat message or vision question to send to the model.",
                     },
                 ),
@@ -453,18 +469,20 @@ class ZiggartMagnitudeChatVision:
         eff_max_tokens = int(max_tokens)
         eff_temp = float(temperature)
         eff_top_p = float(top_p)
-        eff_top_k = 20
+        eff_top_k = -1
         eff_min_p: float | None = None
         eff_repeat_penalty: float | None = None
         eff_presence_penalty: float | None = None
-        eff_reasoning = str(reasoning_effort or "auto")
+        eff_reasoning = str(reasoning_effort or "auto").strip().lower()
+        if eff_reasoning not in VALID_REASONING_EFFORTS:
+            eff_reasoning = "auto"
         eff_enable_thinking = thinking_mode == "thinking"
 
         if isinstance(prompt_bundle, dict) and prompt_bundle:
             bundle_sys = str(prompt_bundle.get("system_prompt") or "").strip()
             if bundle_sys:
                 eff_system = bundle_sys
-            if not eff_user:
+            if not eff_user or eff_user == _DEFAULT_USER_PROMPT:
                 bundle_user = str(prompt_bundle.get("user_prompt") or "").strip()
                 if bundle_user:
                     eff_user = bundle_user
@@ -472,7 +490,8 @@ class ZiggartMagnitudeChatVision:
                 if thinking_mode == "auto" and "enable_thinking" in prompt_bundle:
                     eff_enable_thinking = bool(prompt_bundle["enable_thinking"])
                 if eff_reasoning == "auto" and prompt_bundle.get("reasoning_effort"):
-                    eff_reasoning = str(prompt_bundle["reasoning_effort"])
+                    cand_effort = str(prompt_bundle["reasoning_effort"]).strip().lower()
+                    eff_reasoning = cand_effort if cand_effort in VALID_REASONING_EFFORTS else "auto"
                 if prompt_bundle.get("temperature") is not None:
                     eff_temp = float(prompt_bundle["temperature"])
                 if prompt_bundle.get("top_p") is not None:
@@ -487,6 +506,9 @@ class ZiggartMagnitudeChatVision:
                     eff_presence_penalty = float(prompt_bundle["presence_penalty"])
                 if prompt_bundle.get("max_tokens") is not None:
                     eff_max_tokens = int(prompt_bundle["max_tokens"])
+
+        if eff_reasoning == "off":
+            eff_enable_thinking = False
 
         if not eff_user and image is None:
             raise ValueError("Provide a non-empty user_prompt or connect an image.")

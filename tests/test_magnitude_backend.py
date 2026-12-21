@@ -673,3 +673,69 @@ def test_magnitude_catalog_includes_nemochonk_and_muse_glimmer():
     assert mb.MAGNITUDE_CATALOG_PRESETS[mg_label]["modalities"] == ()
     assert mb.resolve_preset_model_id(nc_label) == "AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF:Q4_K_M"
     assert mb.resolve_preset_model_id(mg_label) == "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF:Q4_K_M"
+
+
+def test_match_served_model_respects_colon_quant_hint():
+    import magnitude_backend as mb
+
+    rt = mb.ManagedMagnitudeRuntime()
+    served = [
+        {"id": "local:nemochonk-q8", "name": "NemoChonk-Nano-95B-A7B-Uncensored-GGUF"},
+    ]
+    assert (
+        rt._match_served_model("AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF:Q4_K_M", served)
+        is None
+    )
+
+
+def test_ensure_model_available_waits_for_cli_inventory_after_pull(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import magnitude_backend as mb
+
+    fake_bin = tmp_path / "magnitude.exe"
+    fake_bin.write_bytes(b"")
+    rt = mb.ManagedMagnitudeRuntime()
+    rt._binary_path = str(fake_bin)
+    rt._ssd_root = tmp_path
+
+    state = {"pulled": False, "cli_calls": 0}
+
+    def fake_fetch_served():
+        if state["pulled"] and state["cli_calls"] >= 2:
+            return [{"id": "local:nemochonk-q4_k_m", "input_modalities": ["text", "image"]}]
+        return []
+
+    def fake_cli_inv():
+        if not state["pulled"]:
+            return {"models": [], "preparation": {"assessment": {"complete": True}, "discovery": {"complete": True}}}
+        state["cli_calls"] += 1
+        tag = "assessing" if state["cli_calls"] == 1 else "ready"
+        return {
+            "models": [
+                {
+                    "modelId": "local:nemochonk-q4_k_m",
+                    "presentation": {"displayName": "NemoChonk-Nano-95B-A7B-Uncensored-GGUF", "variantLabel": "Q4_K_M"},
+                    "servingState": {"_tag": tag},
+                }
+            ]
+        }
+
+    def fake_run(cmd, **kw):
+        assert cmd[1:3] == ["models", "pull"]
+        state["pulled"] = True
+        return subprocess.CompletedProcess(cmd, 0, stdout="pulled", stderr="")
+
+    monkeypatch.setattr(rt, "fetch_served_models", fake_fetch_served)
+    monkeypatch.setattr(rt, "_fetch_cli_models_inventory", fake_cli_inv)
+    monkeypatch.setattr(mb.subprocess, "run", fake_run)
+    monkeypatch.setattr(mb.time, "sleep", lambda _s: None)
+
+    info = rt.ensure_model_available(
+        "AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF:Q4_K_M",
+        auto_pull=True,
+    )
+    assert state["pulled"] is True
+    assert state["cli_calls"] >= 2
+    assert info["id"] == "local:nemochonk-q4_k_m"
+    assert info["input_modalities"] == ["text", "image"]

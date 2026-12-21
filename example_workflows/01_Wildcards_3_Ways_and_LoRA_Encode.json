@@ -82,7 +82,6 @@
         "populated_text": "",
         "mode": "populate",
         "seed": 1001,
-        "control_after_generate": "randomize",
         "select_to_add_wildcard": "[Select a Wildcard to Insert or Resolve]",
         "search_wildcard_filter": "",
         "custom_wildcards_dir": "",
@@ -140,7 +139,6 @@
         "populated_text": "",
         "mode": "populate",
         "seed": 1002,
-        "control_after_generate": "randomize",
         "select_to_add_wildcard": "[Select a Wildcard to Insert or Resolve]",
         "search_wildcard_filter": "cyberpunk",
         "custom_wildcards_dir": "",
@@ -200,7 +198,6 @@
         "populated_text": "blurry, low quality, deformed hands, extra fingers, watermark, text, signature, artifacts",
         "mode": "fixed",
         "seed": 42,
-        "control_after_generate": "fixed",
         "select_to_add_wildcard": "[Select a Wildcard to Insert or Resolve]",
         "search_wildcard_filter": "",
         "custom_wildcards_dir": "",
@@ -268,7 +265,6 @@
         "populated_text": "",
         "mode": "populate",
         "seed": 2026,
-        "control_after_generate": "randomize",
         "combine_selected_pillars": true,
         "select_macro_yaml_theme": "__ziggart/scenes/all__",
         "select_character_anatomy": "[None]",
@@ -340,7 +336,6 @@
         "populated_text": "",
         "mode": "populate",
         "seed": 2027,
-        "control_after_generate": "randomize",
         "combine_selected_pillars": false,
         "select_macro_yaml_theme": "[None]",
         "select_character_anatomy": "[None]",
@@ -464,8 +459,7 @@
         "select_style_camera_light": "[None]",
         "select_mixed_other": "__female-full__",
         "custom_suffix": "BREAK dramatic volumetric lighting, __style-full-v2__",
-        "seed": 3003,
-        "control_after_generate": "randomize"
+        "seed": 3003
       },
       "color": "#232",
       "bgcolor": "#353"
@@ -557,8 +551,7 @@
         "mode": "populate",
         "select_to_add_lora": "[Select a LoRA to Insert]",
         "select_to_add_wildcard": "[Select a Wildcard to Insert or Resolve]",
-        "seed": 3003,
-        "control_after_generate": "randomize"
+        "seed": 3003
       },
       "color": "#232",
       "bgcolor": "#353"
@@ -856,7 +849,6 @@
         "wildcard_template": "",
         "populated_text": "",
         "seed": 3003,
-        "control_after_generate": "fixed",
         "save_json_sidecar": true,
         "build_comparison_grid": false,
         "detailer_or_vlm_notes": "Generated with ZiggartCollectionSceneBuilder + ZiggartWildcardEncode (LoRA)",

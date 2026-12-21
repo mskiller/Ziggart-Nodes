@@ -188,6 +188,22 @@ class TestP0P3BugfixRegressions(unittest.TestCase):
         with direct3d_v3_backend.scoped_direct3d_v3_shims():
             self.assertIn("cudavoxelize", sys.modules)
 
+    def test_wildcard_index_cache_is_bounded_lru_and_preserves_singleton(self):
+        orig_cache = wildcard_nodes._WILDCARD_INDEX_CACHE.copy()
+        try:
+            limit = wildcard_nodes._MAX_WILDCARD_INDEX_CACHE_SIZE
+            for i in range(limit + 5):
+                wildcard_nodes._get_wildcard_index(f"C:/nonexistent_ziggart_lru_test_{i}")
+            self.assertIn("", wildcard_nodes._WILDCARD_INDEX_CACHE)
+            self.assertIs(wildcard_nodes._WILDCARD_INDEX_CACHE[""], wildcard_nodes.WILDCARD_INDEX)
+            self.assertLessEqual(len(wildcard_nodes._WILDCARD_INDEX_CACHE), limit + 1)
+            oldest_key = wildcard_nodes._normalize_extra_dir_key("C:/nonexistent_ziggart_lru_test_0")
+            self.assertNotIn(oldest_key, wildcard_nodes._WILDCARD_INDEX_CACHE)
+        finally:
+            with wildcard_nodes._WILDCARD_INDEX_CACHE_LOCK:
+                wildcard_nodes._WILDCARD_INDEX_CACHE.clear()
+                wildcard_nodes._WILDCARD_INDEX_CACHE.update(orig_cache)
+
 
 if __name__ == "__main__":
     unittest.main()

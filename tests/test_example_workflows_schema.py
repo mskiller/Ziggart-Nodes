@@ -20,6 +20,28 @@ def test_all_example_workflows():
         with open(wf_path, "r", encoding="utf-8") as f:
             wf = json.load(f)
         
+        nodes_by_id = {node["id"]: node for node in wf.get("nodes", [])}
+        for link in wf.get("links", []):
+            lid, src_id, src_slot, dst_id, dst_slot, ltype = link
+            assert src_id in nodes_by_id, f"Workflow {wf_path}: Link {lid} references missing source node {src_id}"
+            assert dst_id in nodes_by_id, f"Workflow {wf_path}: Link {lid} references missing target node {dst_id}"
+            src_node = nodes_by_id[src_id]
+            dst_node = nodes_by_id[dst_id]
+            src_outs = src_node.get("outputs", [])
+            dst_ins = dst_node.get("inputs", [])
+            assert 0 <= src_slot < len(src_outs), (
+                f"Workflow {wf_path}: Link {lid} source slot {src_slot} out of range for {src_node.get('type')}"
+            )
+            assert 0 <= dst_slot < len(dst_ins), (
+                f"Workflow {wf_path}: Link {lid} target slot {dst_slot} out of range for {dst_node.get('type')}"
+            )
+            src_type = src_outs[src_slot].get("type")
+            dst_type = dst_ins[dst_slot].get("type")
+            assert src_type == dst_type or src_type == "*" or dst_type == "*", (
+                f"Workflow {wf_path}: Link {lid} type mismatch {src_node.get('type')}[{src_slot}] ({src_type}) "
+                f"-> {dst_node.get('type')}[{dst_slot}] ({dst_type})"
+            )
+
         for node in wf.get("nodes", []):
             node_type = node.get("type")
             # Skip standard ComfyUI utility nodes like Note, Reroute if any
@@ -72,3 +94,15 @@ def test_all_example_workflows():
             
             widgets_vals = node.get("widgets_values", [])
             assert len(widgets_vals) == len(expected_widgets), f"Workflow {wf_path}: Node {node['id']} ({node_type}) widgets_values count {len(widgets_vals)} does not match expected widget count {len(expected_widgets)} (expected: {expected_widgets}, actual widgets_values: {widgets_vals})"
+
+            # 5. If widgets_values_named is present, verify keys and values align with widgets_values
+            if "widgets_values_named" in node:
+                wvn = node["widgets_values_named"]
+                expected_named = {
+                    wname: widgets_vals[idx]
+                    for idx, wname in enumerate(expected_widgets)
+                    if wname != "control_after_generate"
+                }
+                assert wvn == expected_named, (
+                    f"Workflow {wf_path}: Node {node['id']} ({node_type}) widgets_values_named mismatch"
+                )

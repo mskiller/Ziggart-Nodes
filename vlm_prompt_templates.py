@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from typing import Any
 
 try:
@@ -1528,7 +1529,7 @@ class ZiggartGGUFVisionPromptTemplates:
         "Recommended temperature for the selected VLM & thinking mode.",
         "Recommended top_p for the selected VLM & thinking mode.",
         "Recommended top_k (0 = disabled).",
-        "Recommended min_p (-1.0 = backend default; 0.0 = disabled).",
+        "Recommended min_p (-1.0 = backend default; 0.0 = disabled; 0.005 for NemoChonk-Nano).",
         "Recommended repeat_penalty (-1.0 = backend default; 1.0 = disabled).",
         "Recommended presence_penalty (-1.0 = backend default; 0.0 = disabled).",
         "Recommended max_tokens (larger in thinking mode to avoid mid-thought truncation).",
@@ -1765,6 +1766,23 @@ class ZiggartGGUFVisionPromptTemplates:
                 eff_reasoning_effort = preset_effort
         if eff_reasoning_effort == "off":
             eff_thinking = False
+
+        if model_preset == "Muse-Glimmer-1.5-30B" and re.match(r"^Reasoning strength:\s*\S+", out_sys, flags=re.IGNORECASE):
+            if eff_reasoning_effort in ("low", "medium", "high", "xhigh"):
+                mg_strength = eff_reasoning_effort
+            elif eff_reasoning_effort == "max":
+                mg_strength = "xhigh"
+            elif eff_reasoning_effort == "off":
+                mg_strength = "low"
+            else:  # auto
+                mg_strength = "high" if eff_thinking else "low"
+            out_sys = re.sub(
+                r"^Reasoning strength:\s*\S+",
+                f"Reasoning strength: {mg_strength}",
+                out_sys,
+                count=1,
+                flags=re.IGNORECASE,
+            )
 
         prompt_bundle: dict[str, Any] = {
             "model_preset": model_preset,

@@ -111,7 +111,7 @@
       "title": "Magnitude Vision Analysis (Multimodal MoE + Template Bundle)",
       "properties": { "Node name for S&R": "ZiggartMagnitudeChatVision" },
       "widgets_values": [
-        "Analyze this image in detail: describe the subject, materials, lighting, composition, and mood.",
+        "",
         1024,
         0.7,
         0.9,
@@ -175,7 +175,7 @@
       "mode": 0,
       "properties": {},
       "widgets_values": [
-        "Magnitude SSD-Tiered MoE Workflow (Zero-Install):\n\n1. On first run, ZiggartMagnitudeMoELoader automatically downloads & SHA-256 verifies the portable Magnitude runtime into Ziggart-nodes/bin/magnitude/.\n2. Set ssd_models_dir to your fastest NVMe drive to store large MoEs (Qwen4 35B-A3B, Gemma 4 26B-A4B, Qwen3.8 Flash Next 180B-A6B, Nemotron 3.5 Super VL 120B-A12B, GLM-5.3 Flash 321B-A18B, Inkling 2 Small, or DeepSeek V4.1 Flash).\n3. Branch A wires ZiggartGGUFVisionPromptTemplates (25 presets) via 1-wire prompt_bundle into ZiggartMagnitudeChatVision with an image; Branch B runs pure text chat.\n4. You can also wire ZiggartMagnitudeMoELoader directly into ZiggartGGUFVisionPrompt, ZiggartGGUFVisionPromptChatGate, or ZiggartBatchFolderVisionCaptioner!"
+        "Magnitude SSD-Tiered MoE Workflow (Zero-Install):\n\n1. On first run, ZiggartMagnitudeMoELoader automatically downloads & SHA-256 verifies the portable Magnitude runtime into Ziggart-nodes/bin/magnitude/.\n2. Set ssd_models_dir to your fastest NVMe drive to store large MoEs (Qwen4 35B-A3B, Gemma 4 26B-A4B, Qwen3.8 Flash Next 180B-A6B, Nemotron 3.5 Super VL 120B-A12B, GLM-5.3 Flash 321B-A18B, Inkling 2 Small, DeepSeek V4.1 Flash, NemoChonk-Nano 95B-A7B, or Muse-Glimmer 1.5 30B).\n3. Branch A wires ZiggartGGUFVisionPromptTemplates (27 presets) via 1-wire prompt_bundle into ZiggartMagnitudeChatVision with an image; Branch B runs pure text chat.\n4. You can also wire ZiggartMagnitudeMoELoader directly into ZiggartGGUFVisionPrompt, ZiggartGGUFVisionPromptChatGate, or ZiggartBatchFolderVisionCaptioner!"
       ]
     }
   ],

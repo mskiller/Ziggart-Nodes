@@ -1280,7 +1280,7 @@ class ManagedMagnitudeRuntime:
         # 4. Substring match on normalized display name (only if unambiguous and no
         #    explicit quantization tag like q4/q8/iq4/fp4/bf16 would be ignored)
         name_matches: list[dict[str, Any]] = []
-        has_quant_hint = bool(re.search(r"(?:^|[-_])(?:ud[-_])?(?:i?q[2-8]|bf16|f16|fp4|nvfp4|mxfp4)", req_low))
+        has_quant_hint = bool(re.search(r"(?:^|[-_:])(?:ud[-_])?(?:i?q[2-8]|bf16|f16|fp4|nvfp4|mxfp4)", req_low))
         if req_norm and len(req_norm) >= 6:
             for entry in served:
                 ename = str(entry.get("name") or "").strip()
@@ -1358,6 +1358,67 @@ class ManagedMagnitudeRuntime:
                         return entry
         return None
 
+    def _resolve_model_via_cli_inventory(
+        self,
+        requested: str,
+        *,
+        log: Callable[[str], None],
+        max_attempts: int = 60,
+        wait_if_preparing: bool = True,
+    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+        """Resolve `requested` via `magnitude models list --json --all` and wait for assessment if active."""
+        matched: dict[str, Any] | None = None
+        served: list[dict[str, Any]] = []
+        cli_canonical_id = ""
+        logged_assess = False
+        for _attempt in range(max_attempts):
+            cli_doc = self._fetch_cli_models_inventory()
+            cli_models = cli_doc.get("models") if isinstance(cli_doc.get("models"), list) else []
+            cli_hit = self._match_cli_model(requested, cli_models)
+            if cli_hit is not None:
+                cli_canonical_id = str(cli_hit.get("modelId") or "").strip()
+                serving_tag = str(
+                    (cli_hit.get("servingState") or {}).get("_tag") or ""
+                ).strip().lower()
+                served = self.fetch_served_models()
+                matched = (
+                    self._match_served_model(cli_canonical_id, served)
+                    or self._match_served_model(requested, served)
+                )
+                if matched is not None:
+                    break
+                if serving_tag == "assessing":
+                    if not logged_assess:
+                        log(
+                            f"Waiting for Magnitude to finish assessing local model "
+                            f"'{cli_canonical_id or requested}'..."
+                        )
+                        logged_assess = True
+                    time.sleep(0.5)
+                    continue
+                # Model exists in CLI inventory and is not assessing; break and check served once more
+                break
+
+            if not wait_if_preparing:
+                break
+            prep = cli_doc.get("preparation") if isinstance(cli_doc.get("preparation"), dict) else {}
+            assess_done = bool((prep.get("assessment") or {}).get("complete", True))
+            disc_done = bool((prep.get("discovery") or {}).get("complete", True))
+            if (not assess_done or not disc_done) and (
+                (time.monotonic() - self._last_folder_register_ts) < 30.0 or _attempt < 6
+            ):
+                if not logged_assess:
+                    log("Waiting for Magnitude local model discovery & assessment...")
+                    logged_assess = True
+                time.sleep(0.5)
+                continue
+            break
+
+        if matched is None and cli_canonical_id:
+            served = self.fetch_served_models()
+            matched = self._match_served_model(cli_canonical_id, served)
+        return matched, served
+
     def ensure_model_available(
         self,
         model_id: str,
@@ -1379,52 +1440,9 @@ class ManagedMagnitudeRuntime:
             # displayName + variantLabel (e.g. Qwen4-35B-A3B-UD-Q8_K_XL -> local:qwen4-35b-a3b-q8_0:...)
             # and wait cleanly while Magnitude finishes background hardware assessment.
             if matched is None:
-                cli_canonical_id = ""
-                logged_assess = False
-                for _attempt in range(60):
-                    cli_doc = self._fetch_cli_models_inventory()
-                    cli_models = cli_doc.get("models") if isinstance(cli_doc.get("models"), list) else []
-                    cli_hit = self._match_cli_model(requested, cli_models)
-                    if cli_hit is not None:
-                        cli_canonical_id = str(cli_hit.get("modelId") or "").strip()
-                        serving_tag = str(
-                            (cli_hit.get("servingState") or {}).get("_tag") or ""
-                        ).strip().lower()
-                        served = self.fetch_served_models()
-                        matched = (
-                            self._match_served_model(cli_canonical_id, served)
-                            or self._match_served_model(requested, served)
-                        )
-                        if matched is not None:
-                            break
-                        if serving_tag == "assessing":
-                            if not logged_assess:
-                                log(
-                                    f"Waiting for Magnitude to finish assessing local model "
-                                    f"'{cli_canonical_id or requested}'..."
-                                )
-                                logged_assess = True
-                            time.sleep(0.5)
-                            continue
-                        # Model exists in CLI inventory and is not assessing; break and check served once more
-                        break
-
-                    prep = cli_doc.get("preparation") if isinstance(cli_doc.get("preparation"), dict) else {}
-                    assess_done = bool((prep.get("assessment") or {}).get("complete", True))
-                    disc_done = bool((prep.get("discovery") or {}).get("complete", True))
-                    if (not assess_done or not disc_done) and (
-                        (time.monotonic() - self._last_folder_register_ts) < 30.0 or _attempt < 6
-                    ):
-                        if not logged_assess:
-                            log("Waiting for Magnitude local model discovery & assessment...")
-                            logged_assess = True
-                        time.sleep(0.5)
-                        continue
-                    break
-
-                if matched is None and cli_canonical_id:
-                    served = self.fetch_served_models()
-                    matched = self._match_served_model(cli_canonical_id, served)
+                matched, cli_served = self._resolve_model_via_cli_inventory(requested, log=log)
+                if cli_served:
+                    served = cli_served
 
             if matched is None:
                 if not auto_pull:
@@ -1469,6 +1487,10 @@ class ManagedMagnitudeRuntime:
                     )
                 served = self.fetch_served_models()
                 matched = self._match_served_model(requested, served)
+                if matched is None:
+                    matched, post_served = self._resolve_model_via_cli_inventory(requested, log=log)
+                    if post_served:
+                        served = post_served
 
             resolved_id = str(matched.get("id")) if matched else requested
             modalities = _extract_modalities(matched) if matched else ()

@@ -200,8 +200,8 @@
         "off"
       ],
       "widgets_values_named": {
-        "model": "WeVisOne-VL-4B-Q4_K_M.gguf",
-        "mmproj": "mmproj-WeVisOne-VL-F16.gguf",
+        "model": "[No model GGUF found]",
+        "mmproj": "[No mmproj GGUF found]",
         "context_size": 4096,
         "gpu_layers": -1,
         "threads": 14,
@@ -209,8 +209,22 @@
         "mmproj_on_gpu": true,
         "model_path_override": "",
         "mmproj_path_override": "",
+        "kv_cache_type": "f16",
+        "n_batch": 512,
+        "enable_prefix_cache": true,
+        "prefix_cache_mb": 256,
+        "backend": "auto",
+        "llama_server_path": "",
+        "auto_download_llama_server": true,
+        "image_min_tokens": -1,
         "verbose_cli": false,
-        "request_timeout": 300.0
+        "request_timeout": 300.0,
+        "extra_shards": "",
+        "n_cpu_moe": 0,
+        "override_tensors": "",
+        "speculative_mtp": false,
+        "draft_model": "",
+        "speculative_dflash": "off"
       },
       "color": "#223",
       "bgcolor": "#335"
@@ -330,8 +344,8 @@
         false
       ],
       "widgets_values_named": {
-        "detector_model": "WeVisOne-VL-4B-Q4_K_M.gguf",
-        "detector_mmproj": "mmproj-WeVisOne-VL-F16.gguf",
+        "detector_model": "[No model GGUF found]",
+        "detector_mmproj": "[No mmproj GGUF found]",
         "detection_prompt": "face",
         "detail_positive_prompt": "ultra-detailed face, natural skin pores, balanced studio lighting, sharp focus, 8k",
         "detail_negative_prompt": "blurry, plastic skin, distorted features, artifacts",
@@ -343,7 +357,6 @@
         "sampler_name": "euler",
         "scheduler": "simple",
         "seed": 101,
-        "control_after_generate": "fixed",
         "max_detections": 2,
         "feather_mask": 20,
         "free_vram_after": true,
@@ -473,8 +486,8 @@
         true
       ],
       "widgets_values_named": {
-        "detector_model": "WeVisOne-VL-4B-Q4_K_M.gguf",
-        "detector_mmproj": "mmproj-WeVisOne-VL-F16.gguf",
+        "detector_model": "[No model GGUF found]",
+        "detector_mmproj": "[No mmproj GGUF found]",
         "detection_prompt": "eyes",
         "detail_positive_prompt": "ultra-detailed sharp eyes, intricate iris fibers, natural catchlights, crystal clear, 8k",
         "detail_negative_prompt": "blurry pupils, asymmetrical irises, bloodshot, artifacts",
@@ -486,7 +499,6 @@
         "sampler_name": "euler",
         "scheduler": "simple",
         "seed": 202,
-        "control_after_generate": "fixed",
         "max_detections": 4,
         "feather_mask": 16,
         "free_vram_after": true,
@@ -717,8 +729,8 @@
         true
       ],
       "widgets_values_named": {
-        "detector_model": "WeVisOne-VL-4B-Q4_K_M.gguf",
-        "detector_mmproj": "mmproj-WeVisOne-VL-F16.gguf",
+        "detector_model": "[No model GGUF found]",
+        "detector_mmproj": "[No mmproj GGUF found]",
         "detection_prompt": "faces and hands",
         "prompt_instruction": "Describe this cropped region in rich visual detail for high-resolution image refinement. Focus on exact pose, skin texture, lighting direction, and anatomy. Output only the positive prompt.",
         "base_positive_suffix": "ultra-detailed, anatomically correct, sharp focus, high resolution, 8k",
@@ -731,7 +743,6 @@
         "sampler_name": "euler",
         "scheduler": "simple",
         "seed": 303,
-        "control_after_generate": "fixed",
         "max_detections": 4,
         "feather_mask": 16,
         "free_vram_after": true,
@@ -882,7 +893,6 @@
         "wildcard_template": "Auto-Prompt Detailer (faces and hands)",
         "populated_text": "",
         "seed": 303,
-        "control_after_generate": "fixed",
         "save_json_sidecar": true,
         "build_comparison_grid": true,
         "detailer_or_vlm_notes": "",

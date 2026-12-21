@@ -470,6 +470,29 @@ class VLMPromptTemplatesTests(unittest.TestCase):
         self.assertAlmostEqual(res_custom_num[3], 0.42)
         self.assertAlmostEqual(res_custom_num[4], it["top_p"][1]["default"])
 
+    def test_muse_glimmer_reasoning_strength_header_synced_with_effort(self):
+        node = vlm_prompt_templates.ZiggartGGUFVisionPromptTemplates()
+        for effort, expected_header, expected_thinking in (
+            ("medium", "Reasoning strength: medium", True),
+            ("xhigh", "Reasoning strength: xhigh", True),
+            ("max", "Reasoning strength: xhigh", True),
+            ("off", "Reasoning strength: low", False),
+        ):
+            res = node.build_prompts(
+                model_preset="Muse-Glimmer-1.5-30B",
+                thinking_mode=True,
+                detail_level="medium",
+                system_prompt="",
+                user_prompt="",
+                reasoning_effort=effort,
+            )
+            out_sys = res[0]
+            out_thinking = res[2]
+            out_bundle = res[-1]
+            self.assertTrue(out_sys.startswith(expected_header), f"{effort}: {out_sys[:60]!r}")
+            self.assertEqual(out_thinking, expected_thinking)
+            self.assertEqual(out_bundle["reasoning_effort"], effort)
+
 
 if __name__ == "__main__":
     unittest.main()

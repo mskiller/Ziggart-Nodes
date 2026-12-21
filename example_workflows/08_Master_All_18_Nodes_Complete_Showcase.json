@@ -82,7 +82,6 @@
         "populated_text": "",
         "mode": "populate",
         "seed": 0,
-        "control_after_generate": "fixed",
         "select_to_add_wildcard": "[Select a Wildcard to Insert or Resolve]",
         "search_wildcard_filter": "",
         "custom_wildcards_dir": "",
@@ -150,7 +149,6 @@
         "populated_text": "",
         "mode": "populate",
         "seed": 0,
-        "control_after_generate": "fixed",
         "combine_selected_pillars": true,
         "select_macro_yaml_theme": "[None]",
         "select_character_anatomy": "[None]",
@@ -217,8 +215,7 @@
         "select_style_camera_light": "[None]",
         "select_mixed_other": "[None]",
         "custom_suffix": "",
-        "seed": 0,
-        "control_after_generate": "fixed"
+        "seed": 0
       },
       "color": "#232",
       "bgcolor": "#353"
@@ -302,7 +299,6 @@
         "include_creature": false,
         "include_style": true,
         "seed": 2026,
-        "control_after_generate": "fixed",
         "theme_search_filter": ""
       },
       "color": "#232",
@@ -403,8 +399,7 @@
         "mode": "populate",
         "select_to_add_lora": "[Select a LoRA to Insert]",
         "select_to_add_wildcard": "[Select a Wildcard to Insert or Resolve]",
-        "seed": 0,
-        "control_after_generate": "fixed"
+        "seed": 0
       },
       "color": "#232",
       "bgcolor": "#353"
@@ -483,11 +478,10 @@
       ],
       "widgets_values_named": {
         "wildcard_or_populated_text": "",
-        "model": "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",
-        "mmproj": "mmproj-Qwen2.5-VL-F16.gguf",
+        "model": "[No model GGUF found]",
+        "mmproj": "[No mmproj GGUF found]",
         "harmonization_style": "Krea 2 Turbo / Flux Natural Prose (Strict Character Lock)",
         "seed": 0,
-        "control_after_generate": "fixed",
         "free_vram_after": true,
         "custom_instruction": "",
         "max_tokens": 512,
@@ -565,8 +559,8 @@
         "off"
       ],
       "widgets_values_named": {
-        "model": "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",
-        "mmproj": "mmproj-Qwen2.5-VL-F16.gguf",
+        "model": "[No model GGUF found]",
+        "mmproj": "[No mmproj GGUF found]",
         "context_size": 8192,
         "gpu_layers": -1,
         "threads": 14,
@@ -574,8 +568,22 @@
         "mmproj_on_gpu": true,
         "model_path_override": "",
         "mmproj_path_override": "",
+        "kv_cache_type": "f16",
+        "n_batch": 512,
+        "enable_prefix_cache": true,
+        "prefix_cache_mb": 256,
+        "backend": "auto",
+        "llama_server_path": "",
+        "auto_download_llama_server": true,
+        "image_min_tokens": -1,
         "verbose_cli": false,
-        "request_timeout": 300.0
+        "request_timeout": 300.0,
+        "extra_shards": "",
+        "n_cpu_moe": 0,
+        "override_tensors": "",
+        "speculative_mtp": false,
+        "draft_model": "",
+        "speculative_dflash": "off"
       },
       "color": "#223",
       "bgcolor": "#335"
@@ -956,8 +964,8 @@
         false
       ],
       "widgets_values_named": {
-        "model": "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",
-        "mmproj": "mmproj-Qwen2.5-VL-F16.gguf",
+        "model": "[No model GGUF found]",
+        "mmproj": "[No mmproj GGUF found]",
         "system_prompt": "You are an expert image prompt writer. Describe the image accurately as a detailed generation prompt. Output only the prompt.",
         "prompt": "Turn this image into a detailed image-generation prompt.",
         "free_vram_after": true,
@@ -971,7 +979,6 @@
         "top_p": 0.9,
         "top_k": 40,
         "seed": -1,
-        "control_after_generate": "fixed",
         "context_size": 8192,
         "gpu_layers": -1,
         "threads": 14,
@@ -986,7 +993,12 @@
         "repeat_penalty": -1.0,
         "presence_penalty": -1.0,
         "verbose_cli": false,
-        "json_schema": ""
+        "json_schema": "",
+        "reasoning_effort": "auto",
+        "extra_shards": "",
+        "n_cpu_moe": 0,
+        "override_tensors": "",
+        "speculative_mtp": false
       },
       "color": "#223",
       "bgcolor": "#335"
@@ -1116,8 +1128,8 @@
         true
       ],
       "widgets_values_named": {
-        "detector_model": "WeVisOne-VL-4B-Q4_K_M.gguf",
-        "detector_mmproj": "mmproj-WeVisOne-VL-F16.gguf",
+        "detector_model": "[No model GGUF found]",
+        "detector_mmproj": "[No mmproj GGUF found]",
         "subject_1_target": "female character",
         "subject_1_detail_prompt": "ultra-detailed female character, sharp eyes and facial features, 8k",
         "subject_2_target": "male character",
@@ -1133,7 +1145,6 @@
         "sampler_name": "euler",
         "scheduler": "simple",
         "seed": 0,
-        "control_after_generate": "fixed",
         "feather_mask": 16,
         "free_vram_after": true,
         "detector_model_override": "",
@@ -1259,8 +1270,8 @@
         true
       ],
       "widgets_values_named": {
-        "detector_model": "WeVisOne-VL-4B-Q4_K_M.gguf",
-        "detector_mmproj": "mmproj-WeVisOne-VL-F16.gguf",
+        "detector_model": "[No model GGUF found]",
+        "detector_mmproj": "[No mmproj GGUF found]",
         "detection_prompt": "eyes",
         "detail_positive_prompt": "ultra-detailed sharp eyes, realistic iris reflections, crystal clear, 8k",
         "detail_negative_prompt": "blurry, noisy, distorted, low quality, artifacts",
@@ -1272,7 +1283,6 @@
         "sampler_name": "euler",
         "scheduler": "simple",
         "seed": 0,
-        "control_after_generate": "fixed",
         "max_detections": 2,
         "feather_mask": 16,
         "free_vram_after": true,
@@ -1403,8 +1413,8 @@
         true
       ],
       "widgets_values_named": {
-        "detector_model": "WeVisOne-VL-4B-Q4_K_M.gguf",
-        "detector_mmproj": "mmproj-WeVisOne-VL-F16.gguf",
+        "detector_model": "[No model GGUF found]",
+        "detector_mmproj": "[No mmproj GGUF found]",
         "detection_prompt": "hands",
         "prompt_instruction": "Describe this cropped region in rich visual detail for high-resolution image refinement. Focus on texture, lighting, and anatomy. Output only the positive prompt.",
         "base_positive_suffix": "ultra-detailed, sharp focus, high resolution, 8k",
@@ -1417,7 +1427,6 @@
         "sampler_name": "euler",
         "scheduler": "simple",
         "seed": 0,
-        "control_after_generate": "fixed",
         "max_detections": 2,
         "feather_mask": 16,
         "free_vram_after": true,
@@ -1504,8 +1513,8 @@
         4096
       ],
       "widgets_values_named": {
-        "detector_model": "WeVisOne-VL-4B-Q4_K_M.gguf",
-        "detector_mmproj": "mmproj-WeVisOne-VL-F16.gguf",
+        "detector_model": "[No model GGUF found]",
+        "detector_mmproj": "[No mmproj GGUF found]",
         "detection_prompt": "face",
         "crop_factor": 1.5,
         "max_detections": 4,
@@ -1610,8 +1619,8 @@
         "single_session_per_image"
       ],
       "widgets_values_named": {
-        "model": "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",
-        "mmproj": "mmproj-Qwen2.5-VL-F16.gguf",
+        "model": "[No model GGUF found]",
+        "mmproj": "[No mmproj GGUF found]",
         "inspection_focus": "all_defects",
         "crop_factor": 1.5,
         "max_detections": 4,
@@ -1622,7 +1631,9 @@
         "model_path_override": "",
         "mmproj_path_override": "",
         "gpu_layers": -1,
-        "context_size": 4096
+        "context_size": 4096,
+        "score_threshold": 7.0,
+        "batch_mode": "single_session_per_image"
       },
       "color": "#223",
       "bgcolor": "#335"
@@ -1702,8 +1713,8 @@
         4096
       ],
       "widgets_values_named": {
-        "model": "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",
-        "mmproj": "mmproj-Qwen2.5-VL-F16.gguf",
+        "model": "[No model GGUF found]",
+        "mmproj": "[No mmproj GGUF found]",
         "edit_instruction": "Enhance and reconstruct the masked region seamlessly matching the scene's lighting, camera angle, and artistic style.",
         "crop_factor": 1.5,
         "free_vram_after": true,
@@ -1953,16 +1964,16 @@
         "sampler_name": "euler",
         "scheduler": "simple",
         "seed": 0,
-        "control_after_generate": "fixed",
         "free_vram_after": true,
-        "vlm_model": "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",
-        "vlm_mmproj": "mmproj-Qwen2.5-VL-F16.gguf",
+        "vlm_model": "[No model GGUF found]",
+        "vlm_mmproj": "[No mmproj GGUF found]",
         "vlm_model_override": "",
         "vlm_mmproj_override": "",
         "gpu_layers": -1,
         "context_size": 4096,
         "use_latent_mask": true,
-        "alpha_aware": true
+        "alpha_aware": true,
+        "only_frame_indices": ""
       },
       "color": "#233",
       "bgcolor": "#355"
@@ -2058,7 +2069,6 @@
         "wildcard_template": "",
         "populated_text": "",
         "seed": 0,
-        "control_after_generate": "fixed",
         "save_json_sidecar": true,
         "build_comparison_grid": true,
         "detailer_or_vlm_notes": "",

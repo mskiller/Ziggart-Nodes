@@ -85,7 +85,8 @@ app.registerExtension({
 
             let applySeq = 0;
 
-            const applySelectedTemplate = async () => {
+            const applySelectedTemplate = async (options = {}) => {
+                const { preserveReasoningEffort = false } = options;
                 const seq = ++applySeq;
                 try {
                     const catalog = await fetchTemplateCatalog();
@@ -127,9 +128,11 @@ app.registerExtension({
                         }
                     }
 
-                    const effortWidget = getW("reasoning_effort");
-                    if (effortWidget) {
-                        setWidgetValue(effortWidget, modePrompts.default_reasoning_effort || "auto");
+                    if (!preserveReasoningEffort) {
+                        const effortWidget = getW("reasoning_effort");
+                        if (effortWidget) {
+                            setWidgetValue(effortWidget, modePrompts.default_reasoning_effort || "auto");
+                        }
                     }
 
                     app.graph?.setDirtyCanvas?.(true, true);
@@ -145,7 +148,9 @@ app.registerExtension({
                 w.callback = function () {
                     const cbRes = origCb ? origCb.apply(this, arguments) : undefined;
                     if (!node._ziggartConfiguring) {
-                        applySelectedTemplate();
+                        applySelectedTemplate({
+                            preserveReasoningEffort: triggerName === "detail_level",
+                        });
                     }
                     return cbRes;
                 };

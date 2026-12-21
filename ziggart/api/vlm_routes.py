@@ -267,15 +267,28 @@ async def vlm_chat_completions_handler(request: Any) -> Any:
         seed = int(_opt_int(data, "seed", -1))  # type: ignore[arg-type]
         stream = _opt_bool(data, "stream", False)
         enable_thinking = _opt_bool(data, "enable_thinking", False)
+        valid_efforts = tuple(
+            getattr(
+                embedded_mod,
+                "VALID_REASONING_EFFORTS",
+                ("auto", "max", "xhigh", "high", "medium", "low", "off"),
+            )
+        )
         raw_effort = data.get("reasoning_effort")
         if raw_effort is not None and not isinstance(raw_effort, str):
             raise ValueError("reasoning_effort must be a string.")
         reasoning_effort = (raw_effort or "auto").strip().lower() or "auto"
+        if reasoning_effort not in valid_efforts:
+            raise ValueError(
+                f"Invalid reasoning_effort {raw_effort!r}. Expected one of {valid_efforts}."
+            )
         keep_alive_seconds = max(0.0, float(_opt_float(data, "keep_alive_seconds", 300.0)))  # type: ignore[arg-type]
         unload_comfy_models = _opt_bool(data, "unload_comfy_models", True)
     except (ValueError, TypeError) as exc:
         return web.json_response({"ok": False, "error": str(exc)}, status=400)
 
+    if reasoning_effort == "off":
+        enable_thinking = False
     if response_format is not None:
         enable_thinking = False
         if reasoning_effort != "auto":

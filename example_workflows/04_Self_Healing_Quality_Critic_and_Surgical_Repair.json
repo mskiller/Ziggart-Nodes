@@ -198,8 +198,8 @@
         "off"
       ],
       "widgets_values_named": {
-        "model": "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",
-        "mmproj": "mmproj-Qwen2.5-VL-F16.gguf",
+        "model": "[No model GGUF found]",
+        "mmproj": "[No mmproj GGUF found]",
         "context_size": 8192,
         "gpu_layers": -1,
         "threads": 14,
@@ -207,8 +207,22 @@
         "mmproj_on_gpu": true,
         "model_path_override": "",
         "mmproj_path_override": "",
+        "kv_cache_type": "f16",
+        "n_batch": 512,
+        "enable_prefix_cache": true,
+        "prefix_cache_mb": 256,
+        "backend": "auto",
+        "llama_server_path": "",
+        "auto_download_llama_server": true,
+        "image_min_tokens": -1,
         "verbose_cli": false,
-        "request_timeout": 300.0
+        "request_timeout": 300.0,
+        "extra_shards": "",
+        "n_cpu_moe": 0,
+        "override_tensors": "",
+        "speculative_mtp": false,
+        "draft_model": "",
+        "speculative_dflash": "off"
       },
       "color": "#223",
       "bgcolor": "#335"
@@ -310,8 +324,8 @@
         "single_session_per_image"
       ],
       "widgets_values_named": {
-        "model": "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",
-        "mmproj": "mmproj-Qwen2.5-VL-F16.gguf",
+        "model": "[No model GGUF found]",
+        "mmproj": "[No mmproj GGUF found]",
         "inspection_focus": "hands_and_limbs",
         "crop_factor": 1.5,
         "max_detections": 4,
@@ -322,7 +336,9 @@
         "model_path_override": "",
         "mmproj_path_override": "",
         "gpu_layers": -1,
-        "context_size": 4096
+        "context_size": 4096,
+        "score_threshold": 7.0,
+        "batch_mode": "single_session_per_image"
       },
       "color": "#223",
       "bgcolor": "#335"
@@ -876,7 +892,6 @@
         "wildcard_template": "",
         "populated_text": "",
         "seed": 0,
-        "control_after_generate": "fixed",
         "save_json_sidecar": true,
         "build_comparison_grid": true,
         "detailer_or_vlm_notes": "",
@@ -1006,8 +1021,8 @@
         true
       ],
       "widgets_values_named": {
-        "detector_model": "WeVisOne-VL-4B-Q4_K_M.gguf",
-        "detector_mmproj": "mmproj-WeVisOne-VL-F16.gguf",
+        "detector_model": "[No model GGUF found]",
+        "detector_mmproj": "[No mmproj GGUF found]",
         "detection_prompt": "hands",
         "detail_positive_prompt": "ultra-detailed sharp eyes, realistic iris reflections, crystal clear, 8k",
         "detail_negative_prompt": "blurry, noisy, distorted, low quality, artifacts",
@@ -1019,7 +1034,6 @@
         "sampler_name": "euler",
         "scheduler": "simple",
         "seed": 555,
-        "control_after_generate": "fixed",
         "max_detections": 4,
         "feather_mask": 16,
         "free_vram_after": true,

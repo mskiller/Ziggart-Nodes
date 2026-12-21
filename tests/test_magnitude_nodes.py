@@ -380,3 +380,68 @@ def test_extract_thinking_supports_mistral_think_blocks_and_extended_efforts():
     efforts = mn.ZiggartMagnitudeChatVision.INPUT_TYPES()["optional"]["reasoning_effort"][0]
     for level in ("auto", "max", "xhigh", "high", "medium", "low", "off"):
         assert level in efforts
+
+
+def test_extract_thinking_supports_muse_glimmer_atem_channels():
+    import magnitude_nodes as mn
+
+    raw = (
+        "<|start|>assistant to=self<|message|>Audit subject, materials, light.<|eom|>"
+        "<|start|>assistant to=user<|message|>Sunlit linen dress on stone steps.<|eot|>"
+    )
+    resp, think = mn.extract_thinking_and_response(raw)
+    assert resp == "Sunlit linen dress on stone steps."
+    assert "Audit subject, materials, light." in think
+
+    raw_tag = "<atem:call to=self>private draft</atem:call>Clean final output."
+    resp2, think2 = mn.extract_thinking_and_response(raw_tag)
+    assert resp2 == "Clean final output."
+    assert think2 == "private draft"
+
+
+def test_magnitude_chat_vision_bundle_default_user_prompt_top_k_and_effort_off(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import embedded_model as em
+    import magnitude_nodes as mn
+
+    node = mn.ZiggartMagnitudeChatVision()
+    cfg = em.ModelConfig(backend="magnitude", api_model="qwen4-35b-a3b", context_size=8192)
+    seen: list[dict] = []
+
+    monkeypatch.setattr(em.MODEL_MANAGER, "load", lambda *_a, **_kw: None)
+    monkeypatch.setattr(em.MODEL_MANAGER, "unload", lambda *_a, **_kw: None)
+
+    def fake_chat(messages, **kw):
+        seen.append({"messages": messages, "kwargs": kw})
+        return "ok"
+
+    monkeypatch.setattr(em.MODEL_MANAGER, "chat", fake_chat)
+
+    # Without prompt_bundle: top_k defaults to -1 and reasoning_effort='off' forces enable_thinking=False
+    node.run(
+        vlm_config=cfg,
+        user_prompt="Hello",
+        thinking_mode="thinking",
+        reasoning_effort="off",
+        unload_after_run=False,
+    )
+    assert seen[-1]["kwargs"]["top_k"] == -1
+    assert seen[-1]["kwargs"]["enable_thinking"] is False
+    assert seen[-1]["kwargs"]["reasoning_effort"] == "off"
+
+    # With prompt_bundle and default placeholder user_prompt: bundle user_prompt is applied
+    bundle = {
+        "system_prompt": "Bundle sys",
+        "user_prompt": "Bundle Krea2 user prompt",
+        "enable_thinking": True,
+        "reasoning_effort": "high",
+    }
+    node.run(
+        vlm_config=cfg,
+        user_prompt=mn._DEFAULT_USER_PROMPT,
+        prompt_bundle=bundle,
+        unload_after_run=False,
+    )
+    assert seen[-1]["messages"][0]["content"] == "Bundle sys"
+    assert seen[-1]["messages"][1]["content"] == "Bundle Krea2 user prompt"

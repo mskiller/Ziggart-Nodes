@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 import asyncio
 import glob
 import json
@@ -38,23 +39,42 @@ except Exception:
     PromptServer = None
     web = None
 
-from .detailer_nodes import _safe_interpolate_nhwc
-from .embedded_model import (
-    MODEL_MANAGER,
-    EmbeddedLlamaError,
-    ModelConfig,
-    find_llama_server_binary,
-)
-from .nodes import (
-    NO_MMPROJ,
-    NO_MMPROJ_TEXT_ONLY,
-    NO_MODEL,
-    _gguf_files,
-    _is_remote_http_request,
-    _normalize_and_validate_split_gguf,
-    _resolve_gguf,
-    image_to_data_uri,
-)
+if __package__:
+    from .detailer_nodes import _safe_interpolate_nhwc
+    from .embedded_model import (
+        MODEL_MANAGER,
+        EmbeddedLlamaError,
+        ModelConfig,
+        find_llama_server_binary,
+    )
+    from .nodes import (
+        NO_MMPROJ,
+        NO_MMPROJ_TEXT_ONLY,
+        NO_MODEL,
+        _gguf_files,
+        _is_remote_http_request,
+        _normalize_and_validate_split_gguf,
+        _resolve_gguf,
+        image_to_data_uri,
+    )
+else:
+    from detailer_nodes import _safe_interpolate_nhwc
+    from embedded_model import (
+        MODEL_MANAGER,
+        EmbeddedLlamaError,
+        ModelConfig,
+        find_llama_server_binary,
+    )
+    from nodes import (
+        NO_MMPROJ,
+        NO_MMPROJ_TEXT_ONLY,
+        NO_MODEL,
+        _gguf_files,
+        _is_remote_http_request,
+        _normalize_and_validate_split_gguf,
+        _resolve_gguf,
+        image_to_data_uri,
+    )
 
 try:
     from .ziggart.core.http_auth import require_local_or_token
@@ -1245,8 +1265,9 @@ class ZiggartWildcardIndex:
 
 
 WILDCARD_INDEX = ZiggartWildcardIndex()
+_MAX_WILDCARD_INDEX_CACHE_SIZE = 8
 _WILDCARD_INDEX_CACHE_LOCK = threading.RLock()
-_WILDCARD_INDEX_CACHE: dict[str, ZiggartWildcardIndex] = {"": WILDCARD_INDEX}
+_WILDCARD_INDEX_CACHE: OrderedDict[str, ZiggartWildcardIndex] = OrderedDict({"": WILDCARD_INDEX})
 
 
 def _normalize_extra_dir_key(extra_dir: str = "") -> str:
@@ -1264,16 +1285,26 @@ def _get_wildcard_index(extra_dir: str = "") -> ZiggartWildcardIndex:
     """
     Returns a cached ZiggartWildcardIndex for `extra_dir`.
     Empty `extra_dir` always returns the global `WILDCARD_INDEX` singleton for backwards compatibility,
-    while custom directories receive isolated cached instances so concurrent runs do not clobber `WILDCARD_INDEX`.
+    while custom directories receive isolated LRU-cached instances (bounded to
+    `_MAX_WILDCARD_INDEX_CACHE_SIZE` custom entries) so concurrent runs do not clobber `WILDCARD_INDEX`
+    or grow memory unboundedly.
     """
     key = _normalize_extra_dir_key(extra_dir)
     if not key:
         return WILDCARD_INDEX
     with _WILDCARD_INDEX_CACHE_LOCK:
         idx = _WILDCARD_INDEX_CACHE.get(key)
-        if idx is None:
-            idx = ZiggartWildcardIndex()
-            _WILDCARD_INDEX_CACHE[key] = idx
+        if idx is not None:
+            _WILDCARD_INDEX_CACHE.move_to_end(key)
+            return idx
+        idx = ZiggartWildcardIndex()
+        _WILDCARD_INDEX_CACHE[key] = idx
+        _WILDCARD_INDEX_CACHE.move_to_end(key)
+        while sum(1 for k in _WILDCARD_INDEX_CACHE if k != "") > _MAX_WILDCARD_INDEX_CACHE_SIZE:
+            for oldest_key in list(_WILDCARD_INDEX_CACHE.keys()):
+                if oldest_key != "":
+                    _WILDCARD_INDEX_CACHE.pop(oldest_key, None)
+                    break
         return idx
 
 

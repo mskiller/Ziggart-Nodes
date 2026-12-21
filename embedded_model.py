@@ -348,13 +348,15 @@ def validate_override_tensors(raw: str) -> list[str]:
     return entries
 
 
-def _detect_reasoning_family(arch: str = "", model_id: str = "") -> str:
+def _detect_reasoning_family(arch: str = "", model_id: str = "", extra_hint: str = "") -> str:
     """Detect model families with custom reasoning_effort / thinking semantics."""
-    hay = f"{arch or ''} {model_id or ''}".strip().lower()
+    hay = f"{arch or ''} {model_id or ''} {extra_hint or ''}".strip().lower()
     if any(tok in hay for tok in ("nemochonk", "mistral5", "mistral-5", "mistral_5")):
         return "nemochonk"
     if any(tok in hay for tok in ("muse-glimmer", "muse_glimmer", "museglimmer")):
         return "muse_glimmer"
+    if any(tok in hay for tok in ("qwen4", "qwen-4", "qwen_4")):
+        return "qwen4"
     return ""
 
 
@@ -367,6 +369,7 @@ def _resolve_model_reasoning_payload(
     Return `(chat_template_kwargs, top_level_reasoning_effort)` tailored for `family`.
     - `nemochonk`: reasoning-only (`low` / `high` / `max`); never emits `enable_thinking: False` or `off`.
     - `muse_glimmer`: accepts `low` / `medium` / `high` / `xhigh`.
+    - `qwen4`: accepts `xhigh` / `high` / `low` / `off` (maps `max` -> `xhigh`, `medium` -> `high`).
     - default (`""`): preserves exact `_build_chat_template_kwargs()` behavior with no top-level override.
     """
     effort = (reasoning_effort or "auto").strip().lower()
@@ -396,6 +399,15 @@ def _resolve_model_reasoning_payload(
         else:  # auto
             mapped = "high" if enable_thinking else "low"
         return {"reasoning_effort": mapped}, mapped
+
+    if family == "qwen4":
+        if effort == "max":
+            mapped = "xhigh"
+        elif effort == "medium":
+            mapped = "high"
+        else:
+            mapped = effort
+        return _build_chat_template_kwargs(enable_thinking, mapped), ""
 
     return _build_chat_template_kwargs(enable_thinking, effort), ""
 
@@ -508,10 +520,32 @@ _THOUGHT_TAG_UNCLOSED_RE = re.compile(
 _MISTRAL_THINK_BLOCK_RE = re.compile(r"\[THINK\][\s\S]*?\[/THINK\]", re.IGNORECASE)
 _MISTRAL_UNCLOSED_CLOSE_RE = re.compile(r"^[\s\S]*?\[/THINK\]", re.IGNORECASE)
 _MISTRAL_UNCLOSED_OPEN_RE = re.compile(r"\[THINK\][\s\S]*$", re.IGNORECASE)
+_MUSE_SELF_CHANNEL_BLOCK_RE = re.compile(
+    r"<\|start\|>\s*assistant\s+to\s*=\s*self\s*<\|message\|>[\s\S]*?(?:<\|eom\|>|<\|eot\|>|<\|end\|>|(?=<\|start\|>))",
+    re.IGNORECASE,
+)
+_MUSE_SELF_CHANNEL_UNCLOSED_RE = re.compile(
+    r"<\|start\|>\s*assistant\s+to\s*=\s*self\s*<\|message\|>[\s\S]*$",
+    re.IGNORECASE,
+)
+_MUSE_CHANNEL_MARKER_RE = re.compile(
+    r"<\|start\|>\s*assistant(?:\s+to\s*=\s*[\w.:-]+)?\s*<\|message\|>|<\|(?:eom|eot|end|start|message)\|>",
+    re.IGNORECASE,
+)
+_ATEM_FUNC_CALLS_BLOCK_RE = re.compile(
+    r"<atem:function_calls\b[^>]*>[\s\S]*?</atem:function_calls>",
+    re.IGNORECASE,
+)
+_ATEM_SELF_BLOCK_RE = re.compile(
+    r"<(atem:[a-z0-9_-]+)\b[^>]*\bto\s*=\s*['\"]?self['\"]?[^>]*>[\s\S]*?</\1>",
+    re.IGNORECASE,
+)
 _ATEM_TAG_RE = re.compile(r"</?atem:[^>]+>", re.IGNORECASE)
 
 _ALL_THINK_MARKERS_RE = re.compile(
-    r"</?think>|\[/?THINK\]|<\|?thought\|?>|</\|?thought\|?>|<\|channel\|?>\s*thought\b|<\|?channel\|?>|</?answer>|</?atem:[^>]+>",
+    r"</?think>|\[/?THINK\]|<\|?thought\|?>|</\|?thought\|?>|<\|channel\|?>\s*thought\b|<\|?channel\|?>|</?answer>"
+    r"|<\|start\|>\s*assistant(?:\s+to\s*=\s*[\w.:-]+)?\s*<\|message\|>|<\|(?:eom|eot|end|start|message)\|>"
+    r"|</?atem:[^>]+>",
     re.IGNORECASE,
 )
 
@@ -521,7 +555,8 @@ _ANSWER_TAG_RE = re.compile(r"</?answer>", re.IGNORECASE)
 
 def strip_thinking_tags(text: str) -> str:
     """
-    Removes <think>...</think>, Gemma 4 <|channel>thought...<channel|>, and
+    Removes <think>...</think>, Mistral [THINK]...[/THINK], Gemma 4 <|channel>thought...<channel|>,
+    Muse-Glimmer ATEM to=self channels & <atem:function_calls>...</atem:function_calls>, and
     <thought>...</thought> reasoning blocks emitted by thinking VLMs, unwraps
     <answer>...</answer> tags (e.g. GLM-4.1V-9B-Thinking), handles truncated
     unclosed blocks, and preserves fallback content if the entire response was
@@ -545,6 +580,11 @@ def strip_thinking_tags(text: str) -> str:
         and "</answer>" not in low
         and "<atem:" not in low
         and "</atem:" not in low
+        and "<|start|>" not in low
+        and "<|message|>" not in low
+        and "<|eom|>" not in low
+        and "<|eot|>" not in low
+        and "<|end|>" not in low
     ):
         return text.strip()
 
@@ -553,6 +593,9 @@ def strip_thinking_tags(text: str) -> str:
     cleaned = _MISTRAL_THINK_BLOCK_RE.sub("", cleaned)
     cleaned = _GEMMA_CHANNEL_BLOCK_RE.sub("", cleaned)
     cleaned = _THOUGHT_TAG_BLOCK_RE.sub("", cleaned)
+    cleaned = _MUSE_SELF_CHANNEL_BLOCK_RE.sub("", cleaned)
+    cleaned = _ATEM_FUNC_CALLS_BLOCK_RE.sub("", cleaned)
+    cleaned = _ATEM_SELF_BLOCK_RE.sub("", cleaned)
 
     if "</think>" in cleaned.lower():
         cleaned = _UNCLOSED_THINK_CLOSE_RE.sub("", cleaned)
@@ -573,7 +616,11 @@ def strip_thinking_tags(text: str) -> str:
     if "<thought>" in cleaned.lower() or "<|thought|>" in cleaned.lower():
         before_open = _THOUGHT_TAG_UNCLOSED_RE.sub("", cleaned).strip()
         cleaned = before_open if before_open else ""
+    if "<|start|>" in cleaned.lower():
+        before_open = _MUSE_SELF_CHANNEL_UNCLOSED_RE.sub("", cleaned).strip()
+        cleaned = before_open if before_open else ""
 
+    cleaned = _MUSE_CHANNEL_MARKER_RE.sub("", cleaned)
     cleaned = _ATEM_TAG_RE.sub("", cleaned)
     cleaned = _ANSWER_TAG_RE.sub("", cleaned).strip()
     if cleaned:
@@ -1029,14 +1076,17 @@ def _select_official_llama_assets(assets: list[dict[str, Any]]) -> list[dict[str
 def download_official_llama_server(
     dest_dir: str = DEFAULT_LLAMA_SERVER_DIR,
     release_tag: str = "latest",
+    *,
+    force_update: bool = False,
 ) -> str:
     """
     Downloads the official ggml-org/llama.cpp Windows CUDA binary bundle (including `llama-server.exe`
     and `cudart` DLLs) into gitignored `bin/llama.cpp/` and returns the executable path.
     """
-    existing = find_llama_server_binary(dest_dir)
-    if existing:
-        return existing
+    if not force_update:
+        existing = find_llama_server_binary(dest_dir)
+        if existing:
+            return existing
 
     clean_tag = urllib.parse.quote(str(release_tag).strip(), safe="")
     api_url = (
@@ -1690,9 +1740,16 @@ class EmbeddedModelManager:
 
         draft_model_path = str(getattr(config, "draft_model_path", "") or "").strip()
         spec_dflash = str(getattr(config, "speculative_dflash", "off") or "off").strip().lower()
-        if spec_dflash not in ("", "off", "none") and bool(getattr(config, "speculative_mtp", False)):
+        if spec_dflash not in ("", "off", "none", "draft-dflash", "draft-dflash2"):
             raise EmbeddedLlamaError(
-                "speculative_mtp and speculative_dflash are mutually exclusive. Enable only one speculative decoding mode."
+                f"Invalid speculative_dflash mode: {spec_dflash!r}. Expected 'off', 'draft-dflash', or 'draft-dflash2'."
+            )
+        if bool(getattr(config, "speculative_mtp", False)) and (
+            spec_dflash not in ("", "off", "none") or bool(draft_model_path)
+        ):
+            raise EmbeddedLlamaError(
+                "speculative_mtp cannot be combined with draft_model_path or speculative_dflash. "
+                "Enable only one speculative decoding mode."
             )
         if spec_dflash not in ("", "off", "none") and not draft_model_path:
             raise EmbeddedLlamaError(
@@ -1764,6 +1821,7 @@ class EmbeddedModelManager:
             if exit_code is not None:
                 time.sleep(0.05)
                 tail = self._read_stderr_tail(12)
+                tail_low = tail.lower()
                 self._stop_server_process()
                 legacy_hint = ""
                 if arch == "inkling2" and ("check_tensor_dims" in tail or "not found" in tail):
@@ -1771,6 +1829,17 @@ class EmbeddedModelManager:
                         "\nHint: This file uses the early pre-mainline 'inkling2' schema (logical block_count=48 "
                         "and legacy tensor names) instead of mainline 'inkling2_loop' (physical block_count=24). "
                         "Download an updated GGUF from unsloth/Inkling-2-Mini-GGUF (arch='inkling2_loop') and matching mmproj."
+                    )
+                elif "unknown model architecture" in tail_low and arch in ("nemochonk", "mistral5"):
+                    legacy_hint = (
+                        "\nHint: NemoChonk-Nano ('nemochonk' architecture) requires llama.cpp build b13465+ (PR #35028). "
+                        "Delete/replace Ziggart-Nodes/bin/llama.cpp/ and re-run with auto_download_llama_server=True "
+                        "or point llama_server_path to a newer llama-server binary."
+                    )
+                elif "unknown model architecture" in tail_low and arch in ("muse-glimmer", "muse_glimmer"):
+                    legacy_hint = (
+                        "\nHint: Muse-Glimmer ('muse-glimmer' architecture) requires a recent llama.cpp release "
+                        "with muse-glimmer / draft-dflash2 support. Update Ziggart-Nodes/bin/llama.cpp/ or set llama_server_path."
                     )
                 raise EmbeddedLlamaError(
                     f"Managed llama-server exited during startup (code {exit_code}) "
@@ -1951,7 +2020,16 @@ class EmbeddedModelManager:
                     )
                     self._start_llama_server(config, arch)
                     return
+                elif backend == "auto":
+                    self._vlm_log(
+                        "Warning: llama-server options (n_cpu_moe, override_tensors, speculative_mtp, draft_model_path, "
+                        "speculative_dflash) require llama-server, which was not found (auto_download_llama_server=False); "
+                        "they will be ignored by 'in_process_gguf'.",
+                        force=True,
+                    )
 
+            attempted_server = False
+            last_server_error: Exception | None = None
             has_mmproj = bool((config.mmproj_path or "").strip())
             if (
                 backend == "auto"
@@ -1964,10 +2042,12 @@ class EmbeddedModelManager:
                 self._vlm_log(
                     f"Architecture '{arch}' with backend='auto'; routing directly to managed llama-server..."
                 )
+                attempted_server = True
                 try:
                     self._start_llama_server(config, arch)
                     return
                 except Exception as srv_exc:
+                    last_server_error = srv_exc
                     self._stop_server_process()
                     self._vlm_log(
                         f"Managed llama-server start failed for arch='{arch}' ({srv_exc}); "
@@ -1976,6 +2056,7 @@ class EmbeddedModelManager:
 
             if (
                 backend == "auto"
+                and not attempted_server
                 and not has_mmproj
                 and arch in ("qwen35", "qwen3_5", "qwen35moe", "qwen3", "qwen3moe", "gemma4")
                 and (
@@ -1987,10 +2068,12 @@ class EmbeddedModelManager:
                     f"Text-only thinking model (arch='{arch}') with backend='auto'; "
                     "preferring managed llama-server so chat_template_kwargs/enable_thinking is honored..."
                 )
+                attempted_server = True
                 try:
                     self._start_llama_server(config, arch)
                     return
                 except Exception as srv_exc:
+                    last_server_error = srv_exc
                     self._stop_server_process()
                     self._vlm_log(
                         f"Managed llama-server start failed for text-only arch='{arch}' ({srv_exc}); "
@@ -2115,7 +2198,7 @@ class EmbeddedModelManager:
                 _close_handler_safely(handler)
                 empty_accelerator_cache()
 
-                if backend == "auto" and (
+                if backend == "auto" and not attempted_server and (
                     find_llama_server_binary(getattr(config, "llama_server_path", ""))
                     or getattr(config, "auto_download_llama_server", False)
                 ):
@@ -2130,6 +2213,11 @@ class EmbeddedModelManager:
                             f"Could not load GGUF (arch='{arch or 'unknown'}', llama-cpp-python {llama_cpp_ver}): "
                             f"{exc}\nFallback managed llama-server also failed: {srv_exc}"
                         ) from srv_exc
+                if backend == "auto" and attempted_server and last_server_error is not None:
+                    raise EmbeddedLlamaError(
+                        f"Managed llama-server failed for arch='{arch or 'unknown'}': {last_server_error}\n"
+                        f"In-process fallback (llama-cpp-python {llama_cpp_ver}) also failed: {exc}"
+                    ) from last_server_error
 
                 arch_hint = (
                     f" Detected GGUF architecture '{arch}' may not be supported by llama-cpp-python {llama_cpp_ver} — "
@@ -2171,19 +2259,30 @@ class EmbeddedModelManager:
         min_p: float | None = None,
         repeat_penalty: float | None = None,
         presence_penalty: float | None = None,
+        reasoning_effort: str = "auto",
     ) -> Any:
         if self._model is None:
             raise EmbeddedLlamaError("The embedded model is not loaded.")
 
+        model_hint = ""
+        if self._config is not None and getattr(self._config, "model_path", ""):
+            model_hint = os.path.basename(self._config.model_path)
+        reasoning_family = _detect_reasoning_family(self._arch, model_hint)
+        think_kwargs, _ = _resolve_model_reasoning_payload(
+            enable_thinking, reasoning_effort, reasoning_family
+        )
+
         if self._handler is not None:
-            if hasattr(self._handler, "enable_thinking"):
+            if hasattr(self._handler, "enable_thinking") and (
+                "enable_thinking" in think_kwargs or reasoning_family != "nemochonk"
+            ):
                 try:
-                    self._handler.enable_thinking = bool(enable_thinking)
+                    self._handler.enable_thinking = bool(think_kwargs.get("enable_thinking", enable_thinking))
                 except Exception:
                     pass
             extra_args = getattr(self._handler, "extra_template_arguments", None)
             if isinstance(extra_args, dict):
-                extra_args["enable_thinking"] = bool(enable_thinking)
+                extra_args.update(think_kwargs)
 
             call_kwargs: dict[str, Any] = {
                 "llama": self._model,
@@ -2191,11 +2290,13 @@ class EmbeddedModelManager:
                 "max_tokens": max_tokens,
                 "temperature": temperature,
                 "top_p": top_p,
-                "top_k": top_k,
                 "seed": None if seed < 0 else seed,
                 "stream": stream,
-                "enable_thinking": enable_thinking,
             }
+            if int(top_k) >= 0:
+                call_kwargs["top_k"] = int(top_k)
+            if "enable_thinking" in think_kwargs or reasoning_family != "nemochonk":
+                call_kwargs["enable_thinking"] = bool(think_kwargs.get("enable_thinking", enable_thinking))
             if response_format is not None:
                 call_kwargs["response_format"] = response_format
             target = self._handler
@@ -2207,23 +2308,26 @@ class EmbeddedModelManager:
                 )
             fallback_handler = getattr(self._model, "chat_handler", None)
             if fallback_handler is not None:
-                if hasattr(fallback_handler, "enable_thinking"):
+                if hasattr(fallback_handler, "enable_thinking") and (
+                    "enable_thinking" in think_kwargs or reasoning_family != "nemochonk"
+                ):
                     try:
-                        fallback_handler.enable_thinking = bool(enable_thinking)
+                        fallback_handler.enable_thinking = bool(think_kwargs.get("enable_thinking", enable_thinking))
                     except Exception:
                         pass
                 extra_args = getattr(fallback_handler, "extra_template_arguments", None)
                 if isinstance(extra_args, dict):
-                    extra_args["enable_thinking"] = bool(enable_thinking)
+                    extra_args.update(think_kwargs)
             call_kwargs = {
                 "messages": messages,
                 "max_tokens": max_tokens,
                 "temperature": temperature,
                 "top_p": top_p,
-                "top_k": top_k,
                 "seed": None if seed < 0 else seed,
                 "stream": stream,
             }
+            if int(top_k) >= 0:
+                call_kwargs["top_k"] = int(top_k)
             if response_format is not None:
                 call_kwargs["response_format"] = response_format
             target = self._model.create_chat_completion
@@ -2403,7 +2507,8 @@ class EmbeddedModelManager:
         if presence_penalty is not None and float(presence_penalty) >= 0.0:
             base_payload["presence_penalty"] = float(presence_penalty)
 
-        reasoning_family = _detect_reasoning_family(self._arch, model_id)
+        extra_hint = f"{getattr(cfg, 'api_model', '') or ''} {getattr(cfg, 'model_path', '') or ''}"
+        reasoning_family = _detect_reasoning_family(self._arch, model_id, extra_hint)
         think_kwargs, top_level_effort = _resolve_model_reasoning_payload(
             enable_thinking, reasoning_effort, reasoning_family
         )
@@ -2414,62 +2519,85 @@ class EmbeddedModelManager:
                 payload_variants.append(candidate)
 
         if is_managed_server:
-            extended_payload = dict(base_payload)
+            extended_no_effort = dict(base_payload)
             if int(top_k) >= 0:
-                extended_payload["top_k"] = int(top_k)
+                extended_no_effort["top_k"] = int(top_k)
             if min_p is not None and float(min_p) >= 0.0:
-                extended_payload["min_p"] = float(min_p)
+                extended_no_effort["min_p"] = float(min_p)
             if repeat_penalty is not None and float(repeat_penalty) >= 0.0:
-                extended_payload["repeat_penalty"] = float(repeat_penalty)
+                extended_no_effort["repeat_penalty"] = float(repeat_penalty)
+
+            extended_payload = dict(extended_no_effort)
             if top_level_effort:
                 extended_payload["reasoning_effort"] = top_level_effort
 
             with_think = dict(extended_payload)
             with_think["chat_template_kwargs"] = dict(think_kwargs)
-            _append_unique(with_think)
 
-            base_with_think = dict(base_payload)
-            base_with_think["chat_template_kwargs"] = dict(think_kwargs)
+            with_think_no_top_effort = dict(extended_no_effort)
+            with_think_no_top_effort["chat_template_kwargs"] = dict(think_kwargs)
+
+            base_with_think_no_top_effort = dict(base_payload)
+            base_with_think_no_top_effort["chat_template_kwargs"] = dict(think_kwargs)
+
+            base_with_think = dict(base_with_think_no_top_effort)
             if top_level_effort:
                 base_with_think["reasoning_effort"] = top_level_effort
 
-            if reasoning_family == "nemochonk":
-                # Preserve sampling guards (min_p=0.005 on NemoChonk) before dropping extended fields
+            _append_unique(with_think)
+            if reasoning_family in ("nemochonk", "muse_glimmer"):
+                # Preserve sampling guards (min_p=0.005 on NemoChonk, top_k=64 on Muse-Glimmer)
+                # across both chat_template_kwargs and top-level reasoning_effort fallbacks.
                 _append_unique(dict(extended_payload))
+                _append_unique(with_think_no_top_effort)
+                _append_unique(dict(extended_no_effort))
                 _append_unique(base_with_think)
+                _append_unique(base_with_think_no_top_effort)
             else:
                 _append_unique(base_with_think)
-                _append_unique(dict(extended_payload))
+                _append_unique(dict(extended_no_effort))
             _append_unique(dict(base_payload))
         else:
             # External OpenAI-compatible servers (vLLM, Ollama, LM Studio, external llama-server, cloud APIs):
             # 1. Full vLLM-friendly payload (chat_template_kwargs + top_k/min_p/repetition_penalty + stream usage)
-            # 2. (NemoChonk only) Extended fallback without chat_template_kwargs to preserve min_p=0.005
+            # 2. (NemoChonk / Muse-Glimmer) Fallbacks dropping chat_template_kwargs / top-level reasoning_effort
+            #    while preserving sampling guards (min_p=0.005 / top_k=64 / repetition_penalty)
             # 3. Mid fallback without extended sampling/stream_options (still honors chat_template_kwargs)
             # 4. Strict OpenAI base_payload fallback for APIs rejecting extra fields (400/422)
-            vllm_payload = dict(base_payload)
+            vllm_no_effort = dict(base_payload)
             if int(top_k) > 0:
-                vllm_payload["top_k"] = int(top_k)
+                vllm_no_effort["top_k"] = int(top_k)
             if min_p is not None and float(min_p) >= 0.0:
-                vllm_payload["min_p"] = float(min_p)
+                vllm_no_effort["min_p"] = float(min_p)
             if repeat_penalty is not None and float(repeat_penalty) >= 0.0:
-                vllm_payload["repetition_penalty"] = float(repeat_penalty)
+                vllm_no_effort["repetition_penalty"] = float(repeat_penalty)
+            if stream:
+                vllm_no_effort["stream_options"] = {"include_usage": True}
+
+            vllm_payload = dict(vllm_no_effort)
             if top_level_effort:
                 vllm_payload["reasoning_effort"] = top_level_effort
-            if stream:
-                vllm_payload["stream_options"] = {"include_usage": True}
 
             vllm_with_think = dict(vllm_payload)
             vllm_with_think["chat_template_kwargs"] = dict(think_kwargs)
             _append_unique(vllm_with_think)
-            if reasoning_family == "nemochonk":
-                _append_unique(dict(vllm_payload))
 
-            mid_payload = dict(base_payload)
-            mid_payload["chat_template_kwargs"] = dict(think_kwargs)
+            if reasoning_family in ("nemochonk", "muse_glimmer"):
+                vllm_with_think_no_top_effort = dict(vllm_no_effort)
+                vllm_with_think_no_top_effort["chat_template_kwargs"] = dict(think_kwargs)
+                _append_unique(dict(vllm_payload))
+                _append_unique(vllm_with_think_no_top_effort)
+                _append_unique(dict(vllm_no_effort))
+
+            mid_no_top_effort = dict(base_payload)
+            mid_no_top_effort["chat_template_kwargs"] = dict(think_kwargs)
+
+            mid_payload = dict(mid_no_top_effort)
             if top_level_effort:
                 mid_payload["reasoning_effort"] = top_level_effort
             _append_unique(mid_payload)
+            if top_level_effort:
+                _append_unique(mid_no_top_effort)
             _append_unique(dict(base_payload))
 
         rf_primary = _to_openai_response_format(response_format, fallback_only=False) if response_format is not None else None
@@ -2519,7 +2647,7 @@ class EmbeddedModelManager:
 
         def _execute_http_attempts() -> str:
             last_exc: Exception | None = None
-            for payload, rf_mode in attempts:
+            for attempt_idx, (payload, rf_mode) in enumerate(attempts):
                 req = urllib.request.Request(
                     endpoint,
                     data=json.dumps(payload).encode("utf-8"),
@@ -2638,7 +2766,7 @@ class EmbeddedModelManager:
                     last_exc = EmbeddedLlamaError(
                         f"OpenAI-compatible endpoint returned HTTP {http_exc.code}: {err_body or http_exc.reason}{cur_stderr}"
                     )
-                    if http_exc.code in (400, 422) and payload is not attempts[-1][0]:
+                    if http_exc.code in (400, 422) and attempt_idx < len(attempts) - 1:
                         err_low = err_body.lower()
                         if any(
                             marker in err_low
@@ -2653,7 +2781,7 @@ class EmbeddedModelManager:
                         ):
                             raise last_exc from http_exc
                         continue
-                    if http_exc.code == 500 and payload is not attempts[-1][0]:
+                    if http_exc.code == 500 and attempt_idx < len(attempts) - 1:
                         err_low = err_body.lower()
                         if any(
                             marker in err_low
@@ -2858,6 +2986,7 @@ class EmbeddedModelManager:
                             min_p=min_p,
                             repeat_penalty=repeat_penalty,
                             presence_penalty=presence_penalty,
+                            reasoning_effort=reasoning_effort,
                         )
                         choice0 = (result.get("choices") or [{}])[0] if isinstance(result, dict) else {}
                         msg_obj = choice0.get("message") or {}
@@ -3027,6 +3156,7 @@ class EmbeddedModelManager:
                                 min_p=min_p,
                                 repeat_penalty=repeat_penalty,
                                 presence_penalty=presence_penalty,
+                                reasoning_effort=reasoning_effort,
                             )
                         except TypeError:
                             stream_unsupported = True

@@ -188,8 +188,8 @@
         "off"
       ],
       "widgets_values_named": {
-        "model": "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",
-        "mmproj": "mmproj-Qwen2.5-VL-F16.gguf",
+        "model": "[No model GGUF found]",
+        "mmproj": "[No mmproj GGUF found]",
         "context_size": 8192,
         "gpu_layers": -1,
         "threads": 14,
@@ -197,8 +197,22 @@
         "mmproj_on_gpu": true,
         "model_path_override": "",
         "mmproj_path_override": "",
+        "kv_cache_type": "f16",
+        "n_batch": 512,
+        "enable_prefix_cache": true,
+        "prefix_cache_mb": 256,
+        "backend": "auto",
+        "llama_server_path": "",
+        "auto_download_llama_server": true,
+        "image_min_tokens": -1,
         "verbose_cli": false,
-        "request_timeout": 300.0
+        "request_timeout": 300.0,
+        "extra_shards": "",
+        "n_cpu_moe": 0,
+        "override_tensors": "",
+        "speculative_mtp": false,
+        "draft_model": "",
+        "speculative_dflash": "off"
       },
       "color": "#223",
       "bgcolor": "#335"
@@ -317,8 +331,8 @@
         false
       ],
       "widgets_values_named": {
-        "model": "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",
-        "mmproj": "mmproj-Qwen2.5-VL-F16.gguf",
+        "model": "[No model GGUF found]",
+        "mmproj": "[No mmproj GGUF found]",
         "system_prompt": "You are an expert image prompt writer. Describe the image accurately as a detailed generation prompt. Output only the prompt.",
         "prompt": "Turn this image into a rich, cinematic generation prompt for Krea 2 Turbo.",
         "free_vram_after": false,
@@ -332,7 +346,6 @@
         "top_p": 0.9,
         "top_k": 40,
         "seed": -1,
-        "control_after_generate": "fixed",
         "context_size": 8192,
         "gpu_layers": -1,
         "threads": 14,
@@ -347,7 +360,12 @@
         "repeat_penalty": -1.0,
         "presence_penalty": -1.0,
         "verbose_cli": false,
-        "json_schema": ""
+        "json_schema": "",
+        "reasoning_effort": "auto",
+        "extra_shards": "",
+        "n_cpu_moe": 0,
+        "override_tensors": "",
+        "speculative_mtp": false
       },
       "color": "#223",
       "bgcolor": "#335"
@@ -425,8 +443,8 @@
         4096
       ],
       "widgets_values_named": {
-        "detector_model": "WeVisOne-VL-4B-Q4_K_M.gguf",
-        "detector_mmproj": "mmproj-WeVisOne-VL-F16.gguf",
+        "detector_model": "[No model GGUF found]",
+        "detector_mmproj": "[No mmproj GGUF found]",
         "detection_prompt": "main character face or intricate costume detail",
         "crop_factor": 1.4,
         "max_detections": 1,
@@ -556,8 +574,8 @@
         false
       ],
       "widgets_values_named": {
-        "model": "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",
-        "mmproj": "mmproj-Qwen2.5-VL-F16.gguf",
+        "model": "[No model GGUF found]",
+        "mmproj": "[No mmproj GGUF found]",
         "system_prompt": "You are a master visual analyst and prompt engineer. Synthesize the main image, high-res detail crop, and reference style image.",
         "prompt": "Combine the subject identity and details from the main image with the lighting and color palette of the reference image.",
         "free_vram_after": false,
@@ -571,7 +589,6 @@
         "top_p": 0.9,
         "top_k": 40,
         "seed": -1,
-        "control_after_generate": "fixed",
         "context_size": 8192,
         "gpu_layers": -1,
         "threads": 14,
@@ -586,7 +603,12 @@
         "repeat_penalty": -1.0,
         "presence_penalty": -1.0,
         "verbose_cli": false,
-        "json_schema": ""
+        "json_schema": "",
+        "reasoning_effort": "auto",
+        "extra_shards": "",
+        "n_cpu_moe": 0,
+        "override_tensors": "",
+        "speculative_mtp": false
       },
       "color": "#223",
       "bgcolor": "#335"
@@ -660,11 +682,10 @@
       ],
       "widgets_values_named": {
         "wildcard_or_populated_text": "__female-full__, wearing __outfit-full__, __pose-full__, in __environnement-full__",
-        "model": "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",
-        "mmproj": "mmproj-Qwen2.5-VL-F16.gguf",
+        "model": "[No model GGUF found]",
+        "mmproj": "[No mmproj GGUF found]",
         "harmonization_style": "Cinematic Director Shot (Rich Lighting & Camera)",
         "seed": 4040,
-        "control_after_generate": "fixed",
         "free_vram_after": true,
         "custom_instruction": "Match the exact color grading, mood, and lighting direction of the connected reference_image.",
         "max_tokens": 512,
@@ -1077,7 +1098,6 @@
         "wildcard_template": "",
         "populated_text": "",
         "seed": 0,
-        "control_after_generate": "fixed",
         "save_json_sidecar": true,
         "build_comparison_grid": false,
         "detailer_or_vlm_notes": "",

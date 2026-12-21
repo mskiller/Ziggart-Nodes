@@ -114,7 +114,6 @@
         "include_creature": true,
         "include_style": true,
         "seed": 777,
-        "control_after_generate": "randomize",
         "theme_search_filter": ""
       },
       "color": "#232",
@@ -192,7 +191,6 @@
         "include_creature": false,
         "include_style": true,
         "seed": 888,
-        "control_after_generate": "randomize",
         "theme_search_filter": "albator"
       },
       "color": "#232",
@@ -256,8 +254,8 @@
         "off"
       ],
       "widgets_values_named": {
-        "model": "WeVisOne-VL-4B-Q4_K_M.gguf",
-        "mmproj": "mmproj-WeVisOne-VL-F16.gguf",
+        "model": "[No model GGUF found]",
+        "mmproj": "[No mmproj GGUF found]",
         "context_size": 8192,
         "gpu_layers": -1,
         "threads": 4,
@@ -265,8 +263,22 @@
         "mmproj_on_gpu": true,
         "model_path_override": "",
         "mmproj_path_override": "",
+        "kv_cache_type": "f16",
+        "n_batch": 512,
+        "enable_prefix_cache": true,
+        "prefix_cache_mb": 256,
+        "backend": "auto",
+        "llama_server_path": "",
+        "auto_download_llama_server": true,
+        "image_min_tokens": -1,
         "verbose_cli": false,
-        "request_timeout": 300.0
+        "request_timeout": 300.0,
+        "extra_shards": "",
+        "n_cpu_moe": 0,
+        "override_tensors": "",
+        "speculative_mtp": false,
+        "draft_model": "",
+        "speculative_dflash": "off"
       },
       "color": "#223",
       "bgcolor": "#335"
@@ -346,11 +358,10 @@
       ],
       "widgets_values_named": {
         "wildcard_or_populated_text": "",
-        "model": "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",
-        "mmproj": "mmproj-Qwen2.5-VL-F16.gguf",
+        "model": "[No model GGUF found]",
+        "mmproj": "[No mmproj GGUF found]",
         "harmonization_style": "Krea 2 Turbo / Flux Natural Prose (Strict Character Lock)",
         "seed": 777,
-        "control_after_generate": "fixed",
         "free_vram_after": true,
         "custom_instruction": "Preserve exact character names, hair/eye colors, and canonical outfits.",
         "max_tokens": 512,
@@ -815,8 +826,8 @@
         true
       ],
       "widgets_values_named": {
-        "detector_model": "WeVisOne-VL-4B-Q4_K_M.gguf",
-        "detector_mmproj": "mmproj-WeVisOne-VL-F16.gguf",
+        "detector_model": "[No model GGUF found]",
+        "detector_mmproj": "[No mmproj GGUF found]",
         "subject_1_target": "female character",
         "subject_1_detail_prompt": "",
         "subject_2_target": "male character",
@@ -832,7 +843,6 @@
         "sampler_name": "euler",
         "scheduler": "simple",
         "seed": 777,
-        "control_after_generate": "fixed",
         "feather_mask": 16,
         "free_vram_after": true,
         "detector_model_override": "",
@@ -998,7 +1008,6 @@
         "wildcard_template": "",
         "populated_text": "",
         "seed": 777,
-        "control_after_generate": "fixed",
         "save_json_sidecar": true,
         "build_comparison_grid": true,
         "detailer_or_vlm_notes": "",

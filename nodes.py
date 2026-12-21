@@ -1394,9 +1394,9 @@ class ZiggartGGUFVLMLoader:
             raise ValueError(
                 f"speculative_dflash='{eff_dflash}' requires draft_model to be set."
             )
-        if bool(speculative_mtp) and eff_dflash != "off":
+        if bool(speculative_mtp) and (eff_dflash != "off" or bool(resolved_draft)):
             raise ValueError(
-                "speculative_mtp and speculative_dflash are mutually exclusive. Enable only one speculative decoding mode."
+                "speculative_mtp and draft_model / speculative_dflash are mutually exclusive. Enable only one speculative decoding mode."
             )
         eff_backend = str(backend or "auto")
         if parsed_shards and eff_backend == "in_process_gguf":
