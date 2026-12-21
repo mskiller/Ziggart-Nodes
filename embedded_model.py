@@ -1049,20 +1049,42 @@ def _select_official_llama_assets(assets: list[dict[str, Any]]) -> list[dict[str
     names = list(by_name.keys())
 
     if os.name == "nt":
-        for cuda_tag in ("cuda-12.4-x64", "cuda-13.5-x64", "cpu-x64"):
+        for cuda_tag in ("cuda-12.4-x64", "cuda-13.5-x64"):
             main_matches = [
                 n for n in names if n.startswith("llama-") and cuda_tag in n and n.endswith(".zip")
             ]
             if not main_matches:
                 continue
             selected = [by_name[main_matches[0]]]
-            if "cuda-" in cuda_tag:
+            cudart_matches = [
+                n for n in names if n.startswith("cudart-llama-") and cuda_tag in n and n.endswith(".zip")
+            ]
+            if cudart_matches:
+                selected.append(by_name[cudart_matches[0]])
+            return selected
+
+        # Fallback: match any newer Windows CUDA x64 tag (e.g. cuda-13.6-x64, cuda-12.8-x64)
+        generic_cuda = sorted(
+            n for n in names if n.startswith("llama-") and "win-cuda-" in n and n.endswith("-x64.zip")
+        )
+        if generic_cuda:
+            chosen = generic_cuda[-1]
+            selected = [by_name[chosen]]
+            suffix_idx = chosen.find("win-cuda-")
+            if suffix_idx != -1:
+                cuda_suffix = chosen[suffix_idx:]
                 cudart_matches = [
-                    n for n in names if n.startswith("cudart-llama-") and cuda_tag in n and n.endswith(".zip")
+                    n for n in names if n.startswith("cudart-llama-") and n.endswith(cuda_suffix)
                 ]
                 if cudart_matches:
                     selected.append(by_name[cudart_matches[0]])
             return selected
+
+        cpu_matches = [
+            n for n in names if n.startswith("llama-") and "cpu-x64" in n and n.endswith(".zip")
+        ]
+        if cpu_matches:
+            return [by_name[cpu_matches[0]]]
     else:
         for linux_tag in ("ubuntu-x64", "ubuntu-vulkan-x64"):
             main_matches = [
@@ -1073,18 +1095,61 @@ def _select_official_llama_assets(assets: list[dict[str, Any]]) -> list[dict[str
     return []
 
 
+_LLAMA_SERVER_RELEASE_TAG_FILE = ".release_tag"
+
+_OUTDATED_LLAMA_SERVER_SIGNATURES: tuple[str, ...] = (
+    "unknown model architecture",
+    "unknown projector type",
+    "unknown clip projector",
+    "unsupported model architecture",
+    "invalid argument: --spec-type",
+    "unknown speculative type",
+)
+
+
+def _is_portable_llama_server_binary(
+    exe_path: str,
+    dest_dir: str | None = None,
+) -> bool:
+    if not exe_path:
+        return False
+    target_dir = dest_dir or DEFAULT_LLAMA_SERVER_DIR
+    try:
+        return Path(exe_path).resolve().is_relative_to(Path(target_dir).resolve())
+    except OSError:
+        return False
+
+
+def _read_llama_server_release_tag(dest_dir: str | None = None) -> str:
+    target_dir = dest_dir or DEFAULT_LLAMA_SERVER_DIR
+    tag_file = Path(target_dir).resolve() / _LLAMA_SERVER_RELEASE_TAG_FILE
+    if not tag_file.is_file():
+        return ""
+    try:
+        return tag_file.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def _stderr_indicates_outdated_llama_server(stderr_tail: str) -> bool:
+    low = (stderr_tail or "").lower()
+    return any(sig in low for sig in _OUTDATED_LLAMA_SERVER_SIGNATURES)
+
+
 def download_official_llama_server(
-    dest_dir: str = DEFAULT_LLAMA_SERVER_DIR,
+    dest_dir: str | None = None,
     release_tag: str = "latest",
     *,
     force_update: bool = False,
+    skip_if_same_tag: bool = False,
 ) -> str:
     """
     Downloads the official ggml-org/llama.cpp Windows CUDA binary bundle (including `llama-server.exe`
     and `cudart` DLLs) into gitignored `bin/llama.cpp/` and returns the executable path.
     """
+    target_dir = dest_dir or DEFAULT_LLAMA_SERVER_DIR
     if not force_update:
-        existing = find_llama_server_binary(dest_dir)
+        existing = find_llama_server_binary(target_dir)
         if existing:
             return existing
 
@@ -1124,10 +1189,18 @@ def download_official_llama_server(
             f"release {release_data.get('tag_name', release_tag)!r}."
         )
 
-    dest_path = Path(dest_dir).resolve()
+    dest_path = Path(target_dir).resolve()
     dest_path.mkdir(parents=True, exist_ok=True)
+    selected_tag = str(release_data.get("tag_name") or "").strip()
+    if skip_if_same_tag and selected_tag:
+        installed_tag = _read_llama_server_release_tag(str(dest_path))
+        if installed_tag and installed_tag == selected_tag:
+            existing = find_llama_server_binary(str(dest_path))
+            if existing:
+                return existing
+
     print(
-        f"[Ziggart LLM] Downloading official llama.cpp {release_data.get('tag_name', '')} "
+        f"[Ziggart LLM] Downloading official llama.cpp {selected_tag} "
         f"into {dest_path}...",
         file=sys.stderr,
     )
@@ -1164,21 +1237,39 @@ def download_official_llama_server(
     # Flatten nested subfolder if release archive packaged binaries inside a subdirectory
     exe_name = "llama-server.exe" if os.name == "nt" else "llama-server"
     direct_exe = dest_path / exe_name
-    if not direct_exe.is_file():
+    if force_update or not direct_exe.is_file():
         for found in dest_path.rglob(exe_name):
             parent = found.parent
             if parent != dest_path:
                 for item in parent.iterdir():
                     target = dest_path / item.name
-                    if (item.is_file() or item.is_symlink()) and not (target.exists() or target.is_symlink()):
-                        shutil.move(str(item), str(target))
-            break
+                    if item.is_file() or item.is_symlink():
+                        if force_update and (target.exists() or target.is_symlink()):
+                            try:
+                                target.unlink()
+                            except OSError:
+                                pass
+                        if not (target.exists() or target.is_symlink()):
+                            shutil.move(str(item), str(target))
+                try:
+                    if not any(parent.iterdir()):
+                        parent.rmdir()
+                except OSError:
+                    pass
+                break
 
     final_exe = find_llama_server_binary(str(dest_path))
     if not final_exe:
         raise EmbeddedLlamaError(
             f"Downloaded llama.cpp archive into {dest_path}, but '{exe_name}' was not found."
         )
+    if selected_tag:
+        try:
+            (dest_path / _LLAMA_SERVER_RELEASE_TAG_FILE).write_text(
+                selected_tag + "\n", encoding="utf-8"
+            )
+        except OSError:
+            pass
     if os.name != "nt":
         try:
             os.chmod(final_exe, 0o755)
@@ -1318,6 +1409,7 @@ class EmbeddedModelManager:
         self._server_base_url: str = ""
         self._server_stderr_tail: deque[str] = deque(maxlen=60)
         self._server_stderr_thread: threading.Thread | None = None
+        self._checked_llama_server_upgrade: bool = False
         self._magnitude_active: bool = False
         self._magnitude_modalities: tuple[str, ...] = ()
         self._magnitude_resolved_model: str = ""
@@ -1660,7 +1752,13 @@ class EmbeddedModelManager:
             == str(getattr(config, "speculative_dflash", "off") or "off").strip().lower()
         )
 
-    def _start_llama_server(self, config: ModelConfig, arch: str) -> None:
+    def _start_llama_server(
+        self,
+        config: ModelConfig,
+        arch: str,
+        *,
+        _allow_upgrade_retry: bool = True,
+    ) -> None:
         exe_path = find_llama_server_binary(getattr(config, "llama_server_path", ""))
         if not exe_path and getattr(config, "auto_download_llama_server", False):
             exe_path = download_official_llama_server()
@@ -1823,12 +1921,60 @@ class EmbeddedModelManager:
                 tail = self._read_stderr_tail(12)
                 tail_low = tail.lower()
                 self._stop_server_process()
+                if (
+                    _allow_upgrade_retry
+                    and _stderr_indicates_outdated_llama_server(tail)
+                    and bool(getattr(config, "auto_download_llama_server", False))
+                    and not str(getattr(config, "llama_server_path", "") or "").strip()
+                    and _is_portable_llama_server_binary(exe_path)
+                    and not self._checked_llama_server_upgrade
+                ):
+                    self._checked_llama_server_upgrade = True
+                    before_tag = _read_llama_server_release_tag(DEFAULT_LLAMA_SERVER_DIR)
+                    self._vlm_log(
+                        "Portable llama-server appears outdated for this model/projector "
+                        f"(arch='{arch or 'unknown'}'). Checking for a newer official ggml-org/llama.cpp release...",
+                        force=True,
+                    )
+                    try:
+                        download_official_llama_server(
+                            dest_dir=DEFAULT_LLAMA_SERVER_DIR,
+                            release_tag="latest",
+                            force_update=True,
+                            skip_if_same_tag=True,
+                        )
+                    except Exception as upg_exc:
+                        self._vlm_log(
+                            f"Automatic llama-server upgrade failed ({upg_exc}); keeping existing binary.",
+                            force=True,
+                        )
+                    else:
+                        after_tag = _read_llama_server_release_tag(DEFAULT_LLAMA_SERVER_DIR)
+                        if not before_tag or not after_tag or after_tag != before_tag:
+                            self._vlm_log(
+                                f"Upgraded portable llama-server ({before_tag or 'unknown'} -> {after_tag or 'latest'}). "
+                                "Retrying server startup...",
+                                force=True,
+                            )
+                            return self._start_llama_server(config, arch, _allow_upgrade_retry=False)
+                        self._vlm_log(
+                            f"Portable llama-server is already at the latest official release ({after_tag}).",
+                            force=True,
+                        )
                 legacy_hint = ""
                 if arch == "inkling2" and ("check_tensor_dims" in tail or "not found" in tail):
                     legacy_hint = (
                         "\nHint: This file uses the early pre-mainline 'inkling2' schema (logical block_count=48 "
                         "and legacy tensor names) instead of mainline 'inkling2_loop' (physical block_count=24). "
                         "Download an updated GGUF from unsloth/Inkling-2-Mini-GGUF (arch='inkling2_loop') and matching mmproj."
+                    )
+                elif "unknown projector type" in tail_low or "unknown clip projector" in tail_low:
+                    legacy_hint = (
+                        "\nHint: The selected vision projector (mmproj) uses a newer llama.cpp mtmd projector type "
+                        "(e.g. 'muse-glimmer-1.5', added in llama.cpp PR #35153). "
+                        "Update Ziggart-Nodes/bin/llama.cpp/ with auto_download_llama_server=True, point "
+                        "llama_server_path to a newer llama-server build, or select '[None (Text-Only LLM)]' "
+                        "in mmproj to run text-only."
                     )
                 elif "unknown model architecture" in tail_low and arch in ("nemochonk", "mistral5"):
                     legacy_hint = (

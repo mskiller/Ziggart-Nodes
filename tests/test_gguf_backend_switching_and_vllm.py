@@ -898,3 +898,230 @@ def test_vlm_api_validates_reasoning_effort_and_forces_off():
         assert captured["reasoning_effort"] == "off"
     finally:
         em.MODEL_MANAGER = orig_mgr
+
+
+def test_gguf_loader_draft_model_dropdown_prioritizes_draft_files_and_validates_legacy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    znodes = _load_pkg_module("nodes")
+
+    draft_abs = tmp_path / "custom-dflash.gguf"
+    draft_abs.write_bytes(b"GGUF\x03\x00\x00\x00")
+
+    class FakeFolderPaths:
+        def get_filename_list(self, folder: str):
+            return [
+                "mmproj-Muse-Glimmer-1.5-30B-Uncensored-F16.gguf",
+                "Muse-Glimmer-1.5-30B-Uncensored-IQ3_XXS.gguf",
+                "dflash-Muse-Glimmer-1.5-30B-SpeedD3-Compact.gguf",
+                "Qwen4-00001-of-00002.gguf",
+                "Qwen4-00002-of-00002.gguf",
+                "draft-helper.gguf",
+            ]
+
+        def get_full_path(self, folder: str, name: str):
+            if name == "dflash-Muse-Glimmer-1.5-30B-SpeedD3-Compact.gguf":
+                return str(draft_abs)
+            return None
+
+    monkeypatch.setattr(znodes, "folder_paths", FakeFolderPaths())
+
+    opt = znodes.ZiggartGGUFVLMLoader.INPUT_TYPES()["optional"]
+    draft_choices, draft_meta = opt["draft_model"]
+    assert isinstance(draft_choices, list)
+    assert draft_meta["default"] == znodes.NO_DRAFT_MODEL
+    assert draft_choices == [
+        znodes.NO_DRAFT_MODEL,
+        "dflash-Muse-Glimmer-1.5-30B-SpeedD3-Compact.gguf",
+        "draft-helper.gguf",
+        "Muse-Glimmer-1.5-30B-Uncensored-IQ3_XXS.gguf",
+        "Qwen4-00001-of-00002.gguf",
+    ]
+
+    assert znodes.ZiggartGGUFVLMLoader.VALIDATE_INPUTS(draft_model="") is True
+    assert znodes.ZiggartGGUFVLMLoader.VALIDATE_INPUTS(draft_model="[None]") is True
+    assert (
+        znodes.ZiggartGGUFVLMLoader.VALIDATE_INPUTS(
+            draft_model="dflash-Muse-Glimmer-1.5-30B-SpeedD3-Compact.gguf"
+        )
+        is True
+    )
+    assert znodes.ZiggartGGUFVLMLoader.VALIDATE_INPUTS(draft_model=str(draft_abs)) is True
+    missing_res = znodes.ZiggartGGUFVLMLoader.VALIDATE_INPUTS(draft_model="missing-draft.gguf")
+    assert isinstance(missing_res, str) and "not found" in missing_res.lower()
+
+
+def test_start_llama_server_auto_upgrades_portable_binary_on_unknown_projector_type(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import embedded_model as em
+
+    portable_dir = tmp_path / "llama.cpp"
+    portable_dir.mkdir()
+    exe_name = "llama-server.exe" if os.name == "nt" else "llama-server"
+    portable_exe = portable_dir / exe_name
+    portable_exe.write_bytes(b"old-bin")
+
+    model_file = tmp_path / "Muse-Glimmer-1.5-30B-Uncensored-IQ3_XXS.gguf"
+    mmproj_file = tmp_path / "mmproj-Muse-Glimmer-1.5-30B-Uncensored-F16.gguf"
+    model_file.write_bytes(b"GGUF\x03\x00\x00\x00")
+    mmproj_file.write_bytes(b"GGUF\x03\x00\x00\x00")
+
+    monkeypatch.setattr(em, "DEFAULT_LLAMA_SERVER_DIR", str(portable_dir))
+    monkeypatch.setattr(em, "find_llama_server_binary", lambda _p="": str(portable_exe))
+
+    upgrade_calls: list[dict] = []
+
+    def fake_download(*, dest_dir=None, release_tag="latest", force_update=False, skip_if_same_tag=False):
+        upgrade_calls.append(
+            {
+                "dest_dir": dest_dir,
+                "release_tag": release_tag,
+                "force_update": force_update,
+                "skip_if_same_tag": skip_if_same_tag,
+            }
+        )
+        (portable_dir / ".release_tag").write_text("b13950\n", encoding="utf-8")
+        return str(portable_exe)
+
+    monkeypatch.setattr(em, "download_official_llama_server", fake_download)
+
+    popen_calls = {"count": 0}
+
+    def fake_popen(cmd, **kw):
+        popen_calls["count"] += 1
+        if popen_calls["count"] == 1:
+            proc = _FakeProc(exit_code=1)
+            proc.stderr = io.BytesIO(
+                b"mtmd_init_from_file: error: load_hparams: unknown projector type: muse-glimmer-1.5\n"
+            )
+            return proc
+        return _FakeProc(exit_code=None)
+
+    class _FakeHealthResp:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(em.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(em.urllib.request, "urlopen", lambda req, timeout=1.5: _FakeHealthResp())
+
+    mgr = em.EmbeddedModelManager()
+    cfg = em.ModelConfig(
+        model_path=str(model_file),
+        mmproj_path=str(mmproj_file),
+        backend="llama_server",
+        auto_download_llama_server=True,
+    )
+    mgr._start_llama_server(cfg, "muse-glimmer")
+    try:
+        assert popen_calls["count"] == 2
+        assert len(upgrade_calls) == 1
+        assert upgrade_calls[0]["force_update"] is True
+        assert upgrade_calls[0]["skip_if_same_tag"] is True
+    finally:
+        mgr._stop_server_process()
+
+    # When auto_download_llama_server=False, no upgrade is attempted and PR #35153 hint is raised
+    popen_calls["count"] = 0
+    upgrade_calls.clear()
+    mgr_no_dl = em.EmbeddedModelManager()
+    cfg_no_dl = em.ModelConfig(
+        model_path=str(model_file),
+        mmproj_path=str(mmproj_file),
+        backend="llama_server",
+        auto_download_llama_server=False,
+    )
+    with pytest.raises(em.EmbeddedLlamaError, match="PR #35153"):
+        mgr_no_dl._start_llama_server(cfg_no_dl, "muse-glimmer")
+    assert len(upgrade_calls) == 0
+
+
+def test_download_official_llama_server_force_update_overwrites_nested_binary_and_skips_same_tag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import zipfile
+    import embedded_model as em
+
+    dest_dir = tmp_path / "llama.cpp"
+    dest_dir.mkdir()
+    exe_name = "llama-server.exe" if os.name == "nt" else "llama-server"
+    old_exe = dest_dir / exe_name
+    old_exe.write_bytes(b"OLD_BUILD_12774")
+
+    zip_buf = io.BytesIO()
+    with zipfile.ZipFile(zip_buf, "w") as zf:
+        zf.writestr(f"build/bin/{exe_name}", b"NEW_BUILD_PR35153")
+        zf.writestr("build/bin/mtmd.dll", b"NEW_MTMD")
+    zip_bytes = zip_buf.getvalue()
+
+    asset_name = (
+        "llama-b13950-bin-win-cuda-12.4-x64.zip"
+        if os.name == "nt"
+        else "llama-b13950-bin-ubuntu-x64.zip"
+    )
+    release_payload = json.dumps(
+        [
+            {
+                "tag_name": "b13950",
+                "draft": False,
+                "assets": [
+                    {
+                        "name": asset_name,
+                        "browser_download_url": f"https://github.com/ggml-org/llama.cpp/releases/download/b13950/{asset_name}",
+                    }
+                ],
+            }
+        ]
+    ).encode("utf-8")
+
+    url_calls: list[str] = []
+
+    class _FakeResp:
+        def __init__(self, data: bytes):
+            self._buf = io.BytesIO(data)
+
+        def read(self, n: int = -1):
+            return self._buf.read(n)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(req, timeout=30):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        url_calls.append(url)
+        if "api.github.com" in url:
+            return _FakeResp(release_payload)
+        return _FakeResp(zip_bytes)
+
+    monkeypatch.setattr(em.urllib.request, "urlopen", fake_urlopen)
+
+    out_exe = em.download_official_llama_server(
+        dest_dir=str(dest_dir),
+        release_tag="latest",
+        force_update=True,
+    )
+    assert Path(out_exe).resolve() == old_exe.resolve()
+    assert old_exe.read_bytes() == b"NEW_BUILD_PR35153"
+    assert (dest_dir / "mtmd.dll").read_bytes() == b"NEW_MTMD"
+    assert (dest_dir / ".release_tag").read_text(encoding="utf-8").strip() == "b13950"
+    assert len(url_calls) == 2
+
+    # Second call with skip_if_same_tag=True queries API only and skips asset download
+    url_calls.clear()
+    out_exe_2 = em.download_official_llama_server(
+        dest_dir=str(dest_dir),
+        release_tag="latest",
+        force_update=True,
+        skip_if_same_tag=True,
+    )
+    assert Path(out_exe_2).resolve() == old_exe.resolve()
+    assert len(url_calls) == 1
+    assert "api.github.com" in url_calls[0]

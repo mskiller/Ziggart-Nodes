@@ -64,6 +64,8 @@ MODEL_FOLDER = "llm_gguf"
 NO_MODEL = "[No model GGUF found]"
 NO_MMPROJ = "[No mmproj GGUF found]"
 NO_MMPROJ_TEXT_ONLY = "[None (Text-Only LLM)]"
+NO_DRAFT_MODEL = "[None]"
+_DRAFT_MODEL_KEYWORDS: tuple[str, ...] = ("dflash", "draft", "eagle", "mtp", "spec")
 
 
 def _register_model_folder() -> None:
@@ -170,7 +172,7 @@ def _resolve_draft_model_gguf(raw: str) -> str:
     for llama-server speculative decoding (`--model-draft`). Returns empty string if unset.
     """
     cleaned = (raw or "").strip().strip('"').strip("'")
-    if not cleaned or cleaned in ("[None]", NO_MODEL):
+    if not cleaned or cleaned in (NO_DRAFT_MODEL, NO_MODEL):
         return ""
     direct = Path(os.path.expandvars(os.path.expanduser(cleaned))).resolve()
     if direct.is_file():
@@ -243,6 +245,41 @@ def _gguf_files() -> tuple[list[str], list[str]]:
         if name not in projectors and not _is_secondary_split_shard(name)
     ]
     return models or [NO_MODEL], projectors or [NO_MMPROJ]
+
+
+def _gguf_draft_files() -> list[str]:
+    """
+    Return dropdown choices for `draft_model`, starting with `[None]` followed by
+    draft/speculative GGUFs (`dflash`, `draft`, `eagle`, `mtp`, `spec`) prioritized
+    ahead of other primary GGUF models in `models/LLM/GGUF`.
+    """
+    if folder_paths is None:
+        return [NO_DRAFT_MODEL]
+    names = [
+        name
+        for name in folder_paths.get_filename_list(MODEL_FOLDER)
+        if name.lower().endswith(".gguf")
+    ]
+    candidates = [
+        name
+        for name in names
+        if not any(tag in Path(name).name.lower() for tag in ("mmproj", "projector"))
+        and not _is_secondary_split_shard(name)
+    ]
+    draft_like = sorted(
+        [
+            name
+            for name in candidates
+            if any(tag in Path(name).name.lower() for tag in _DRAFT_MODEL_KEYWORDS)
+        ],
+        key=lambda n: n.lower(),
+    )
+    draft_set = set(draft_like)
+    others = sorted(
+        [name for name in candidates if name not in draft_set],
+        key=lambda n: n.lower(),
+    )
+    return [NO_DRAFT_MODEL] + draft_like + others
 
 
 def _resolve_gguf(selected: str, override: str, label: str, *, allow_empty: bool = False) -> str:
@@ -568,6 +605,7 @@ class GGUFVisionPrompt:
     @classmethod
     def INPUT_TYPES(cls):
         models, projectors = _gguf_files()
+        draft_models = _gguf_draft_files()
         return {
             "required": {
                 "model": (models, {"tooltip": "Language-model GGUF from models/LLM/GGUF."}),
@@ -1231,6 +1269,7 @@ class ZiggartGGUFVLMLoader:
     @classmethod
     def INPUT_TYPES(cls):
         models, projectors = _gguf_files()
+        draft_models = _gguf_draft_files()
         return {
             "required": {
                 "model": (models, {"tooltip": "Language-model GGUF from models/LLM/GGUF."}),
@@ -1340,10 +1379,10 @@ class ZiggartGGUFVLMLoader:
                     },
                 ),
                 "draft_model": (
-                    "STRING",
+                    draft_models,
                     {
-                        "default": "",
-                        "tooltip": "Optional draft GGUF path or filename in models/LLM/GGUF for speculative decoding (--model-draft, e.g. dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf).",
+                        "default": NO_DRAFT_MODEL,
+                        "tooltip": "Optional draft GGUF from models/LLM/GGUF for speculative decoding (--model-draft, e.g. dflash-Muse-Glimmer-1.5-30B-SpeedD3-Compact.gguf). Select '[None]' to disable.",
                     },
                 ),
                 "speculative_dflash": (
@@ -1355,6 +1394,21 @@ class ZiggartGGUFVLMLoader:
                 ),
             },
         }
+
+    @classmethod
+    def VALIDATE_INPUTS(cls, draft_model=NO_DRAFT_MODEL):
+        """Allow legacy empty string '' and custom absolute .gguf paths in addition to dropdown choices."""
+        raw = str(draft_model or "").strip().strip('"').strip("'")
+        if not raw or raw in (NO_DRAFT_MODEL, NO_MODEL):
+            return True
+        if raw in _gguf_draft_files():
+            return True
+        direct = Path(os.path.expandvars(os.path.expanduser(raw))).resolve()
+        if direct.is_file() and direct.suffix.lower() == ".gguf":
+            return True
+        if folder_paths is not None and folder_paths.get_full_path(MODEL_FOLDER, raw):
+            return True
+        return f"Draft model GGUF not found: {raw}"
 
     def create_config(
         self,
@@ -1381,7 +1435,7 @@ class ZiggartGGUFVLMLoader:
         n_cpu_moe: int = 0,
         override_tensors: str = "",
         speculative_mtp: bool = False,
-        draft_model: str = "",
+        draft_model: str = NO_DRAFT_MODEL,
         speculative_dflash: str | bool = "off",
     ) -> tuple[ModelConfig]:
         parsed_shards = _resolve_extra_shards(extra_shards)
@@ -1609,6 +1663,7 @@ class ZiggartGGUFVisionPromptReviser:
     @classmethod
     def INPUT_TYPES(cls):
         models, projectors = _gguf_files()
+        draft_models = _gguf_draft_files()
         return {
             "required": {
                 "original_image": ("IMAGE", {"tooltip": "Target reference image to match."}),
@@ -2561,6 +2616,7 @@ class ZiggartGGUFVisionPromptChatGate:
     @classmethod
     def INPUT_TYPES(cls):
         models, projectors = _gguf_files()
+        draft_models = _gguf_draft_files()
         return {
             "required": {
                 "prompt_text": (
@@ -5186,6 +5242,7 @@ class ZiggartBatchFolderVisionCaptioner:
     @classmethod
     def INPUT_TYPES(cls):
         models, projectors = _gguf_files()
+        draft_models = _gguf_draft_files()
         return {
             "required": {
                 "folder_path": ("STRING", {"default": "", "tooltip": "Folder of images to caption."}),

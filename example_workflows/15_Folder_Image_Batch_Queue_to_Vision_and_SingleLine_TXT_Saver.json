@@ -198,7 +198,7 @@
         0,
         "",
         false,
-        "",
+        "[None]",
         "off"
       ],
       "widgets_values_named": {
@@ -225,7 +225,7 @@
         "n_cpu_moe": 0,
         "override_tensors": "",
         "speculative_mtp": false,
-        "draft_model": "",
+        "draft_model": "[None]",
         "speculative_dflash": "off"
       },
       "color": "#223",
