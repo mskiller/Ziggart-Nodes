@@ -2391,11 +2391,26 @@ class EmbeddedModelManager:
                 startup_timeout=max(60.0, min(300.0, float(getattr(config, "request_timeout", 600.0)))),
                 progress_cb=lambda msg: self._vlm_log(msg, force=True),
             )
-            model_info = MAGNITUDE_RUNTIME.ensure_model_available(
-                requested_model,
-                auto_pull=bool(getattr(config, "magnitude_auto_pull", True)),
-                progress_cb=lambda msg: self._vlm_log(msg, force=True),
+            allow_runtime_upgrade = (
+                bool(getattr(config, "magnitude_auto_download", True))
+                and not bool((getattr(config, "magnitude_path", "") or "").strip())
             )
+            progress_fn = lambda msg: self._vlm_log(msg, force=True)
+            try:
+                model_info = MAGNITUDE_RUNTIME.ensure_model_available(
+                    requested_model,
+                    auto_pull=bool(getattr(config, "magnitude_auto_pull", True)),
+                    allow_runtime_upgrade=allow_runtime_upgrade,
+                    progress_cb=progress_fn,
+                )
+            except TypeError as type_exc:
+                if "allow_runtime_upgrade" not in str(type_exc):
+                    raise
+                model_info = MAGNITUDE_RUNTIME.ensure_model_available(
+                    requested_model,
+                    auto_pull=bool(getattr(config, "magnitude_auto_pull", True)),
+                    progress_cb=progress_fn,
+                )
         except MagnitudeBackendError as exc:
             raise EmbeddedLlamaError(str(exc)) from exc
 

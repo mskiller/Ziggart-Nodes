@@ -739,3 +739,158 @@ def test_ensure_model_available_waits_for_cli_inventory_after_pull(
     assert state["cli_calls"] >= 2
     assert info["id"] == "local:nemochonk-q4_k_m"
     assert info["input_modalities"] == ["text", "image"]
+
+
+def test_ensure_model_available_reports_real_serving_state_for_unservable_local_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import magnitude_backend as mb
+
+    exe = tmp_path / "cli" / "0.3.44" / "magnitude.exe"
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"")
+    rt = mb.ManagedMagnitudeRuntime()
+    rt._binary_path = str(exe)
+    rt._ssd_root = tmp_path
+
+    def fake_cli_inv():
+        return {
+            "models": [
+                {
+                    "modelId": "local:nemochonk-nano-95b-a7b-preview-uncensored-q4_k_m:8252e17fd6b6",
+                    "presentation": {
+                        "displayName": "NemoChonk-Nano-95B-A7B-Preview-Uncensored",
+                        "variantLabel": "Q4_K_M",
+                    },
+                    "servingState": {
+                        "_tag": "Unsupported",
+                        "reason": "unsupported gguf arch nemochonk",
+                    },
+                }
+            ]
+        }
+
+    monkeypatch.setattr(rt, "fetch_served_models", lambda: [])
+    monkeypatch.setattr(rt, "_fetch_cli_models_inventory", fake_cli_inv)
+    monkeypatch.setattr(mb.time, "sleep", lambda _s: None)
+
+    with pytest.raises(mb.MagnitudeBackendError) as exc_info:
+        rt.ensure_model_available(
+            "NemoChonk-Nano-95B-A7B-Preview-Uncensored-Q4_K_M",
+            auto_pull=False,
+            allow_runtime_upgrade=False,
+        )
+    msg = str(exc_info.value)
+    assert "local:nemochonk-nano-95b-a7b-preview-uncensored-q4_k_m:8252e17fd6b6" in msg
+    assert "Unsupported" in msg
+    assert "unsupported gguf arch nemochonk" in msg
+    assert "v0.3.44" in msg
+    assert "not downloaded locally" not in msg
+
+
+def test_ensure_model_available_auto_upgrades_portable_runtime_when_local_model_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import magnitude_backend as mb
+
+    monkeypatch.setattr(mb, "DEFAULT_MAGNITUDE_BIN_DIR", str(tmp_path))
+    old_exe = tmp_path / "cli" / "0.3.44" / "magnitude.exe"
+    new_exe = tmp_path / "cli" / "0.3.46" / "magnitude.exe"
+    old_exe.parent.mkdir(parents=True)
+    new_exe.parent.mkdir(parents=True)
+    old_exe.write_bytes(b"")
+    new_exe.write_bytes(b"")
+
+    rt = mb.ManagedMagnitudeRuntime()
+    rt._binary_path = str(old_exe)
+    rt._ssd_root = tmp_path
+    state = {"upgraded": False, "restarted": False}
+
+    def fake_download(progress_cb=None):
+        state["upgraded"] = True
+        return str(new_exe)
+
+    def fake_ensure_server(**kw):
+        state["restarted"] = True
+        rt._binary_path = str(new_exe)
+        return rt._api_base
+
+    def fake_served():
+        if state["restarted"]:
+            return [
+                {
+                    "id": "local:nemochonk-nano-95b-a7b-preview-uncensored-q4_k_m:8252e17fd6b6",
+                    "input_modalities": ["text", "image"],
+                }
+            ]
+        return []
+
+    def fake_cli_inv():
+        return {
+            "models": [
+                {
+                    "modelId": "local:nemochonk-nano-95b-a7b-preview-uncensored-q4_k_m:8252e17fd6b6",
+                    "presentation": {
+                        "displayName": "NemoChonk-Nano-95B-A7B-Preview-Uncensored",
+                        "variantLabel": "Q4_K_M",
+                    },
+                    "servingState": {"_tag": "Ready" if state["restarted"] else "Unsupported"},
+                }
+            ]
+        }
+
+    monkeypatch.setattr(mb, "download_magnitude_runtime", fake_download)
+    monkeypatch.setattr(rt, "ensure_server_running", fake_ensure_server)
+    monkeypatch.setattr(rt, "fetch_served_models", fake_served)
+    monkeypatch.setattr(rt, "_fetch_cli_models_inventory", fake_cli_inv)
+    monkeypatch.setattr(mb.time, "sleep", lambda _s: None)
+
+    info = rt.ensure_model_available(
+        "NemoChonk-Nano-95B-A7B-Preview-Uncensored-Q4_K_M",
+        auto_pull=False,
+        allow_runtime_upgrade=True,
+    )
+    assert state["upgraded"] is True
+    assert state["restarted"] is True
+    assert info["id"] == "local:nemochonk-nano-95b-a7b-preview-uncensored-q4_k_m:8252e17fd6b6"
+    assert info["input_modalities"] == ["text", "image"]
+
+
+def test_ensure_model_available_synthesizes_ready_cli_model_when_served_lags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import magnitude_backend as mb
+
+    exe = tmp_path / "cli" / "0.3.46" / "magnitude.exe"
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"")
+    rt = mb.ManagedMagnitudeRuntime()
+    rt._binary_path = str(exe)
+    rt._ssd_root = tmp_path
+
+    monkeypatch.setattr(rt, "fetch_served_models", lambda: [])
+    monkeypatch.setattr(
+        rt,
+        "_fetch_cli_models_inventory",
+        lambda: {
+            "models": [
+                {
+                    "modelId": "local:nemochonk-nano-95b-a7b-preview-uncensored-q4_k_m:8252e17fd6b6",
+                    "presentation": {
+                        "displayName": "NemoChonk-Nano-95B-A7B-Preview-Uncensored",
+                        "variantLabel": "Q4_K_M",
+                    },
+                    "input_modalities": ["text", "image"],
+                    "servingState": {"_tag": "Ready"},
+                }
+            ]
+        },
+    )
+    monkeypatch.setattr(mb.time, "sleep", lambda _s: None)
+
+    info = rt.ensure_model_available(
+        "NemoChonk-Nano-95B-A7B-Preview-Uncensored-Q4_K_M",
+        auto_pull=False,
+    )
+    assert info["id"] == "local:nemochonk-nano-95b-a7b-preview-uncensored-q4_k_m:8252e17fd6b6"
+    assert info["input_modalities"] == ["text", "image"]

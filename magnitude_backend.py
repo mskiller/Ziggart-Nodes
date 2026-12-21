@@ -967,6 +967,83 @@ class _WindowsJobObject:
             pass
 
 
+_SERVABLE_CLI_TAGS = frozenset(
+    {
+        "ready",
+        "servable",
+        "available",
+        "loaded",
+        "unloaded",
+        "stopped",
+        "idle",
+        "can_serve",
+        "canserve",
+    }
+)
+
+
+def _format_cli_serving_state(cli_hit: dict[str, Any]) -> tuple[str, str]:
+    """Extract `(tag, detail)` from a Magnitude CLI inventory model entry."""
+    state = cli_hit.get("servingState")
+    if not isinstance(state, dict):
+        state = {}
+    tag = str(state.get("_tag") or "").strip()
+    detail_parts: list[str] = []
+    seen_vals: set[str] = set()
+    diag_keys = (
+        "reason",
+        "message",
+        "error",
+        "detail",
+        "details",
+        "cause",
+        "code",
+        "unservableReason",
+        "fitReason",
+    )
+    for src in (state, cli_hit):
+        for key in diag_keys:
+            val = src.get(key)
+            if val is None or val == "":
+                continue
+            text = str(val).strip() if isinstance(val, (str, int, float, bool)) else json.dumps(val, ensure_ascii=False)
+            if text and text not in seen_vals:
+                seen_vals.add(text)
+                detail_parts.append(f"{key}={text}")
+    if not detail_parts:
+        extra = {k: v for k, v in state.items() if k != "_tag" and v is not None and v != ""}
+        if extra:
+            detail_parts.append(json.dumps(extra, ensure_ascii=False))
+    detail = "; ".join(detail_parts)
+    if len(detail) > 300:
+        detail = detail[:297] + "..."
+    return tag, detail
+
+
+def _extract_installed_magnitude_version(binary_path: str) -> str:
+    """Return `<version>` from `.../cli/<version>/magnitude(.exe)` if present, else ''."""
+    cleaned = (binary_path or "").strip()
+    if not cleaned:
+        return ""
+    p = Path(cleaned)
+    parent = p.parent
+    grandparent = parent.parent
+    if grandparent.name.lower() == "cli" and parent.name:
+        return parent.name
+    return ""
+
+
+def _is_portable_managed_binary(binary_path: str) -> bool:
+    """Return True if `binary_path` lives inside Ziggart's portable `bin/magnitude/` folder."""
+    cleaned = (binary_path or "").strip()
+    if not cleaned:
+        return False
+    try:
+        return Path(cleaned).resolve().is_relative_to(Path(DEFAULT_MAGNITUDE_BIN_DIR).resolve())
+    except (OSError, ValueError):
+        return False
+
+
 class ManagedMagnitudeRuntime:
     """
     Manages the portable Magnitude inference service (`magnitude serve`) inside ComfyUI:
@@ -993,6 +1070,10 @@ class ManagedMagnitudeRuntime:
         self._active_modalities: tuple[str, ...] = ()
         self._registered_folders: set[str] = set()
         self._last_folder_register_ts: float = 0.0
+        self._last_ssd_models_dir: str = ""
+        self._last_local_gguf_dir: str = ""
+        self._last_startup_timeout: float = 90.0
+        self._checked_portable_upgrade: bool = False
 
     @property
     def api_base_url(self) -> str:
@@ -1147,6 +1228,9 @@ class ManagedMagnitudeRuntime:
             self._binary_path = exe
             self._env = env
             self._ssd_root = ssd_root
+            self._last_ssd_models_dir = ssd_models_dir
+            self._last_local_gguf_dir = local_gguf_dir
+            self._last_startup_timeout = float(startup_timeout)
 
             candidate_folders = self._collect_candidate_local_folders(ssd_models_dir, local_gguf_dir)
 
@@ -1358,6 +1442,48 @@ class ManagedMagnitudeRuntime:
                         return entry
         return None
 
+    def maybe_upgrade_portable_runtime(
+        self,
+        *,
+        progress_cb: Callable[[str], None] | None = None,
+    ) -> str:
+        """
+        Check once per runtime session whether a newer portable Magnitude CLI release
+        exists on GitHub and restart the managed server with it if upgraded.
+        Returns the new executable path when upgraded, else ''.
+        """
+        log = progress_cb or (lambda msg: logging.info("[Ziggart Magnitude] %s", msg))
+        with self._lock:
+            if self._checked_portable_upgrade or not _is_portable_managed_binary(self._binary_path):
+                return ""
+            self._checked_portable_upgrade = True
+            old_exe = self._binary_path
+            old_ver = _extract_installed_magnitude_version(old_exe) or "unknown"
+            try:
+                new_exe = download_magnitude_runtime(progress_cb=log)
+            except Exception as exc:
+                log(f"Warning: could not check/upgrade portable Magnitude runtime: {exc}")
+                return ""
+            if not new_exe or os.path.normcase(os.path.abspath(new_exe)) == os.path.normcase(os.path.abspath(old_exe)):
+                return ""
+            new_ver = _extract_installed_magnitude_version(new_exe) or "latest"
+            log(f"Upgraded portable Magnitude runtime ({old_ver} -> {new_ver}); restarting managed server...")
+            if self._active_model_id:
+                self._run_stop_model_cli(self._active_model_id)
+            self._active_model_id = ""
+            self._active_modalities = ()
+            self._registered_folders.clear()
+            self._terminate_owned_process()
+            self.ensure_server_running(
+                binary_path="",
+                auto_download=True,
+                ssd_models_dir=self._last_ssd_models_dir,
+                local_gguf_dir=self._last_local_gguf_dir,
+                startup_timeout=self._last_startup_timeout,
+                progress_cb=log,
+            )
+            return new_exe
+
     def _resolve_model_via_cli_inventory(
         self,
         requested: str,
@@ -1365,17 +1491,20 @@ class ManagedMagnitudeRuntime:
         log: Callable[[str], None],
         max_attempts: int = 60,
         wait_if_preparing: bool = True,
-    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]], dict[str, Any] | None]:
         """Resolve `requested` via `magnitude models list --json --all` and wait for assessment if active."""
         matched: dict[str, Any] | None = None
         served: list[dict[str, Any]] = []
         cli_canonical_id = ""
+        last_cli_hit: dict[str, Any] | None = None
         logged_assess = False
+        servable_retries = 0
         for _attempt in range(max_attempts):
             cli_doc = self._fetch_cli_models_inventory()
             cli_models = cli_doc.get("models") if isinstance(cli_doc.get("models"), list) else []
             cli_hit = self._match_cli_model(requested, cli_models)
             if cli_hit is not None:
+                last_cli_hit = cli_hit
                 cli_canonical_id = str(cli_hit.get("modelId") or "").strip()
                 serving_tag = str(
                     (cli_hit.get("servingState") or {}).get("_tag") or ""
@@ -1396,7 +1525,11 @@ class ManagedMagnitudeRuntime:
                         logged_assess = True
                     time.sleep(0.5)
                     continue
-                # Model exists in CLI inventory and is not assessing; break and check served once more
+                if serving_tag in _SERVABLE_CLI_TAGS and servable_retries < 6:
+                    servable_retries += 1
+                    time.sleep(0.5)
+                    continue
+                # Model exists in CLI inventory and is either non-servable or retries exhausted
                 break
 
             if not wait_if_preparing:
@@ -1417,7 +1550,17 @@ class ManagedMagnitudeRuntime:
         if matched is None and cli_canonical_id:
             served = self.fetch_served_models()
             matched = self._match_served_model(cli_canonical_id, served)
-        return matched, served
+            if matched is None and last_cli_hit is not None:
+                last_tag = str(
+                    (last_cli_hit.get("servingState") or {}).get("_tag") or ""
+                ).strip().lower()
+                if last_tag in _SERVABLE_CLI_TAGS:
+                    matched = {
+                        "id": cli_canonical_id,
+                        "input_modalities": list(_extract_modalities(last_cli_hit)),
+                        "raw": last_cli_hit,
+                    }
+        return matched, served, last_cli_hit
 
     def ensure_model_available(
         self,
@@ -1425,6 +1568,7 @@ class ManagedMagnitudeRuntime:
         *,
         auto_pull: bool = True,
         pull_timeout: float = 3600.0,
+        allow_runtime_upgrade: bool = False,
         progress_cb: Callable[[str], None] | None = None,
     ) -> dict[str, Any]:
         log = progress_cb or (lambda msg: logging.info("[Ziggart Magnitude] %s", msg))
@@ -1435,14 +1579,52 @@ class ManagedMagnitudeRuntime:
         with self._lock:
             served = self.fetch_served_models()
             matched = self._match_served_model(requested, served)
+            cli_hit: dict[str, Any] | None = None
 
             # Check Magnitude CLI inventory (`models list --json --all`) to resolve local
             # displayName + variantLabel (e.g. Qwen4-35B-A3B-UD-Q8_K_XL -> local:qwen4-35b-a3b-q8_0:...)
             # and wait cleanly while Magnitude finishes background hardware assessment.
             if matched is None:
-                matched, cli_served = self._resolve_model_via_cli_inventory(requested, log=log)
+                matched, cli_served, cli_hit = self._resolve_model_via_cli_inventory(requested, log=log)
                 if cli_served:
                     served = cli_served
+
+            if matched is None and cli_hit is not None:
+                tag, detail = _format_cli_serving_state(cli_hit)
+                cid = str(cli_hit.get("modelId") or requested).strip()
+                ver = _extract_installed_magnitude_version(self._binary_path)
+                if (
+                    allow_runtime_upgrade
+                    and _is_portable_managed_binary(self._binary_path)
+                    and not self._checked_portable_upgrade
+                ):
+                    ver_label = ver or "portable"
+                    log(
+                        f"Magnitude {ver_label} marked local model '{cid}' as '{tag or 'unservable'}'; "
+                        "checking GitHub for a newer portable Magnitude runtime..."
+                    )
+                    if self.maybe_upgrade_portable_runtime(progress_cb=log):
+                        served = self.fetch_served_models()
+                        matched = self._match_served_model(requested, served)
+                        if matched is None:
+                            matched, post_upg_served, cli_hit = self._resolve_model_via_cli_inventory(
+                                requested, log=log
+                            )
+                            if post_upg_served:
+                                served = post_upg_served
+
+                if matched is None and cli_hit is not None:
+                    tag, detail = _format_cli_serving_state(cli_hit)
+                    cid = str(cli_hit.get("modelId") or requested).strip()
+                    ver = _extract_installed_magnitude_version(self._binary_path)
+                    ver_str = f"v{ver}" if ver else "(current runtime)"
+                    detail_part = f": {detail}" if detail else ""
+                    raise MagnitudeBackendError(
+                        f"Local Magnitude model '{cid}' was discovered on disk, but Magnitude {ver_str} "
+                        f"cannot serve it (servingState={tag or 'unservable'}{detail_part}). "
+                        "Check RAM/VRAM fit, verify all split GGUF shards are complete, or update Magnitude "
+                        "to the latest release (delete bin/magnitude/ and re-run with auto_download_runtime=True)."
+                    )
 
             if matched is None:
                 if not auto_pull:
@@ -1488,7 +1670,7 @@ class ManagedMagnitudeRuntime:
                 served = self.fetch_served_models()
                 matched = self._match_served_model(requested, served)
                 if matched is None:
-                    matched, post_served = self._resolve_model_via_cli_inventory(requested, log=log)
+                    matched, post_served, _ = self._resolve_model_via_cli_inventory(requested, log=log)
                     if post_served:
                         served = post_served
 
