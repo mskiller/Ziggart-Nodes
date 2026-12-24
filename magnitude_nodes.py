@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import io
 import json
 import re
@@ -29,6 +30,7 @@ if __package__:
         resolve_preset_model_id,
         scan_local_gguf_folder,
     )
+    from .ziggart.core.vision_session import VisionChatSession
 else:
     from embedded_model import (
         EmbeddedLlamaError,
@@ -46,6 +48,7 @@ else:
         resolve_preset_model_id,
         scan_local_gguf_folder,
     )
+    from ziggart.core.vision_session import VisionChatSession
 
 try:
     from server import PromptServer
@@ -144,8 +147,8 @@ def extract_thinking_and_response(raw_text: str) -> tuple[str, str]:
     return clean, thinking
 
 
-def _frame_to_png_data_uri(frame: np.ndarray, max_dimension: int = 0) -> str:
-    """Convert one HWC float (0..1) image frame to a PNG base64 data URI."""
+def _frame_to_uint8_rgb(frame: np.ndarray, max_dimension: int = 0) -> np.ndarray:
+    """Convert one HWC float (0..1) image frame into an RGB uint8 numpy array."""
     arr = np.asarray(frame)
     if arr.ndim != 3 or arr.shape[-1] not in (1, 3, 4):
         raise ValueError(f"Expected HWC image with 1, 3, or 4 channels; got shape {arr.shape}.")
@@ -157,29 +160,50 @@ def _frame_to_png_data_uri(frame: np.ndarray, max_dimension: int = 0) -> str:
         rgb = u8[..., :3].astype(np.float32)
         alpha = u8[..., 3:4].astype(np.float32) / 255.0
         u8 = (rgb * alpha + 0.5).astype(np.uint8)
-    pil_img = Image.fromarray(u8)
-    if max_dimension > 0 and max(pil_img.size) > max_dimension:
+    if max_dimension > 0 and max(u8.shape[0], u8.shape[1]) > max_dimension:
+        pil_img = Image.fromarray(u8)
         scale = max_dimension / max(pil_img.size)
         pil_img = pil_img.resize(
             (max(1, round(pil_img.width * scale)), max(1, round(pil_img.height * scale))),
             Image.Resampling.LANCZOS,
         )
+        return np.asarray(pil_img, dtype=np.uint8)
+    return u8
+
+
+def _frame_to_png_data_uri(frame: np.ndarray, max_dimension: int = 0) -> str:
+    """Convert one HWC float (0..1) image frame to a PNG base64 data URI."""
+    u8 = _frame_to_uint8_rgb(frame, max_dimension=max_dimension)
+    pil_img = Image.fromarray(u8)
     buf = io.BytesIO()
     pil_img.save(buf, format="PNG", optimize=True)
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
 
 
-def _encode_image_batch_to_data_uris(image: Any, max_image_side: int) -> list[str]:
-    """Encode a ComfyUI IMAGE tensor (`[B, H, W, C]` or `[H, W, C]`) into PNG data URIs."""
+def _frame_to_thumbnail_uri(frame: np.ndarray, max_dimension: int = 384) -> str:
+    """Convert one HWC float (0..1) image frame to a lightweight JPEG thumbnail data URI."""
+    u8 = _frame_to_uint8_rgb(frame, max_dimension=max_dimension)
+    pil_img = Image.fromarray(u8)
+    buf = io.BytesIO()
+    pil_img.save(buf, format="JPEG", quality=82, optimize=True)
+    return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _extract_image_frames(image: Any) -> list[np.ndarray]:
+    """Extract up to `_MAX_BATCH_IMAGES` HWC frames from a ComfyUI IMAGE tensor."""
     if image is None:
         return []
     arr = image.detach().cpu().float().numpy() if hasattr(image, "detach") else np.asarray(image)
     if arr.ndim == 3:
-        frames = [arr]
-    elif arr.ndim == 4:
-        frames = [arr[i] for i in range(min(int(arr.shape[0]), _MAX_BATCH_IMAGES))]
-    else:
-        raise ValueError(f"Expected IMAGE tensor with 3 or 4 dims (HWC or BHWC), got shape {arr.shape}.")
+        return [arr]
+    if arr.ndim == 4:
+        return [arr[i] for i in range(min(int(arr.shape[0]), _MAX_BATCH_IMAGES))]
+    raise ValueError(f"Expected IMAGE tensor with 3 or 4 dims (HWC or BHWC), got shape {arr.shape}.")
+
+
+def _encode_image_batch_to_data_uris(image: Any, max_image_side: int) -> list[str]:
+    """Encode a ComfyUI IMAGE tensor (`[B, H, W, C]` or `[H, W, C]`) into PNG data URIs."""
+    frames = _extract_image_frames(image)
     return [_frame_to_png_data_uri(frame, max_dimension=max(0, int(max_image_side))) for frame in frames]
 
 
@@ -362,17 +386,19 @@ class ZiggartMagnitudeChatVision:
     DESCRIPTION = (
         "Standalone Chat & Vision node for Magnitude MoE models (and any Ziggart VLM loader). "
         "Supports pure text chat, multimodal vision, multi-turn conversation history, "
-        "thinking/reasoning trace separation, Krea2 prompt bundles, and automatic VRAM handoff."
+        "thinking/reasoning trace separation, Krea2 prompt bundles, interactive Review & Chat "
+        "sessions via vision_session, and automatic VRAM handoff."
     )
     CATEGORY = "Ziggart/LLM"
     FUNCTION = "run"
-    RETURN_TYPES = ("STRING", "STRING", "STRING", "STRING")
-    RETURN_NAMES = ("response", "thinking", "history_json", "stats_json")
+    RETURN_TYPES = ("STRING", "STRING", "STRING", "STRING", "ZIGGART_VISION_SESSION")
+    RETURN_NAMES = ("response", "thinking", "history_json", "stats_json", "vision_session")
     OUTPUT_TOOLTIPS = (
         "Clean final response text (thinking tags removed).",
         "Extracted internal reasoning/thinking trace (empty when non-thinking).",
         "JSON array of the active conversation turns.",
         "JSON telemetry (model, tok/s, token counts, timings).",
+        "Vision/chat session snapshot (images, Magnitude VLM config, sampling params, and conversation) for GGUF Vision Prompt Review & Chat.",
     )
 
     @classmethod
@@ -396,7 +422,11 @@ class ZiggartMagnitudeChatVision:
                     "BOOLEAN",
                     {
                         "default": True,
-                        "tooltip": "Release VRAM after generation (respects Magnitude unload_mode).",
+                        "tooltip": (
+                            "Release VRAM after generation (respects Magnitude unload_mode). "
+                            "Tip: set False when chaining into GGUF Vision Prompt Review & Chat "
+                            "(with free_vram_on_continue=True there) to keep the model warm across chat turns."
+                        ),
                     },
                 ),
             },
@@ -476,7 +506,7 @@ class ZiggartMagnitudeChatVision:
         reset_history: bool = False,
         max_image_side: int = 1024,
         unload_comfy_models: bool = True,
-    ) -> tuple[str, str, str, str]:
+    ) -> tuple[str, str, str, str, VisionChatSession]:
         eff_system = (system_prompt or "").strip()
         eff_user = (user_prompt or "").strip()
         eff_max_tokens = int(max_tokens)
@@ -534,11 +564,29 @@ class ZiggartMagnitudeChatVision:
                     _CHAT_HISTORIES.pop(conv_key, None)
                 prior_turns = [dict(m) for m in _CHAT_HISTORIES.get(conv_key, [])]
 
-        image_uris = _encode_image_batch_to_data_uris(image, max_image_side=max_image_side)
+        frames = _extract_image_frames(image)
+        image_uris = [
+            _frame_to_png_data_uri(frame, max_dimension=max(0, int(max_image_side)))
+            for frame in frames
+        ]
+        thumbnail_uri = ""
+        source_image_rgb: np.ndarray | None = None
+        if frames:
+            try:
+                thumbnail_uri = _frame_to_thumbnail_uri(frames[0], max_dimension=384)
+            except Exception:
+                thumbnail_uri = ""
+            try:
+                source_image_rgb = _frame_to_uint8_rgb(frames[0], max_dimension=2048)
+            except Exception:
+                source_image_rgb = None
+
+        visual_parts = [
+            {"type": "image_url", "image_url": {"url": uri}} for uri in image_uris
+        ]
         if image_uris:
             user_content: Any = [{"type": "text", "text": eff_user or "Describe this image."}]
-            for uri in image_uris:
-                user_content.append({"type": "image_url", "image_url": {"url": uri}})
+            user_content.extend(copy.deepcopy(visual_parts))
         else:
             user_content = eff_user
 
@@ -614,11 +662,36 @@ class ZiggartMagnitudeChatVision:
             **stats_snapshot,
         }
 
+        session_messages = copy.deepcopy(messages)
+        session_messages.append({"role": "assistant", "content": response_text})
+        vision_session = VisionChatSession(
+            model_config=vlm_config,
+            unload_comfy_models_before=bool(unload_comfy_models),
+            system_prompt=eff_system,
+            initial_prompt=eff_user,
+            initial_answer=response_text,
+            visual_parts=copy.deepcopy(visual_parts),
+            messages=session_messages,
+            thumbnail_uri=thumbnail_uri,
+            max_tokens=eff_max_tokens,
+            temperature=eff_temp,
+            top_p=eff_top_p,
+            top_k=eff_top_k,
+            seed=int(seed),
+            enable_thinking=bool(eff_enable_thinking),
+            source_image_rgb=source_image_rgb,
+            min_p=eff_min_p,
+            repeat_penalty=eff_repeat_penalty,
+            presence_penalty=eff_presence_penalty,
+            reasoning_effort=eff_reasoning,
+        )
+
         return (
             response_text,
             thinking_text,
             json.dumps(updated_history, ensure_ascii=False),
             json.dumps(stats_payload, ensure_ascii=False),
+            vision_session,
         )
 
 

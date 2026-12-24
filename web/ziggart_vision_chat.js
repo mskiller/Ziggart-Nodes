@@ -231,7 +231,7 @@ function ensureStyles() {
             align-self: flex-end;
             max-width: 94%;
         }
-        .zvc-msg.assistant.initial, .zvc-msg.assistant.refine {
+        .zvc-msg.assistant.initial, .zvc-msg.assistant.refine, .zvc-msg.assistant.chat {
             background: rgba(16, 185, 129, 0.12);
             border-color: rgba(16, 185, 129, 0.36);
             color: var(--fg-color, #e6e8f0);
@@ -597,15 +597,17 @@ function renderWordDiffInto(container, prevText, currText) {
     }
 }
 
-function renderChatLogInto(container, chatLog, streamingState = null) {
+function renderChatLogInto(container, chatLog, streamingState = null, chatMode = "prompt_review") {
+    const isFreeChat = chatMode === "free_chat";
     container.innerHTML = "";
     const hasLog = Array.isArray(chatLog) && chatLog.length > 0;
     const isStreaming = Boolean(streamingState?.active);
     if (!hasLog && !isStreaming) {
         const empty = document.createElement("div");
         empty.className = "zvc-empty";
-        empty.textContent =
-            "Queue the workflow to inspect the Vision prompt here. You can ask questions, request prompt refinements, edit manually, or continue.";
+        empty.textContent = isFreeChat
+            ? "Queue the workflow to chat interactively with the VLM/LLM here (supports Magnitude MoE and GGUF models)."
+            : "Queue the workflow to inspect the Vision prompt here. You can ask questions, request prompt refinements, edit manually, or continue.";
         container.appendChild(empty);
         return;
     }
@@ -620,7 +622,8 @@ function renderChatLogInto(container, chatLog, streamingState = null) {
             const head = document.createElement("div");
             head.className = "zvc-msg-head";
             let label = role === "user" ? "You" : role === "assistant" ? "VLM" : "System";
-            if (mode === "initial") label += " · Initial Prompt";
+            if (mode === "initial") label += isFreeChat ? " · Initial Response" : " · Initial Prompt";
+            else if (mode === "chat") label += role === "user" ? " · Message" : " · Reply";
             else if (mode === "refine") label += role === "user" ? " · Refine Request" : " · Updated Prompt";
             else if (mode === "discuss") label += role === "user" ? " · Question" : " · Answer";
             else if (mode === "undo") label += " · History";
@@ -644,7 +647,12 @@ function renderChatLogInto(container, chatLog, streamingState = null) {
         sDiv.dataset.zvcStreaming = "1";
         const sHead = document.createElement("div");
         sHead.className = "zvc-msg-head";
-        sHead.textContent = streamingState.mode === "discuss" ? "VLM · Streaming Answer..." : "VLM · Streaming Prompt...";
+        sHead.textContent =
+            streamingState.mode === "discuss"
+                ? "VLM · Streaming Answer..."
+                : isFreeChat
+                    ? "VLM · Streaming Reply..."
+                    : "VLM · Streaming Prompt...";
         const sBody = document.createElement("div");
         sBody.className = "zvc-streaming-body";
         sBody.textContent = streamingState.text || "…";
@@ -694,6 +702,7 @@ function createVisionChatController(node) {
         thumbnail_uri: "",
         can_reply: false,
         has_source_image: false,
+        chat_mode: "prompt_review",
         turn_count: 0,
         state_rev: 0,
     };
@@ -1045,6 +1054,34 @@ function createVisionChatController(node) {
         const isThinking = state.status === "thinking";
         const isActive = isWaiting || isThinking;
         const canReplyNow = isWaiting && Boolean(state.can_reply);
+        const isFreeChat = state.chat_mode === "free_chat";
+
+        if (refs.titleTextEl) {
+            refs.titleTextEl.textContent = isFreeChat
+                ? "Ziggart VLM Free Chat"
+                : "GGUF Vision Prompt Review & Chat";
+        }
+        if (refs.promptLabelEl) {
+            refs.promptLabelEl.textContent = isFreeChat
+                ? "Latest Response / Output (editable)"
+                : "Current Prompt (editable)";
+        }
+        if (refs.chatLabelEl) {
+            refs.chatLabelEl.textContent = isFreeChat
+                ? "Conversation"
+                : "Discussion & Refinement Log";
+        }
+        refs.refineBtn.textContent = isFreeChat ? "💬 Send" : "✨ Refine Prompt";
+        refs.refineBtn.title = isFreeChat
+            ? "Send message to the model and update the active output (Ctrl+Enter)"
+            : "Send feedback to the VLM and replace the current prompt with its updated version (Ctrl+Enter)";
+        refs.discussBtn.textContent = isFreeChat ? "📌 Side Question" : "💬 Ask / Discuss";
+        refs.discussBtn.title = isFreeChat
+            ? "Ask a quick side question without changing the active output (Ctrl+Shift+Enter)"
+            : "Ask the VLM a question about the image without overwriting the current prompt (Ctrl+Shift+Enter)";
+        refs.replyBox.placeholder = isFreeChat
+            ? "Type a message to chat with the model... (Ctrl+Enter = Send, Ctrl+Shift+Enter = Side Question)"
+            : "Reply to VLM (e.g. 'Look closer at the background — mention the red neon sign and silver rings')... Ctrl+Enter to Refine";
 
         refs.promptBox.disabled = !isWaiting;
         refs.replyBox.disabled = !canReplyNow;
@@ -1057,7 +1094,7 @@ function createVisionChatController(node) {
         refs.undoBtn.disabled = !isWaiting || !state.can_undo;
 
         populateVersionSelect(refs.versionSelect, state);
-        renderChatLogInto(refs.chatLogEl, state.chat_log, streamingState);
+        renderChatLogInto(refs.chatLogEl, state.chat_log, streamingState, state.chat_mode);
 
         if (refs.diffBox) {
             const versions = Array.isArray(state.versions) ? state.versions : [];
@@ -1116,6 +1153,8 @@ function createVisionChatController(node) {
 
         renderTarget({
             badgeEl,
+            promptLabelEl: promptLabel.querySelector("span") || promptLabel,
+            chatLabelEl: chatLabel,
             promptBox,
             replyBox,
             versionSelect,
@@ -1137,7 +1176,7 @@ function createVisionChatController(node) {
             showError(state.error, false);
         } else if (state.status === "waiting" && !state.can_reply) {
             showError(
-                "Manual review mode: connect vision_session from GGUF Vision Prompt (or a fallback VLM model) to enable Refine / Discuss replies.",
+                "Manual review mode: connect vision_session from GGUF Vision Prompt or Ziggart Magnitude Chat & Vision (or a fallback VLM model) to enable replies.",
                 true
             );
         } else {
@@ -1160,7 +1199,7 @@ function createVisionChatController(node) {
             if (!el) continue;
             let sBody = el.querySelector("[data-zvc-streaming='1'] .zvc-streaming-body");
             if (!sBody) {
-                renderChatLogInto(el, state.chat_log, streamingState);
+                renderChatLogInto(el, state.chat_log, streamingState, state.chat_mode);
             } else {
                 sBody.textContent = streamingState.text;
                 el.scrollTop = el.scrollHeight;
@@ -1412,6 +1451,9 @@ function createVisionChatController(node) {
 
         modalRefs = {
             backdrop,
+            titleTextEl: mTitleText,
+            promptLabelEl: mPromptLabel,
+            chatLabelEl: mChatLabel,
             badgeEl: mBadge,
             promptBox: mPromptBox,
             replyBox: mReplyBox,
@@ -1515,6 +1557,14 @@ function createVisionChatController(node) {
         getQualifiedNodeId() {
             return String(state.node_id || "");
         },
+        syncIdleChatMode(mode) {
+            if (state.status !== "idle") return;
+            const nextMode = String(mode || "").trim().toLowerCase() === "free_chat" ? "free_chat" : "prompt_review";
+            if (state.chat_mode !== nextMode) {
+                state.chat_mode = nextMode;
+                renderAll(false);
+            }
+        },
         destroy() {
             isDestroyed = true;
             closeModal();
@@ -1568,6 +1618,17 @@ app.registerExtension({
 
             const controller = createVisionChatController(node);
             node._ziggartVisionChatController = controller;
+
+            const chatModeWidget = node.widgets?.find((w) => w.name === "chat_mode");
+            if (chatModeWidget) {
+                controller.syncIdleChatMode(chatModeWidget.value);
+                const origChatModeCb = chatModeWidget.callback;
+                chatModeWidget.callback = function () {
+                    const out = origChatModeCb ? origChatModeCb.apply(this, arguments) : undefined;
+                    controller.syncIdleChatMode(chatModeWidget.value);
+                    return out;
+                };
+            }
 
             if (typeof node.addDOMWidget === "function") {
                 const domWidget = node.addDOMWidget("vision_chat_panel", "ziggart_vision_chat", controller.root, {
@@ -1630,6 +1691,10 @@ app.registerExtension({
         const onConfigure = nodeType.prototype.onConfigure;
         nodeType.prototype.onConfigure = function () {
             const r = onConfigure ? onConfigure.apply(this, arguments) : undefined;
+            const chatModeWidget = this.widgets?.find((w) => w.name === "chat_mode");
+            if (chatModeWidget) {
+                this._ziggartVisionChatController?.syncIdleChatMode?.(chatModeWidget.value);
+            }
             if (typeof this._ziggartVisionChatRegister === "function") {
                 this._ziggartVisionChatRegister();
             } else if (this._ziggartVisionChatController && this.id !== undefined && this.id !== null) {

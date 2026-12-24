@@ -313,7 +313,8 @@
         true,
         "",
         "",
-        0
+        0,
+        "prompt_review"
       ]
     },
     {

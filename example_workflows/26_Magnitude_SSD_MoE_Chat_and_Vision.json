@@ -1,8 +1,8 @@
 {
   "id": "ziggart-26-magnitude-ssd-moe-chat-and-vision",
   "revision": 0,
-  "last_node_id": 6,
-  "last_link_id": 4,
+  "last_node_id": 7,
+  "last_link_id": 6,
   "nodes": [
     {
       "id": 1,
@@ -103,10 +103,11 @@
         { "name": "prompt_bundle", "type": "ZIGGART_VLM_PROMPT_BUNDLE", "link": 4 }
       ],
       "outputs": [
-        { "name": "response", "type": "STRING", "links": [], "slot_index": 0 },
+        { "name": "response", "type": "STRING", "links": [5], "slot_index": 0 },
         { "name": "thinking", "type": "STRING", "links": [], "slot_index": 1 },
         { "name": "history_json", "type": "STRING", "links": [], "slot_index": 2 },
-        { "name": "stats_json", "type": "STRING", "links": [], "slot_index": 3 }
+        { "name": "stats_json", "type": "STRING", "links": [], "slot_index": 3 },
+        { "name": "vision_session", "type": "ZIGGART_VISION_SESSION", "links": [6], "slot_index": 4 }
       ],
       "title": "Magnitude Vision Analysis (Multimodal MoE + Template Bundle)",
       "properties": { "Node name for S&R": "ZiggartMagnitudeChatVision" },
@@ -117,7 +118,7 @@
         0.9,
         0,
         "fixed",
-        true,
+        false,
         "You are a helpful, accurate vision-language AI assistant.",
         true,
         "auto",
@@ -129,12 +130,59 @@
       ]
     },
     {
+      "id": 7,
+      "type": "ZiggartGGUFVisionPromptChatGate",
+      "pos": [1050, 100],
+      "size": [480, 560],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [
+        { "name": "prompt_text", "type": "STRING", "link": 5 },
+        { "name": "vision_session", "type": "ZIGGART_VISION_SESSION", "link": 6 }
+      ],
+      "outputs": [
+        { "name": "final_prompt", "type": "STRING", "links": [], "slot_index": 0 },
+        { "name": "chat_history", "type": "STRING", "links": [], "slot_index": 1 },
+        { "name": "turn_count", "type": "INT", "links": [], "slot_index": 2 },
+        { "name": "vision_session", "type": "ZIGGART_VISION_SESSION", "links": [], "slot_index": 3 }
+      ],
+      "title": "Interactive Magnitude Review & Chat (prompt_review / free_chat)",
+      "properties": { "Node name for S&R": "ZiggartGGUFVisionPromptChatGate" },
+      "widgets_values": [
+        "always_pause",
+        true,
+        true,
+        "[Use vision_session]",
+        "[Use vision_session]",
+        "2048",
+        "",
+        0,
+        -1.0,
+        -1.0,
+        -1,
+        -1,
+        "randomize",
+        "inherit",
+        8192,
+        -1,
+        14,
+        true,
+        true,
+        true,
+        "",
+        "",
+        0,
+        "free_chat"
+      ]
+    },
+    {
       "id": 4,
       "type": "ZiggartMagnitudeChatVision",
       "pos": [560, 610],
       "size": [440, 420],
       "flags": {},
-      "order": 4,
+      "order": 5,
       "mode": 0,
       "inputs": [
         { "name": "vlm_config", "type": "GGUF_VL_MODEL", "link": 3 }
@@ -143,7 +191,8 @@
         { "name": "response", "type": "STRING", "links": [], "slot_index": 0 },
         { "name": "thinking", "type": "STRING", "links": [], "slot_index": 1 },
         { "name": "history_json", "type": "STRING", "links": [], "slot_index": 2 },
-        { "name": "stats_json", "type": "STRING", "links": [], "slot_index": 3 }
+        { "name": "stats_json", "type": "STRING", "links": [], "slot_index": 3 },
+        { "name": "vision_session", "type": "ZIGGART_VISION_SESSION", "links": [], "slot_index": 4 }
       ],
       "title": "Magnitude Pure Text Chat (No Image)",
       "properties": { "Node name for S&R": "ZiggartMagnitudeChatVision" },
@@ -168,14 +217,14 @@
     {
       "id": 5,
       "type": "Note",
-      "pos": [1050, 120],
-      "size": [380, 290],
+      "pos": [1050, 700],
+      "size": [480, 300],
       "flags": {},
-      "order": 5,
+      "order": 6,
       "mode": 0,
       "properties": {},
       "widgets_values": [
-        "Magnitude SSD-Tiered MoE Workflow (Zero-Install):\n\n1. On first run, ZiggartMagnitudeMoELoader automatically downloads & SHA-256 verifies the portable Magnitude runtime into Ziggart-nodes/bin/magnitude/.\n2. Set ssd_models_dir to your fastest NVMe drive to store large MoEs (Qwen4 35B-A3B, Gemma 4 26B-A4B, Qwen3.8 Flash Next 180B-A6B, Nemotron 3.5 Super VL 120B-A12B, GLM-5.3 Flash 321B-A18B, Inkling 2 Small, DeepSeek V4.1 Flash, NemoChonk-Nano 95B-A7B, or Muse-Glimmer 1.5 30B).\n3. Branch A wires ZiggartGGUFVisionPromptTemplates (27 presets) via 1-wire prompt_bundle into ZiggartMagnitudeChatVision with an image; Branch B runs pure text chat.\n4. You can also wire ZiggartMagnitudeMoELoader directly into ZiggartGGUFVisionPrompt, ZiggartGGUFVisionPromptChatGate, or ZiggartBatchFolderVisionCaptioner!"
+        "Magnitude SSD-Tiered MoE Workflow (Zero-Install):\n\n1. On first run, ZiggartMagnitudeMoELoader automatically downloads & SHA-256 verifies the portable Magnitude runtime into Ziggart-nodes/bin/magnitude/.\n2. Set ssd_models_dir to your fastest NVMe drive to store large MoEs (Qwen4 35B-A3B, Gemma 4 26B-A4B, Qwen3.8 Flash Next 180B-A6B, Nemotron 3.5 Super VL 120B-A12B, GLM-5.3 Flash 321B-A18B, Inkling 2 Small, DeepSeek V4.1 Flash, NemoChonk-Nano 95B-A7B, or Muse-Glimmer 1.5 30B).\n3. Branch A wires ZiggartGGUFVisionPromptTemplates (27 presets) via 1-wire prompt_bundle into ZiggartMagnitudeChatVision (unload_after_run=False) and chains response + vision_session directly into ZiggartGGUFVisionPromptChatGate (free_vram_on_continue=True, chat_mode='free_chat' or 'prompt_review') for interactive multi-turn chat!\n4. Branch B runs standalone pure text chat (also exports vision_session if you want interactive text-only free_chat)."
       ]
     }
   ],
@@ -183,7 +232,9 @@
     [1, 2, 0, 3, 0, "GGUF_VL_MODEL"],
     [2, 1, 0, 3, 1, "IMAGE"],
     [3, 2, 0, 4, 0, "GGUF_VL_MODEL"],
-    [4, 6, 11, 3, 2, "ZIGGART_VLM_PROMPT_BUNDLE"]
+    [4, 6, 11, 3, 2, "ZIGGART_VLM_PROMPT_BUNDLE"],
+    [5, 3, 0, 7, 0, "STRING"],
+    [6, 3, 4, 7, 1, "ZIGGART_VISION_SESSION"]
   ],
   "groups": [],
   "config": {},

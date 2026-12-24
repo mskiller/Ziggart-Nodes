@@ -219,7 +219,7 @@ def test_magnitude_chat_vision_text_vision_history_bundle_and_unload(monkeypatch
     monkeypatch.setattr(em.MODEL_MANAGER, "unload", fake_unload)
 
     # 1. Pure text chat + conversation persistence
-    resp, think, hist_json, stats_json = node.run(
+    resp, think, hist_json, stats_json, vision_sess = node.run(
         vlm_config=cfg,
         user_prompt="Hi there",
         max_tokens=512,
@@ -232,6 +232,12 @@ def test_magnitude_chat_vision_text_vision_history_bundle_and_unload(monkeypatch
     )
     assert resp == "Hello from Magnitude MoE!"
     assert think == "reasoning trace"
+    assert vision_sess.model_config is cfg
+    assert vision_sess.visual_parts == []
+    assert vision_sess.thumbnail_uri == ""
+    assert vision_sess.source_image_rgb is None
+    assert vision_sess.initial_answer == "Hello from Magnitude MoE!"
+    assert vision_sess.messages[-1] == {"role": "assistant", "content": "Hello from Magnitude MoE!"}
     hist = json.loads(hist_json)
     assert len(hist) == 2
     assert hist[0]["role"] == "user"
@@ -254,7 +260,7 @@ def test_magnitude_chat_vision_text_vision_history_bundle_and_unload(monkeypatch
         "presence_penalty": 1.5,
         "max_tokens": 2048,
     }
-    resp2, _, hist_json2, _ = node.run(
+    resp2, _, hist_json2, _, vision_sess2 = node.run(
         vlm_config=cfg,
         user_prompt="Now inspect this image",
         max_tokens=512,
@@ -269,6 +275,20 @@ def test_magnitude_chat_vision_text_vision_history_bundle_and_unload(monkeypatch
         reset_history=False,
     )
     assert resp2 == "Hello from Magnitude MoE!"
+    assert len(vision_sess2.visual_parts) == 1
+    assert vision_sess2.visual_parts[0]["type"] == "image_url"
+    assert vision_sess2.thumbnail_uri.startswith("data:image/jpeg;base64,")
+    assert vision_sess2.source_image_rgb is not None
+    assert vision_sess2.source_image_rgb.shape == (64, 64, 3)
+    assert vision_sess2.temperature == 1.0
+    assert vision_sess2.top_p == 0.95
+    assert vision_sess2.top_k == 20
+    assert vision_sess2.min_p == 0.0
+    assert vision_sess2.repeat_penalty == 1.0
+    assert vision_sess2.presence_penalty == 1.5
+    assert vision_sess2.max_tokens == 2048
+    assert vision_sess2.enable_thinking is True
+    assert vision_sess2.reasoning_effort == "high"
     last_chat = [c for c in calls if c["op"] == "chat"][-1]
     assert last_chat["messages"][0]["content"] == "Bundle system prompt"
     # Previous 2 turns + new user turn -> system + 3 messages
@@ -445,3 +465,148 @@ def test_magnitude_chat_vision_bundle_default_user_prompt_top_k_and_effort_off(
     )
     assert seen[-1]["messages"][0]["content"] == "Bundle sys"
     assert seen[-1]["messages"][1]["content"] == "Bundle Krea2 user prompt"
+
+
+def test_magnitude_chat_vision_outputs_vision_session_and_chains_into_chat_gate(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import threading
+    import time
+    import numpy as np
+    import __init__ as root_pkg
+    import embedded_model as em
+    import magnitude_nodes as mn
+
+    assert mn.ZiggartMagnitudeChatVision.RETURN_TYPES == (
+        "STRING",
+        "STRING",
+        "STRING",
+        "STRING",
+        "ZIGGART_VISION_SESSION",
+    )
+    assert mn.ZiggartMagnitudeChatVision.RETURN_NAMES == (
+        "response",
+        "thinking",
+        "history_json",
+        "stats_json",
+        "vision_session",
+    )
+
+    loader = mn.ZiggartMagnitudeMoELoader()
+    (cfg,) = loader.create_config(
+        model_preset="Qwen4 35B-A3B (MoE · Vision + Chat)",
+        context_size=16384,
+        unload_mode="stop_model",
+    )
+
+    events: list[str] = []
+    chat_calls: list[tuple[list[dict], dict]] = []
+
+    def fake_load(c, unload_comfy_models=True, force_reload=False):
+        events.append(f"load:{c.backend}:{c.api_model}")
+
+    def fake_chat(messages, **kw):
+        chat_calls.append((messages, kw))
+        return "Initial Magnitude caption."
+
+    def fake_chat_stream(messages, **kw):
+        chat_calls.append((messages, kw))
+        on_token = kw.get("on_token")
+        reply = "Follow-up Magnitude reply with neon sign."
+        if on_token:
+            on_token(reply)
+        return reply
+
+    def fake_unload():
+        events.append("unload")
+
+    monkeypatch.setattr(em.MODEL_MANAGER, "load", fake_load)
+    monkeypatch.setattr(em.MODEL_MANAGER, "chat", fake_chat)
+    monkeypatch.setattr(em.MODEL_MANAGER, "chat_stream", fake_chat_stream)
+    monkeypatch.setattr(em.MODEL_MANAGER, "unload", fake_unload)
+
+    # Also patch the package-imported nodes.MODEL_MANAGER used by ZiggartGGUFVisionPromptChatGate
+    gate_cls = root_pkg.NODE_CLASS_MAPPINGS["ZiggartGGUFVisionPromptChatGate"]
+    nodes_mod = __import__(gate_cls.__module__, fromlist=["*"])
+    monkeypatch.setattr(nodes_mod.MODEL_MANAGER, "load", fake_load)
+    monkeypatch.setattr(nodes_mod.MODEL_MANAGER, "chat", fake_chat)
+    monkeypatch.setattr(nodes_mod.MODEL_MANAGER, "chat_stream", fake_chat_stream)
+    monkeypatch.setattr(nodes_mod.MODEL_MANAGER, "unload", fake_unload)
+
+    img = np.zeros((1, 32, 32, 3), dtype=np.float32)
+    chat_node = mn.ZiggartMagnitudeChatVision()
+    resp, _think, _hist, _stats, session = chat_node.run(
+        vlm_config=cfg,
+        user_prompt="Describe this scene",
+        max_tokens=1024,
+        temperature=0.8,
+        top_p=0.95,
+        seed=7,
+        unload_after_run=False,
+        image=img,
+        thinking_mode="thinking",
+        reasoning_effort="medium",
+    )
+    assert resp == "Initial Magnitude caption."
+    assert "unload" not in events  # Kept warm for interactive chat gate
+
+    gate = gate_cls()
+    holder: dict = {}
+
+    def worker():
+        holder["out"] = gate.review(
+            prompt_text=resp,
+            pause_mode="always_pause",
+            free_vram_on_continue=True,
+            keep_full_history=True,
+            vision_session=session,
+            chat_mode="free_chat",
+            unique_id="node_mag_chain",
+        )
+
+    t = threading.Thread(target=worker, daemon=True)
+    t.start()
+
+    deadline = time.monotonic() + 3.0
+    st = {}
+    while time.monotonic() < deadline:
+        st = nodes_mod.get_vision_chat_state("node_mag_chain")
+        if st.get("status") == "waiting":
+            break
+        time.sleep(0.02)
+    assert st["status"] == "waiting"
+    assert st["can_reply"] is True
+    assert st["chat_mode"] == "free_chat"
+    assert st["thumbnail_uri"].startswith("data:image/jpeg;base64,")
+    assert st["has_source_image"] is True
+
+    token = st["session_token"]
+    res = nodes_mod.submit_vision_chat_action(
+        "node_mag_chain",
+        "chat",
+        {"message": "Can you describe the neon sign on the left?", "session_token": token},
+    )
+    assert res["ok"] is True
+
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        st = nodes_mod.get_vision_chat_state("node_mag_chain")
+        if st.get("status") == "waiting" and st.get("turn_count", 0) >= 1:
+            break
+        time.sleep(0.02)
+    assert st["turn_count"] == 1
+    assert st["current_prompt"] == "Follow-up Magnitude reply with neon sign."
+    # In free_chat, the user's message is sent naturally without prompt-rewriting wrappers
+    assert chat_calls[-1][0][-1]["content"] == "Can you describe the neon sign on the left?"
+    assert chat_calls[-1][1]["reasoning_effort"] == "medium"
+
+    nodes_mod.submit_vision_chat_action("node_mag_chain", "continue", {"session_token": token})
+    t.join(timeout=3.0)
+    assert not t.is_alive()
+
+    final_text, transcript, turn_count, out_sess = holder["out"]
+    assert final_text == "Follow-up Magnitude reply with neon sign."
+    assert turn_count == 1
+    assert "CHAT" in transcript.upper()
+    assert out_sess.model_config.backend == "magnitude"
+    assert events.count("unload") == 1

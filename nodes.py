@@ -58,6 +58,7 @@ from .embedded_model import (
 from .ziggart.api.vlm_routes import register_ziggart_api_routes
 from .ziggart.core.http_auth import require_local_or_token
 from .ziggart.core.manifests import record_manifest
+from .ziggart.core.vision_session import VisionChatSession, is_vision_chat_session
 
 
 MODEL_FOLDER = "llm_gguf"
@@ -479,30 +480,8 @@ def _resolve_caption_prompts(
     return eff_sys, eff_prompt
 
 
-@dataclass(frozen=True)
-class VisionChatSession:
-    """Immutable snapshot of a GGUF Vision Prompt run for multi-turn interactive review & chat."""
-
-    model_config: ModelConfig
-    unload_comfy_models_before: bool = True
-    system_prompt: str = ""
-    initial_prompt: str = ""
-    initial_answer: str = ""
-    visual_parts: list[dict[str, Any]] = field(default_factory=list)
-    messages: list[dict[str, Any]] = field(default_factory=list)
-    thumbnail_uri: str = ""
-    max_tokens: int = 1024
-    temperature: float = 0.2
-    top_p: float = 0.9
-    top_k: int = 40
-    seed: int = -1
-    enable_thinking: bool = False
-    source_image_rgb: Any = None
-    min_p: float | None = None
-    repeat_penalty: float | None = None
-    presence_penalty: float | None = None
-    state_rev: int = 0
-    reasoning_effort: str = "auto"
+# VisionChatSession is defined in ziggart.core.vision_session and re-exported here
+# for backward compatibility across Ziggart Vision/Magnitude nodes and tests.
 
 
 def _resolve_vlm_node_config(
@@ -2238,22 +2217,30 @@ class _ActiveVisionChatSession:
         thumbnail_uri: str,
         can_reply: bool,
         source_image_rgb: Any = None,
+        chat_mode: str = "prompt_review",
     ) -> None:
         self.node_id = str(node_id)
         self.session_token = uuid.uuid4().hex
         self.action_queue: queue.Queue[dict[str, Any]] = queue.Queue()
         self.stop_event = threading.Event()
         self.lock = threading.RLock()
+        self.chat_mode: str = (
+            "free_chat" if str(chat_mode or "").strip().lower() == "free_chat" else "prompt_review"
+        )
         self.status: str = "waiting"
         self.error_message: str = ""
         self.initial_prompt_value: str = initial_prompt
         self.current_prompt: str = initial_prompt
+        init_note = "Initial response" if self.chat_mode == "free_chat" else "Initial vision output"
+        empty_placeholder = (
+            "(empty initial response)" if self.chat_mode == "free_chat" else "(empty initial prompt)"
+        )
         self.versions: list[dict[str, Any]] = [
             {
                 "version": 1,
                 "prompt": initial_prompt,
                 "source": "initial",
-                "note": "Initial vision output",
+                "note": init_note,
             }
         ]
         self.active_version_index: int = 0
@@ -2261,7 +2248,7 @@ class _ActiveVisionChatSession:
             {
                 "role": "assistant",
                 "mode": "initial",
-                "content": initial_prompt or "(empty initial prompt)",
+                "content": initial_prompt or empty_placeholder,
                 "version": 1,
             }
         ]
@@ -2276,21 +2263,23 @@ class _ActiveVisionChatSession:
         self.state_rev: int = 0
 
     def reset_context(self) -> None:
-        """Prunes prior follow-up turns back to the initial visual context + current active prompt."""
+        """Prunes prior follow-up turns back to the initial context + current active text."""
         with self.lock:
             base_msgs = copy.deepcopy(self.initial_llm_messages)
             if base_msgs and base_msgs[-1].get("role") == "assistant":
                 base_msgs[-1]["content"] = self.current_prompt
-            else:
+            elif self.current_prompt or self.chat_mode != "free_chat":
                 base_msgs.append({"role": "assistant", "content": self.current_prompt})
             self.llm_messages = base_msgs
             self.error_message = ""
             ver = int(self.versions[self.active_version_index]["version"]) if self.versions else 1
+            origin_desc = "original image" if self.visual_parts else "initial context"
+            item_desc = "active response" if self.chat_mode == "free_chat" else "active prompt"
             self.chat_log.append(
                 {
                     "role": "system",
                     "mode": "undo",
-                    "content": f"Reset conversation context to v{ver} (kept original image + active prompt).",
+                    "content": f"Reset conversation context to v{ver} (kept {origin_desc} + {item_desc}).",
                     "version": ver,
                 }
             )
@@ -2401,6 +2390,7 @@ class _ActiveVisionChatSession:
                 "thumbnail_uri": self.thumbnail_uri,
                 "can_reply": self.can_reply,
                 "has_source_image": self.source_image_rgb is not None,
+                "chat_mode": self.chat_mode,
                 "turn_count": self.turn_count,
                 "state_rev": self.state_rev,
             }
@@ -2434,6 +2424,7 @@ def get_vision_chat_state(node_id: Any, include_token: bool = True) -> dict[str,
         "thumbnail_uri": "",
         "can_reply": False,
         "has_source_image": False,
+        "chat_mode": "prompt_review",
         "turn_count": 0,
         "state_rev": 0,
     }
@@ -2516,7 +2507,8 @@ def submit_vision_chat_action(
             session.stop_event.set()
             return {"ok": True, "state": session.to_client_state()}
 
-        if act in ("refine", "discuss"):
+        if act in ("refine", "discuss", "chat"):
+            effective_act = "refine" if act == "chat" else act
             if session.status != "waiting":
                 return {
                     "ok": False,
@@ -2528,7 +2520,7 @@ def submit_vision_chat_action(
                     "ok": False,
                     "error": (
                         "No VLM session or model configured. Connect vision_session from GGUF Vision Prompt "
-                        "(or provide vlm_config / model + mmproj) to enable replies."
+                        "or Ziggart Magnitude Chat & Vision (or provide vlm_config / model + mmproj) to enable replies."
                     ),
                     "state": session.to_client_state(),
                 }
@@ -2547,7 +2539,7 @@ def submit_vision_chat_action(
             _send_vision_chat_state(state)
             session.action_queue.put(
                 {
-                    "action": act,
+                    "action": effective_act,
                     "message": message,
                     "prompt": data.get("prompt"),
                     "focus_box": data.get("focus_box"),
@@ -2596,11 +2588,12 @@ class ZiggartGGUFVisionPromptChatGate:
     """
 
     DESCRIPTION = (
-        "Pauses workflow execution after GGUF Vision Prompt so you can inspect the generated prompt, "
-        "discuss missed details with the local VLM ('Ask / Discuss'), request updated prompt passes "
-        "('Refine Prompt'), manually edit or undo versions, and click 'Continue Workflow' when satisfied. "
-        "Tip: set free_vram_after=False on GGUF Vision Prompt and leave free_vram_on_continue=True here "
-        "for fast multi-turn replies with clean VRAM release before diffusion."
+        "Pauses workflow execution after GGUF Vision Prompt or Ziggart Magnitude Chat & Vision so you can "
+        "inspect the generated output, discuss details ('Ask / Discuss'), refine prompts ('Refine Prompt'), "
+        "or hold a natural multi-turn conversation (chat_mode='free_chat', vision or text-only), manually edit "
+        "or undo versions, and click 'Continue Workflow' when satisfied. "
+        "Tip: set free_vram_after=False (or unload_after_run=False on Magnitude Chat & Vision) and leave "
+        "free_vram_on_continue=True here for fast multi-turn replies with clean VRAM release before diffusion."
     )
     CATEGORY = "Ziggart/LLM"
     FUNCTION = "review"
@@ -2625,7 +2618,7 @@ class ZiggartGGUFVisionPromptChatGate:
                         "default": "",
                         "multiline": True,
                         "forceInput": True,
-                        "tooltip": "Connect 'answer' from GGUF Vision Prompt (or any upstream prompt node).",
+                        "tooltip": "Connect 'answer' from GGUF Vision Prompt, 'response' from Ziggart Magnitude Chat & Vision, or any upstream text node.",
                     },
                 ),
                 "pause_mode": (
@@ -2654,7 +2647,7 @@ class ZiggartGGUFVisionPromptChatGate:
                 "vision_session": (
                     "ZIGGART_VISION_SESSION",
                     {
-                        "tooltip": "Connect 'vision_session' from GGUF Vision Prompt to auto-supply image(s), model config, and initial context.",
+                        "tooltip": "Connect 'vision_session' from GGUF Vision Prompt or Ziggart Magnitude Chat & Vision to auto-supply image(s), model config, sampling params, and initial context.",
                     },
                 ),
                 "image": (
@@ -2769,6 +2762,18 @@ class ZiggartGGUFVisionPromptChatGate:
                         "tooltip": "0 = wait indefinitely until you click Continue/Cancel or interrupt ComfyUI; >0 = auto-continue with current prompt after N seconds.",
                     },
                 ),
+                "chat_mode": (
+                    ["prompt_review", "free_chat"],
+                    {
+                        "default": "prompt_review",
+                        "tooltip": (
+                            "'prompt_review': interactive vision/prompt refinement (Refine Prompt rewrites the prompt, "
+                            "Ask / Discuss answers without overwriting). "
+                            "'free_chat': natural multi-turn chat with the model (vision or text-only, e.g. Magnitude MoE) "
+                            "without prompt-rewriting wrappers; each reply updates the active output."
+                        ),
+                    },
+                ),
             },
             "hidden": {
                 "unique_id": "UNIQUE_ID",
@@ -2813,8 +2818,12 @@ class ZiggartGGUFVisionPromptChatGate:
         unload_comfy_models_before: bool,
         model_path_override: str,
         mmproj_path_override: str,
+        chat_mode: str = "prompt_review",
     ) -> dict[str, Any]:
-        base = vision_session if isinstance(vision_session, VisionChatSession) else None
+        base = vision_session if is_vision_chat_session(vision_session) else None
+        eff_chat_mode = (
+            "free_chat" if str(chat_mode or "").strip().lower() == "free_chat" else "prompt_review"
+        )
 
         active_config: ModelConfig | None = None
         if isinstance(vlm_config, ModelConfig):
@@ -2861,10 +2870,18 @@ class ZiggartGGUFVisionPromptChatGate:
             thumbnail_uri = base.thumbnail_uri
             source_image_rgb = getattr(base, "source_image_rgb", None)
 
-        default_sys = (
-            "You are an expert image prompt writer and visual analyst. Inspect the provided image(s) carefully, "
-            "follow the user's corrections accurately, and do not invent unseen details unless the user explicitly asks for them."
-        )
+        if eff_chat_mode == "free_chat":
+            default_sys = "You are a helpful, accurate AI assistant."
+        elif visual_parts:
+            default_sys = (
+                "You are an expert image prompt writer and visual analyst. Inspect the provided image(s) carefully, "
+                "follow the user's corrections accurately, and do not invent unseen details unless the user explicitly asks for them."
+            )
+        else:
+            default_sys = (
+                "You are an expert image prompt writer. Follow the user's corrections accurately and preserve "
+                "valid details unless the user explicitly asks to change or remove them."
+            )
         if system_prompt_override.strip():
             eff_system_prompt = system_prompt_override.strip()
         elif base is not None and base.system_prompt.strip():
@@ -2881,29 +2898,45 @@ class ZiggartGGUFVisionPromptChatGate:
                     llm_messages.insert(0, {"role": "system", "content": eff_system_prompt})
             if llm_messages and llm_messages[-1].get("role") == "assistant":
                 llm_messages[-1]["content"] = initial_prompt
-            else:
+            elif initial_prompt or eff_chat_mode != "free_chat":
                 llm_messages.append({"role": "assistant", "content": initial_prompt})
         else:
             llm_messages = []
             if eff_system_prompt:
                 llm_messages.append({"role": "system", "content": eff_system_prompt})
-            if visual_parts:
-                user_content: list[dict[str, Any]] = [
-                    {
-                        "type": "text",
-                        "text": "Turn this image into a detailed image-generation prompt.\n\nMain image:",
-                    }
-                ]
-                user_content.extend(copy.deepcopy(visual_parts))
-                llm_messages.append({"role": "user", "content": user_content})
+            if eff_chat_mode == "free_chat":
+                if visual_parts:
+                    user_content: list[dict[str, Any]] = [
+                        {
+                            "type": "text",
+                            "text": "Describe or discuss this image.\n\nMain image:",
+                        }
+                    ]
+                    user_content.extend(copy.deepcopy(visual_parts))
+                    llm_messages.append({"role": "user", "content": user_content})
+                    if initial_prompt:
+                        llm_messages.append({"role": "assistant", "content": initial_prompt})
+                elif initial_prompt:
+                    llm_messages.append({"role": "user", "content": "Continue the conversation."})
+                    llm_messages.append({"role": "assistant", "content": initial_prompt})
             else:
-                llm_messages.append(
-                    {
-                        "role": "user",
-                        "content": "Review and refine the following image-generation prompt as requested.",
-                    }
-                )
-            llm_messages.append({"role": "assistant", "content": initial_prompt})
+                if visual_parts:
+                    user_content = [
+                        {
+                            "type": "text",
+                            "text": "Turn this image into a detailed image-generation prompt.\n\nMain image:",
+                        }
+                    ]
+                    user_content.extend(copy.deepcopy(visual_parts))
+                    llm_messages.append({"role": "user", "content": user_content})
+                else:
+                    llm_messages.append(
+                        {
+                            "role": "user",
+                            "content": "Review and refine the following image-generation prompt as requested.",
+                        }
+                    )
+                llm_messages.append({"role": "assistant", "content": initial_prompt})
 
         eff_max_tokens = int(max_tokens) if int(max_tokens) > 0 else (base.max_tokens if base else 1024)
         eff_temperature = float(temperature) if float(temperature) >= 0.0 else (base.temperature if base else 0.2)
@@ -2953,24 +2986,47 @@ class ZiggartGGUFVisionPromptChatGate:
         keep_full_history: bool,
         focus_parts: list[dict[str, Any]] | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-        if mode == "discuss":
-            formatted_user = (
-                "The user has a question or observation about the image(s) or current prompt. "
-                "Re-examine the image(s) carefully and answer concisely and factually. "
-                "Do NOT rewrite the entire prompt unless the user asks you to.\n\n"
-                f"Current prompt:\n{session.current_prompt or '(empty)'}\n\n"
-                f"User message:\n{user_message}"
-            )
+        has_images = bool(session.visual_parts)
+        if session.chat_mode == "free_chat":
+            formatted_user = user_message
+        elif mode == "discuss":
+            if has_images:
+                formatted_user = (
+                    "The user has a question or observation about the image(s) or current prompt. "
+                    "Re-examine the image(s) carefully and answer concisely and factually. "
+                    "Do NOT rewrite the entire prompt unless the user asks you to.\n\n"
+                    f"Current prompt:\n{session.current_prompt or '(empty)'}\n\n"
+                    f"User message:\n{user_message}"
+                )
+            else:
+                formatted_user = (
+                    "The user has a question or observation about the current prompt. "
+                    "Answer concisely and factually. "
+                    "Do NOT rewrite the entire prompt unless the user asks you to.\n\n"
+                    f"Current prompt:\n{session.current_prompt or '(empty)'}\n\n"
+                    f"User message:\n{user_message}"
+                )
         else:
-            formatted_user = (
-                "Re-examine the image(s) carefully and update the image-generation prompt to incorporate "
-                "the user's feedback below. Preserve accurate details from the current prompt unless the "
-                "user asked to change or remove them.\n\n"
-                f"Current prompt:\n{session.current_prompt or '(empty)'}\n\n"
-                f"User feedback:\n{user_message}\n\n"
-                "Output ONLY the complete updated image-generation prompt ready for generation, "
-                "with no explanations or preamble."
-            )
+            if has_images:
+                formatted_user = (
+                    "Re-examine the image(s) carefully and update the image-generation prompt to incorporate "
+                    "the user's feedback below. Preserve accurate details from the current prompt unless the "
+                    "user asked to change or remove them.\n\n"
+                    f"Current prompt:\n{session.current_prompt or '(empty)'}\n\n"
+                    f"User feedback:\n{user_message}\n\n"
+                    "Output ONLY the complete updated image-generation prompt ready for generation, "
+                    "with no explanations or preamble."
+                )
+            else:
+                formatted_user = (
+                    "Update the prompt to incorporate the user's feedback below. "
+                    "Preserve accurate details from the current prompt unless the "
+                    "user asked to change or remove them.\n\n"
+                    f"Current prompt:\n{session.current_prompt or '(empty)'}\n\n"
+                    f"User feedback:\n{user_message}\n\n"
+                    "Output ONLY the complete updated prompt, "
+                    "with no explanations or preamble."
+                )
 
         if focus_parts:
             user_entry: dict[str, Any] = {
@@ -2985,11 +3041,20 @@ class ZiggartGGUFVisionPromptChatGate:
             messages.append(user_entry)
             return messages, user_entry
 
-        # Stateless mode: always attach the original image(s) fresh alongside current_prompt + user feedback
+        # Stateless mode: always attach the original image(s) fresh alongside latest turn
         messages = []
         if session.system_prompt:
             messages.append({"role": "system", "content": session.system_prompt})
-        if session.visual_parts or focus_parts:
+        if session.chat_mode == "free_chat" and session.current_prompt:
+            if session.visual_parts:
+                init_content: list[dict[str, Any]] = [{"type": "text", "text": "Reference image:"}]
+                init_content.extend(copy.deepcopy(session.visual_parts))
+                messages.append({"role": "user", "content": init_content})
+            else:
+                messages.append({"role": "user", "content": "Previous message."})
+            messages.append({"role": "assistant", "content": session.current_prompt})
+            messages.append(user_entry)
+        elif session.visual_parts or focus_parts:
             content: list[dict[str, Any]] = [
                 {"type": "text", "text": formatted_user + ("\n\nMain image:" if session.visual_parts else "")}
             ]
@@ -3032,8 +3097,12 @@ class ZiggartGGUFVisionPromptChatGate:
         model_path_override: str = "",
         mmproj_path_override: str = "",
         timeout_seconds: int = 0,
+        chat_mode: str = "prompt_review",
         unique_id: Any = None,
     ):
+        eff_chat_mode = (
+            "free_chat" if str(chat_mode or "").strip().lower() == "free_chat" else "prompt_review"
+        )
         initial_prompt = str(prompt_text or "").strip()
         ctx = self._resolve_reply_context(
             initial_prompt=initial_prompt,
@@ -3060,6 +3129,7 @@ class ZiggartGGUFVisionPromptChatGate:
             unload_comfy_models_before=unload_comfy_models_before,
             model_path_override=model_path_override,
             mmproj_path_override=mmproj_path_override,
+            chat_mode=eff_chat_mode,
         )
 
         def _make_output_session(final_prompt_str: str, messages_list: list[dict[str, Any]]) -> VisionChatSession | None:
@@ -3117,6 +3187,7 @@ class ZiggartGGUFVisionPromptChatGate:
                 "thumbnail_uri": ctx["thumbnail_uri"],
                 "can_reply": ctx["config"] is not None,
                 "has_source_image": ctx["source_image_rgb"] is not None,
+                "chat_mode": eff_chat_mode,
                 "turn_count": 0,
                 "state_rev": 1,
             }
@@ -3135,6 +3206,7 @@ class ZiggartGGUFVisionPromptChatGate:
             thumbnail_uri=ctx["thumbnail_uri"],
             can_reply=ctx["config"] is not None,
             source_image_rgb=ctx["source_image_rgb"],
+            chat_mode=eff_chat_mode,
         )
 
         with _VISION_CHAT_LOCK:
@@ -3305,25 +3377,33 @@ class ZiggartGGUFVisionPromptChatGate:
                                 session.llm_messages.append(compact_user_entry)
                                 session.llm_messages.append({"role": "assistant", "content": reply_text})
                                 user_note = f"{user_msg} [region focus]" if focus_parts else user_msg
+                                is_free = session.chat_mode == "free_chat"
+                                user_log_mode = "chat" if (is_free and action == "refine") else action
                                 session.chat_log.append(
                                     {
                                         "role": "user",
-                                        "mode": action,
+                                        "mode": user_log_mode,
                                         "content": user_note,
                                         "version": None,
                                     }
                                 )
                                 if action == "refine":
                                     note_suffix = " · stopped early" if was_stopped else ""
+                                    reply_source = "chat" if is_free else "refine"
+                                    reply_note = (
+                                        f"Chat Reply (turn {session.turn_count}{note_suffix})"
+                                        if is_free
+                                        else f"VLM Refine (turn {session.turn_count}{note_suffix})"
+                                    )
                                     new_ver = session.record_prompt_version(
                                         reply_text,
-                                        source="refine",
-                                        note=f"VLM Refine (turn {session.turn_count}{note_suffix})",
+                                        source=reply_source,
+                                        note=reply_note,
                                     )
                                     session.chat_log.append(
                                         {
                                             "role": "assistant",
-                                            "mode": "refine",
+                                            "mode": reply_source,
                                             "content": reply_text,
                                             "version": new_ver,
                                         }

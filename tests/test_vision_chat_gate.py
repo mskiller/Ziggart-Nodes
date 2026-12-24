@@ -502,6 +502,154 @@ class VisionPromptChatGateTests(unittest.TestCase):
         for a, b in zip(revs, revs[1:]):
             self.assertGreater(b, a, f"Expected strictly increasing state_rev sequence, got {revs}")
 
+    def test_chat_mode_input_appended_last_for_workflow_compat(self):
+        opt = nodes.ZiggartGGUFVisionPromptChatGate.INPUT_TYPES()["optional"]
+        keys = list(opt.keys())
+        self.assertEqual(keys[-1], "chat_mode")
+        self.assertEqual(opt["chat_mode"][0], ["prompt_review", "free_chat"])
+        self.assertEqual(opt["chat_mode"][1]["default"], "prompt_review")
+
+    def test_free_chat_mode_natural_messages_and_side_question(self):
+        fake = FakeModelManager(
+            responses=[
+                "Sure! In cyberpunk lighting, cyan rim lights contrast nicely with warm sodium lamps.",
+                "Sodium lamps typically sit around 2200K.",
+            ]
+        )
+        nodes.MODEL_MANAGER = fake
+        cfg = embedded_model.ModelConfig(
+            backend="magnitude",
+            api_model="qwen4-35b-a3b",
+            context_size=16384,
+            magnitude_unload_mode="stop_model",
+        )
+        text_session = nodes.VisionChatSession(
+            model_config=cfg,
+            unload_comfy_models_before=True,
+            system_prompt="You are a helpful lighting advisor.",
+            initial_prompt="Suggest a moody lighting scheme.",
+            initial_answer="Try backlit rain with cyan and amber accents.",
+            visual_parts=[],
+            messages=[
+                {"role": "system", "content": "You are a helpful lighting advisor."},
+                {"role": "user", "content": "Suggest a moody lighting scheme."},
+                {"role": "assistant", "content": "Try backlit rain with cyan and amber accents."},
+            ],
+            thumbnail_uri="",
+            max_tokens=512,
+            temperature=0.7,
+            top_p=0.95,
+            top_k=-1,
+            seed=12,
+            enable_thinking=False,
+        )
+        gate = nodes.ZiggartGGUFVisionPromptChatGate()
+        holder = {}
+
+        def worker():
+            holder["out"] = gate.review(
+                prompt_text="Try backlit rain with cyan and amber accents.",
+                pause_mode="always_pause",
+                free_vram_on_continue=True,
+                keep_full_history=True,
+                vision_session=text_session,
+                chat_mode="free_chat",
+                unique_id="node_free_chat",
+            )
+
+        t = threading.Thread(target=worker, daemon=True)
+        t.start()
+        st = wait_for_status("node_free_chat", "waiting")
+        token = st["session_token"]
+        self.assertEqual(st["chat_mode"], "free_chat")
+        self.assertTrue(st["can_reply"])
+
+        # 1. Primary Send ('chat' alias -> updates active output & records v2)
+        res1 = nodes.submit_vision_chat_action(
+            "node_free_chat",
+            "chat",
+            {"message": "Tell me more about cyan and warm contrast.", "session_token": token},
+        )
+        self.assertTrue(res1["ok"])
+        st = wait_for_status("node_free_chat", "waiting", min_turns=1)
+        self.assertEqual(st["version_count"], 2)
+        self.assertIn("sodium lamps", st["current_prompt"])
+        # Exact user message sent directly (no prompt-rewriting boilerplate)
+        self.assertEqual(fake.calls[0][0][-1]["content"], "Tell me more about cyan and warm contrast.")
+
+        # 2. Side Question ('discuss' -> natural message, does NOT overwrite current_prompt)
+        res2 = nodes.submit_vision_chat_action(
+            "node_free_chat",
+            "discuss",
+            {"message": "What Kelvin are sodium lamps?", "session_token": token},
+        )
+        self.assertTrue(res2["ok"])
+        st = wait_for_status("node_free_chat", "waiting", min_turns=2)
+        self.assertEqual(st["version_count"], 2)
+        self.assertIn("sodium lamps", st["current_prompt"])
+        self.assertEqual(fake.calls[1][0][-1]["content"], "What Kelvin are sodium lamps?")
+
+        nodes.submit_vision_chat_action("node_free_chat", "continue", {"session_token": token})
+        t.join(timeout=3.0)
+        self.assertFalse(t.is_alive())
+        final_out, transcript, turns, out_sess = holder["out"]
+        self.assertIn("sodium lamps", final_out)
+        self.assertEqual(turns, 2)
+        self.assertEqual(fake.unload_calls, 1)
+        self.assertEqual(out_sess.model_config.backend, "magnitude")
+
+    def test_text_only_prompt_review_omits_image_wording(self):
+        fake = FakeModelManager(responses=["Updated text-only prompt.", "Yes, the tone is noir."])
+        nodes.MODEL_MANAGER = fake
+        cfg = embedded_model.ModelConfig(
+            backend="magnitude",
+            api_model="deepseek-v4.1-flash",
+            context_size=8192,
+        )
+        text_only_sess = nodes.VisionChatSession(
+            model_config=cfg,
+            system_prompt="You are an expert prompt writer.",
+            initial_prompt="Write a noir scene.",
+            initial_answer="A rainy alley at midnight.",
+            visual_parts=[],
+            messages=[
+                {"role": "system", "content": "You are an expert prompt writer."},
+                {"role": "user", "content": "Write a noir scene."},
+                {"role": "assistant", "content": "A rainy alley at midnight."},
+            ],
+        )
+        gate = nodes.ZiggartGGUFVisionPromptChatGate()
+        holder = {}
+
+        def worker():
+            holder["out"] = gate.review(
+                prompt_text="A rainy alley at midnight.",
+                pause_mode="always_pause",
+                free_vram_on_continue=False,
+                vision_session=text_only_sess,
+                chat_mode="prompt_review",
+                unique_id="node_text_review",
+            )
+
+        t = threading.Thread(target=worker, daemon=True)
+        t.start()
+        st = wait_for_status("node_text_review", "waiting")
+        token = st["session_token"]
+
+        nodes.submit_vision_chat_action(
+            "node_text_review", "refine", {"message": "Add fog", "session_token": token}
+        )
+        wait_for_status("node_text_review", "waiting", min_turns=1)
+        nodes.submit_vision_chat_action(
+            "node_text_review", "discuss", {"message": "Is the tone noir?", "session_token": token}
+        )
+        wait_for_status("node_text_review", "waiting", min_turns=2)
+        nodes.submit_vision_chat_action("node_text_review", "continue", {"session_token": token})
+        t.join(timeout=3.0)
+
+        self.assertNotIn("image(s)", fake.calls[0][0][-1]["content"].lower())
+        self.assertNotIn("image(s)", fake.calls[1][0][-1]["content"].lower())
+
 
 if __name__ == "__main__":
     unittest.main()

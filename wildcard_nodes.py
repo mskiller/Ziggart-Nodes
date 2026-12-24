@@ -652,10 +652,16 @@ class ZiggartWildcardIndex:
             if cache_dirty:
                 tmp_fd, tmp_path = None, None
                 try:
-                    tmp_fd, tmp_path = tempfile.mkstemp(
-                        prefix="wildcard_yaml_offsets_",
-                        suffix=".tmp",
-                        dir=str(cache_file.parent),
+                    import uuid as _uuid
+
+                    tmp_path = str(
+                        cache_file.parent
+                        / f"wildcard_yaml_offsets_{os.getpid()}_{_uuid.uuid4().hex[:12]}.tmp"
+                    )
+                    tmp_fd = os.open(
+                        tmp_path,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                        0o600,
                     )
                     with os.fdopen(tmp_fd, "w", encoding="utf-8") as cf:
                         tmp_fd = None
