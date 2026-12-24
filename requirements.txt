@@ -1,9 +1,14 @@
-# Use a CUDA/ROCm/Vulkan wheel matching the ComfyUI installation when available.
-llama-cpp-python>=0.3.35
+# Core lightweight runtime dependencies (installed automatically by ComfyUI-Manager).
+# VLM/MoE backends work out of the box via portable auto-downloaded llama-server,
+# portable Magnitude SSD MoE runtime, or OpenAI-compatible APIs without compiling C++ wheels.
 numpy>=1.24.0
 Pillow>=10.0.0
 huggingface_hub>=0.20.0
 
+# Optional in-process GGUF backend (install a prebuilt CUDA/ROCm/Vulkan wheel matching your ComfyUI Python):
+#   pip install llama-cpp-python>=0.3.35
 # Optional 3D / Avatar / Direct3D-V3 mesh dependencies (trimesh, pygltflib, omegaconf, safetensors, scipy):
 #   pip install -e ".[3d]"
+# Optional BEN3 (DINOv3) dependency:
+#   pip install transformers>=4.56.0
 # For runtime auto-cloning/installing optional 3D SDKs (disabled by default), set ZIGGART_ALLOW_RUNTIME_PIP=1.

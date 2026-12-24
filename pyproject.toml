@@ -9,9 +9,13 @@ version = "1.15.1"
 authors = [
     { name = "mskiller", email = "mskiller51@gmail.com" }
 ]
-license = { text = "Apache-2.0" }
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+classifiers = [
+    "Operating System :: OS Independent",
+    "Environment :: GPU :: NVIDIA CUDA",
+]
 dependencies = [
-    "llama-cpp-python>=0.3.35",
     "numpy>=1.24.0",
     "Pillow>=10.0.0",
     "huggingface_hub>=0.20.0",
@@ -19,6 +23,9 @@ dependencies = [
 readme = "README.md"
 
 [project.optional-dependencies]
+gguf = [
+    "llama-cpp-python>=0.3.35",
+]
 3d = [
     "trimesh>=4.0.0",
     "pygltflib>=1.16.0",
@@ -42,6 +49,8 @@ all = [
 
 [project.urls]
 Repository = "https://github.com/mskiller/Ziggart-Nodes"
+Documentation = "https://github.com/mskiller/Ziggart-Nodes#readme"
+Issues = "https://github.com/mskiller/Ziggart-Nodes/issues"
 
 [tool.setuptools]
 packages = ["ziggart", "ziggart.api", "ziggart.core"]

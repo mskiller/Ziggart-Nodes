@@ -106,3 +106,31 @@ def test_all_example_workflows():
                 assert wvn == expected_named, (
                     f"Workflow {wf_path}: Node {node['id']} ({node_type}) widgets_values_named mismatch"
                 )
+
+
+def test_comfy_manager_node_list_and_pyproject_metadata():
+    import tomllib
+
+    root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    node_list_path = os.path.join(root, "node_list.json")
+    assert os.path.isfile(node_list_path), "node_list.json is missing at repository root"
+    with open(node_list_path, "r", encoding="utf-8") as f:
+        node_list = json.load(f)
+    assert isinstance(node_list, dict)
+    assert set(node_list.keys()) == set(NODE_CLASS_MAPPINGS.keys()), (
+        "node_list.json keys must match NODE_CLASS_MAPPINGS exactly for ComfyUI-Manager discovery"
+    )
+    for key, desc in node_list.items():
+        assert isinstance(desc, str) and desc.strip(), f"Empty description in node_list.json for {key}"
+
+    pyproject_path = os.path.join(root, "pyproject.toml")
+    with open(pyproject_path, "rb") as f:
+        data = tomllib.load(f)
+    project = data.get("project", {})
+    comfy = data.get("tool", {}).get("comfy", {})
+    assert project.get("name") == "ziggart-nodes"
+    assert project.get("version")
+    assert project.get("urls", {}).get("Repository") == "https://github.com/mskiller/Ziggart-Nodes"
+    assert comfy.get("PublisherId") == "mskiller"
+    assert comfy.get("DisplayName") == "Ziggart Nodes"
+

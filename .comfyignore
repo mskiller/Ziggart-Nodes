@@ -1,0 +1,14 @@
+# Files excluded when packaging Ziggart Nodes for the Comfy Registry (layers on top of .gitignore)
+tests/
+docs/
+.github/
+.pytest_cache/
+.cache/
+bin/
+wildcards/
+output/
+build/
+dist/
+*.egg-info/
+*.pyc
+__pycache__/
