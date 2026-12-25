@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import sys
 import tempfile
 import types
@@ -222,18 +223,19 @@ class WildcardEngineTests(unittest.TestCase):
         base_img = torch.zeros((1, 64, 64, 3), dtype=torch.float32)
 
         out_dir = self.wc_root / "saved_outputs"
-        grid, summary, paths_json = saver.save_recipe(
-            image=img,
-            filename_prefix="TestRun/Img",
-            wildcard_template="__Ziggart/scenes/all__",
-            populated_text="Esteban in golden temple",
-            seed=777,
-            save_json_sidecar=True,
-            build_comparison_grid=True,
-            base_image=base_img,
-            detailer_or_vlm_notes="eyes refined at 768px",
-            output_dir_override=str(out_dir),
-        )
+        with mock.patch.object(wildcard_nodes, "get_comfy_output_dir", return_value=self.wc_root.resolve()):
+            grid, summary, paths_json = saver.save_recipe(
+                image=img,
+                filename_prefix="TestRun/Img",
+                wildcard_template="__Ziggart/scenes/all__",
+                populated_text="Esteban in golden temple",
+                seed=777,
+                save_json_sidecar=True,
+                build_comparison_grid=True,
+                base_image=base_img,
+                detailer_or_vlm_notes="eyes refined at 768px",
+                output_dir_override=str(out_dir),
+            )
         # Side-by-side grid doubles width: 64 -> 128
         self.assertEqual(grid.shape, (1, 64, 128, 3))
         saved_paths = json.loads(paths_json)
@@ -294,8 +296,11 @@ class WildcardEngineTests(unittest.TestCase):
     def test_c6_custom_wildcards_dir_isolated_from_singleton(self):
         with tempfile.TemporaryDirectory() as custom_dir:
             (Path(custom_dir) / "custom_only.txt").write_text("azure phoenix\n", encoding="utf-8")
-            with mock.patch.object(
-                wildcard_nodes, "discover_default_wildcard_dirs", return_value=[str(self.wc_root)]
+            with (
+                mock.patch.dict(os.environ, {"ZIGGART_ALLOWED_PATH_ROOTS": custom_dir}),
+                mock.patch.object(
+                    wildcard_nodes, "discover_default_wildcard_dirs", return_value=[str(self.wc_root)]
+                ),
             ):
                 wildcard_nodes.WILDCARD_INDEX.ensure_loaded(force_refresh=True)
                 out = wildcard_nodes.process_wildcards("__custom_only__", seed=1, extra_dir=custom_dir)
@@ -538,11 +543,12 @@ class WildcardEngineTests(unittest.TestCase):
         saver = wildcard_nodes.ZiggartWildcardRecipeSaver()
         img_1ch_nan = torch.full((1, 32, 32, 1), float("nan"), dtype=torch.float32)
         out_dir = self.wc_root / "saved_1ch"
-        grid, _, paths_json = saver.save_recipe(
-            image=img_1ch_nan,
-            filename_prefix="Test1Ch/Img",
-            output_dir_override=str(out_dir),
-        )
+        with mock.patch.object(wildcard_nodes, "get_comfy_output_dir", return_value=self.wc_root.resolve()):
+            grid, _, paths_json = saver.save_recipe(
+                image=img_1ch_nan,
+                filename_prefix="Test1Ch/Img",
+                output_dir_override=str(out_dir),
+            )
         self.assertEqual(grid.shape, (1, 32, 32, 1))
         self.assertTrue(Path(json.loads(paths_json)[0]).is_file())
 
@@ -716,6 +722,138 @@ class WildcardEngineTests(unittest.TestCase):
         resp_list = asyncio.run(api_fn(ListJsonReq()))
         self.assertEqual(resp_bad.status, 400)
         self.assertEqual(resp_list.status, 400)
+
+        # 5. /ziggart/wildcards/process rejects untrusted custom_wildcards_dir unconditionally (HTTP 403)
+        with tempfile.TemporaryDirectory() as untrusted_dir:
+            class UntrustedDirReq:
+                headers = {}
+                remote = "127.0.0.1"
+
+                async def json(self):
+                    return {
+                        "class_type": "ZiggartWildcardProcessor",
+                        "inputs": {
+                            "wildcard_text": "hello",
+                            "custom_wildcards_dir": untrusted_dir,
+                        },
+                    }
+
+            clean_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in ("ZIGGART_ALLOWED_PATH_ROOTS", "ZIGGART_STRICT_LOCAL_PATHS")
+            }
+            with (
+                mock.patch.dict(os.environ, clean_env, clear=True),
+                mock.patch.object(wn_srv, "load_operator_config", return_value={}),
+                mock.patch.object(wn_srv, "discover_default_wildcard_dirs", return_value=[str(self.wc_root)]),
+            ):
+                resp_forbidden = asyncio.run(api_fn(UntrustedDirReq()))
+                self.assertEqual(resp_forbidden.status, 403)
+
+    def test_security_custom_wildcards_dir_unconditionally_guarded(self):
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("ZIGGART_ALLOWED_PATH_ROOTS", "ZIGGART_STRICT_LOCAL_PATHS")
+        }
+        with tempfile.TemporaryDirectory() as outside_dir:
+            (Path(outside_dir) / "secret.txt").write_text("leaked\n", encoding="utf-8")
+            with (
+                mock.patch.dict(os.environ, clean_env, clear=True),
+                mock.patch.object(wildcard_nodes, "load_operator_config", return_value={}),
+                mock.patch.object(wildcard_nodes, "_TRUSTED_WILDCARD_DIRS", set()),
+                mock.patch.object(wildcard_nodes, "discover_default_wildcard_dirs", return_value=[str(self.wc_root)]),
+            ):
+                with self.assertRaises(PermissionError):
+                    wildcard_nodes.WILDCARD_INDEX.ensure_loaded(extra_dir=outside_dir)
+                with self.assertRaises(PermissionError):
+                    wildcard_nodes.process_wildcards("__secret__", seed=1, extra_dir=outside_dir)
+                with self.assertRaises(PermissionError):
+                    wildcard_nodes.ZiggartWildcardProcessor().process_text(
+                        wildcard_text="__secret__",
+                        populated_text="",
+                        custom_wildcards_dir=outside_dir,
+                    )
+                bad_ctx = {"custom_wildcards_dir": outside_dir, "seed": 1}
+                with self.assertRaises(PermissionError):
+                    wildcard_nodes.ZiggartCharacterUnitBuilder().build_character(context=bad_ctx)
+                with self.assertRaises(PermissionError):
+                    wildcard_nodes.ZiggartSceneStageAtmosphere().build_stage(context=bad_ctx)
+                with self.assertRaises(PermissionError):
+                    wildcard_nodes.ZiggartAnatomyCharacterCreator().create_anatomy_character(context=bad_ctx)
+                with self.assertRaises(PermissionError):
+                    wildcard_nodes.ZiggartKrea2TrioEnsembleDirector().direct_ensemble(context=bad_ctx)
+
+                # Symlink inside trusted root pointing outside must also be rejected
+                symlink_path = self.wc_root / "escape_link"
+                try:
+                    symlink_path.symlink_to(outside_dir, target_is_directory=True)
+                except OSError:
+                    pass
+                else:
+                    with self.assertRaises(PermissionError):
+                        wildcard_nodes.WILDCARD_INDEX.ensure_loaded(extra_dir=str(symlink_path))
+
+                # Operator ziggart_config.json allowed_path_roots enables the directory
+                with mock.patch.object(
+                    wildcard_nodes,
+                    "load_operator_config",
+                    return_value={"allowed_path_roots": [outside_dir]},
+                ):
+                    self.assertEqual(
+                        wildcard_nodes.process_wildcards("__secret__", seed=1, extra_dir=outside_dir),
+                        "leaked",
+                    )
+
+    def test_security_output_dir_override_confined_to_output_dir(self):
+        saver = wildcard_nodes.ZiggartWildcardRecipeSaver()
+        img = torch.ones((1, 16, 16, 3), dtype=torch.float32) * 0.5
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("ZIGGART_ALLOWED_PATH_ROOTS", "ZIGGART_STRICT_LOCAL_PATHS")
+        }
+        with (
+            tempfile.TemporaryDirectory() as base_out,
+            tempfile.TemporaryDirectory() as outside_dir,
+            mock.patch.dict(os.environ, clean_env, clear=True),
+            mock.patch.object(wildcard_nodes, "get_comfy_output_dir", return_value=Path(base_out).resolve()),
+        ):
+            # Absolute path outside base_output_dir is rejected unconditionally
+            with self.assertRaises(PermissionError):
+                saver.save_recipe(
+                    image=img,
+                    filename_prefix="Run/Img",
+                    output_dir_override=outside_dir,
+                )
+
+            # Parent traversal and null bytes are rejected
+            with self.assertRaises(ValueError):
+                saver.save_recipe(
+                    image=img,
+                    filename_prefix="Run/Img",
+                    output_dir_override="../escape",
+                )
+            with self.assertRaises(ValueError):
+                saver.save_recipe(
+                    image=img,
+                    filename_prefix="Run/Img",
+                    output_dir_override="sub\x00dir",
+                )
+
+            # Relative subfolder inside base_output_dir succeeds
+            _, _, paths_json = saver.save_recipe(
+                image=img,
+                filename_prefix="Run/Img",
+                output_dir_override="nested/recipes",
+            )
+            saved_paths = [Path(p).resolve() for p in json.loads(paths_json)]
+            self.assertEqual(len(saved_paths), 2)
+            expected_root = (Path(base_out) / "nested" / "recipes").resolve()
+            for p in saved_paths:
+                self.assertTrue(p.is_file())
+                self.assertTrue(wildcard_nodes.is_path_within_dir(expected_root, p))
 
 
 class MultiSubjectDetailerTests(unittest.TestCase):

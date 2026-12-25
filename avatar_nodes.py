@@ -40,6 +40,10 @@ except Exception:
     web = None
 
 from .embedded_model import empty_accelerator_cache, release_comfy_vram
+if __package__:
+    from .ziggart.core.security import is_allowed_3d_model_path
+else:
+    from ziggart.core.security import is_allowed_3d_model_path
 from .three_d_nodes import (
     THREED_MANAGER,
     Ziggart3DError,
@@ -832,7 +836,9 @@ def _try_neural_auto_rig(
             faces = np.asarray(mesh_data["faces"], dtype=np.int32)
             v_cols = mesh_data.get("vertex_colors")
             normals = mesh_data.get("normals")
-            with tempfile.TemporaryDirectory(prefix=f"ziggart_{candidate}_") as tmp_dir:
+            cache_tmp_root = Path(__file__).resolve().parent / ".cache" / "avatar_tmp"
+            cache_tmp_root.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix=f"ziggart_{candidate}_", dir=str(cache_tmp_root)) as tmp_dir:
                 tmp_path = Path(tmp_dir)
                 in_glb = tmp_path / "input_mesh.glb"
                 out_glb = tmp_path / "rigged_output.glb"
@@ -2380,6 +2386,10 @@ def load_vrm_or_glb_avatar(
     existing `skins`/`nodes` skeletons when present).
     """
     p = Path(path)
+    if not _is_allowed_avatar_model_path(p):
+        raise PermissionError(
+            f"Access denied: 3D avatar path '{path}' is outside allowed ComfyUI directories."
+        )
     if not p.is_file():
         return None
     try:
@@ -3505,32 +3515,10 @@ def _decode_data_uri_to_rgb(data_uri: str, target_res: int = 512) -> tuple[np.nd
 
 def _is_allowed_avatar_model_path(resolved: Path) -> bool:
     """Verifies that a 3D model path resides inside an allowed ComfyUI or Ziggart directory."""
-    if resolved.suffix.lower() not in (".vrm", ".glb", ".ply", ".obj"):
-        return False
-    allowed_roots: list[Path] = [Path(__file__).resolve().parent]
-    if folder_paths is not None:
-        for getter in ("get_output_directory", "get_input_directory", "get_temp_directory"):
-            fn = getattr(folder_paths, getter, None)
-            if callable(fn):
-                try:
-                    p_str = fn()
-                    if p_str:
-                        allowed_roots.append(Path(p_str).resolve())
-                except Exception:
-                    pass
-        models_dir = getattr(folder_paths, "models_dir", None)
-        if models_dir:
-            try:
-                allowed_roots.append(Path(models_dir).resolve())
-            except Exception:
-                pass
-    for root in allowed_roots:
-        try:
-            if resolved.is_relative_to(root):
-                return True
-        except Exception:
-            continue
-    return False
+    return is_allowed_3d_model_path(
+        resolved,
+        allowed_suffixes=(".vrm", ".glb", ".gltf", ".ply", ".obj"),
+    )
 
 
 def _require_avatar_route_auth(request: Any) -> Any:
@@ -4143,6 +4131,10 @@ class ZiggartVRMAssembler:
             if not rigged_glb_path or not str(rigged_glb_path).strip():
                 raise ValueError("Provide either 'rigged_mesh' or 'rigged_glb_path' to ZiggartVRMAssembler.")
             resolved_rig = Path(os.path.expandvars(os.path.expanduser(str(rigged_glb_path).strip()))).resolve()
+            if not _is_allowed_avatar_model_path(resolved_rig):
+                raise PermissionError(
+                    f"Access denied: 3D avatar path '{rigged_glb_path}' is outside allowed ComfyUI directories."
+                )
             if not resolved_rig.is_file():
                 raise FileNotFoundError(f"Rigged avatar file not found: {resolved_rig}")
             rigged_mesh = load_vrm_or_glb_avatar(resolved_rig)
@@ -4151,6 +4143,10 @@ class ZiggartVRMAssembler:
 
         if hair_data is None and hair_glb_path and str(hair_glb_path).strip():
             resolved_hair = Path(os.path.expandvars(os.path.expanduser(str(hair_glb_path).strip()))).resolve()
+            if not _is_allowed_avatar_model_path(resolved_hair):
+                raise PermissionError(
+                    f"Access denied: 3D avatar path '{hair_glb_path}' is outside allowed ComfyUI directories."
+                )
             if not resolved_hair.is_file():
                 raise FileNotFoundError(f"Hair mesh file not found: {resolved_hair}")
             hair_data = load_vrm_or_glb_avatar(resolved_hair, auto_rig_if_unskinned=False)

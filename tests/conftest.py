@@ -30,6 +30,13 @@ def load_ziggart_package(alias: str = "_ziggart_shared_test_pkg") -> Any:
     return mod
 
 
+@pytest.fixture(autouse=True)
+def _isolate_operator_config(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory):
+    """Prevent local operator ziggart_config.json on disk from leaking into unit tests (matches CI)."""
+    nonexistent = tmp_path_factory.mktemp("ziggart_op_cfg") / "absent_ziggart_config.json"
+    monkeypatch.setenv("ZIGGART_OPERATOR_CONFIG_PATH", str(nonexistent))
+
+
 @pytest.fixture(scope="session")
 def ziggart_pkg():
     return load_ziggart_package()

@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.15.2] - 2026-12-25
+
+### Security
+- **ComfyUI-Manager Review Hardening (`ziggart/core/security.py`, `ziggart_config.example.json`, `embedded_model.py`, `magnitude_backend.py`, `magnitude_nodes.py`, `nodes.py`, `wildcard_nodes.py`, `avatar_nodes.py`, `three_d_nodes.py`)**:
+  - **Operator-controlled config on disk (`ziggart/core/security.py`)**: Added shared mtime-cached loader for optional gitignored `ziggart_config.json` (template: `ziggart_config.example.json`, excluded in `.gitignore` & `.comfyignore`) and `ZIGGART_*` env vars so untrusted workflow JSONs can never expand host permissions.
+  - **Server binary paths**: Restricted `llama_server_path` and `magnitude_binary_path` exclusively to the pack's own `bin/llama.cpp/` / `bin/magnitude/` directories or the exact operator-configured path on disk; removed unguarded `shutil.which` / `%LOCALAPPDATA%` / `~/.magnitude` fallback execution.
+  - **Magnitude SSD & local GGUF folders**: Confined `ssd_models_dir`, `local_gguf_dir`, `scan_local_gguf_folder`, and `prepare_magnitude_env` (`config.json`) strictly inside ComfyUI's `models/` directory (or operator-configured `magnitude_ssd_dir` / `allowed_model_dirs`).
+  - **OpenAI-compatible endpoint allow-list**: Enforced an operator-configured `allowed_openai_hosts` allow-list (fail-closed when empty/unlisted) across `ZiggartOpenAIVLMLoader`, `_discover_openai_model_id`, `_chat_openai_compatible`, and 3xx redirects; managed internal `llama-server` and `Magnitude` servers are scoped strictly to their own exact `127.0.0.1:<port>` origin.
+  - **Always-on `/prompt` host path confinement**: Removed the `is_remote=False` and `ZIGGART_ALLOW_EXTERNAL_PATHS` bypasses from `_assert_allowed_host_path()` so all folder queue, captioner, curator, and TXT saver nodes unconditionally enforce ComfyUI allowed roots on both `/prompt` workflows and HTTP routes.
+  - **Unconditional wildcard dir & output guards**: Always enforced `_is_allowed_wildcard_dir()` on `custom_wildcards_dir` (including context-passed values and `POST /ziggart/wildcards/process`) and confined `ZiggartWildcardRecipeSaver`'s `output_dir_override` unconditionally inside ComfyUI's `output/` directory.
+  - **3D model path allow-list & official repo restriction**: Enforced shared `is_allowed_3d_model_path()` in `load_vrm_or_glb_avatar`, `assemble_vrm`, `load_gaussian_ply`, `load_mesh_file`, and `_load_coarse_mesh_arrays`; restricted `Idol`, `SPAR3D`, `Hunyuan3D`, `Direct3D-V3`, and `DINOv3` model sources to official repositories or local folders inside `ComfyUI/models/` (or operator `allowed_3d_model_dirs`).
+  - **Pinned Magnitude release & SHA-256 digests**: Replaced dynamic GitHub `releases/latest` fetching with pinned `@magnitudedev/cli@0.3.52` and hardcoded per-platform byte sizes and SHA-256 digests.
+  - **Test isolation**: Isolated `ZIGGART_OPERATOR_CONFIG_PATH` in `tests/conftest.py` and added comprehensive regression tests across all 9 security checks.
+
 ### Security
 - **Path, Remote Execution, and Route Hardening (`nodes.py`, `embedded_model.py`, `wildcard_nodes.py`, `vlm_prompt_templates.py`, `avatar_nodes.py`, `mocap_nodes.py`, `three_d_nodes.py`, `direct3d_v3_backend.py`, `ziggart/studio_nodes.py`)**:
   - Delegated `_is_remote_http_request` to `not is_loopback_request(request)`, skipped `os.path.expandvars`/`expanduser` on remote requests to avoid leaking expanded host paths in HTTP 403 responses, and guarded `GET /ziggart/vlm_prompt_templates` with `require_local_or_token`.

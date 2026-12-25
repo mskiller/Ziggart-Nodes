@@ -155,11 +155,14 @@ class VisionImprovementsAndHardeningTests(unittest.TestCase):
         self.assertIn("follow up question 11", trimmed[-2]["content"])
 
     def test_chat_gate_reset_context_action(self):
+        import os
+
         gate = nodes.ZiggartGGUFVisionPromptChatGate()
-        (api_cfg,) = nodes.ZiggartOpenAIVLMLoader().create_config(
-            api_base_url="http://127.0.0.1:8080/v1",
-            model_name="test-vlm",
-        )
+        with mock.patch.dict(os.environ, {"ZIGGART_ALLOWED_OPENAI_HOSTS": "127.0.0.1:8080"}):
+            (api_cfg,) = nodes.ZiggartOpenAIVLMLoader().create_config(
+                api_base_url="http://127.0.0.1:8080/v1",
+                model_name="test-vlm",
+            )
 
         def driver():
             import time
@@ -197,117 +200,134 @@ class VisionImprovementsAndHardeningTests(unittest.TestCase):
     # ------------------------------------------------------------------
 
     def test_openai_vlm_loader_and_mocked_http_and_sse_streaming(self):
+        import os
+
         loader = nodes.ZiggartOpenAIVLMLoader()
         with self.assertRaises(ValueError):
             loader.create_config(api_base_url="ftp://bad-host")
 
-        (cfg,) = loader.create_config(
-            api_base_url="http://127.0.0.1:8080/v1/",
-            model_name="qwen3-vl-test",
-            context_size=8192,
-            api_key="sk-test",
-            request_timeout=45.0,
-        )
-        self.assertEqual(cfg.backend, "openai_compatible")
-        self.assertEqual(cfg.api_base_url, "http://127.0.0.1:8080/v1")
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ZIGGART_ALLOWED_OPENAI_HOSTS", None)
+            with self.assertRaises(ValueError):
+                loader.create_config(api_base_url="http://127.0.0.1:8080/v1/")
 
-        mgr = embedded_model.EmbeddedModelManager()
-        mgr.load(cfg, unload_comfy_models=False)
-        self.assertTrue(mgr.is_loaded())
-
-        # Non-streaming mock
-        payload = json.dumps({
-            "choices": [{"message": {"content": "<think>plan</think>Clean API caption"}}]
-        }).encode("utf-8")
-        with mock.patch("urllib.request.urlopen", return_value=_FakeHTTPResponse(payload)):
-            out = mgr.chat(
-                [{"role": "user", "content": "describe"}],
-                max_tokens=64,
-                temperature=0.2,
-                top_p=0.9,
-                top_k=40,
-                seed=42,
-                enable_thinking=False,
+        with mock.patch.dict(os.environ, {"ZIGGART_ALLOWED_OPENAI_HOSTS": "127.0.0.1:8080"}):
+            (cfg,) = loader.create_config(
+                api_base_url="http://127.0.0.1:8080/v1/",
+                model_name="qwen3-vl-test",
+                context_size=8192,
+                api_key="sk-test",
+                request_timeout=45.0,
             )
-        self.assertEqual(out, "Clean API caption")
+            self.assertEqual(cfg.backend, "openai_compatible")
+            self.assertEqual(cfg.api_base_url, "http://127.0.0.1:8080/v1")
 
-        # SSE Streaming + early stop_event mock
-        sse_lines = (
-            b'data: {"choices":[{"delta":{"content":"Hello "}}]}\n'
-            b'data: {"choices":[{"delta":{"content":"world"}}]}\n'
-            b'data: [DONE]\n'
-        )
-        deltas = []
-        with mock.patch("urllib.request.urlopen", return_value=_FakeHTTPResponse(sse_lines)):
-            streamed = mgr.chat_stream(
-                [{"role": "user", "content": "hi"}],
-                on_token=deltas.append,
-                max_tokens=64,
-                temperature=0.2,
-                top_p=0.9,
-                top_k=40,
-                seed=42,
-                enable_thinking=False,
+            mgr = embedded_model.EmbeddedModelManager()
+            mgr.load(cfg, unload_comfy_models=False)
+            self.assertTrue(mgr.is_loaded())
+
+            # Non-streaming mock
+            payload = json.dumps({
+                "choices": [{"message": {"content": "<think>plan</think>Clean API caption"}}]
+            }).encode("utf-8")
+            with mock.patch("urllib.request.urlopen", return_value=_FakeHTTPResponse(payload)):
+                out = mgr.chat(
+                    [{"role": "user", "content": "describe"}],
+                    max_tokens=64,
+                    temperature=0.2,
+                    top_p=0.9,
+                    top_k=40,
+                    seed=42,
+                    enable_thinking=False,
+                )
+            self.assertEqual(out, "Clean API caption")
+
+            # SSE Streaming + early stop_event mock
+            sse_lines = (
+                b'data: {"choices":[{"delta":{"content":"Hello "}}]}\n'
+                b'data: {"choices":[{"delta":{"content":"world"}}]}\n'
+                b'data: [DONE]\n'
             )
-        self.assertEqual(streamed, "Hello world")
-        self.assertEqual(deltas, ["Hello ", "world"])
+            deltas = []
+            with mock.patch("urllib.request.urlopen", return_value=_FakeHTTPResponse(sse_lines)):
+                streamed = mgr.chat_stream(
+                    [{"role": "user", "content": "hi"}],
+                    on_token=deltas.append,
+                    max_tokens=64,
+                    temperature=0.2,
+                    top_p=0.9,
+                    top_k=40,
+                    seed=42,
+                    enable_thinking=False,
+                )
+            self.assertEqual(streamed, "Hello world")
+            self.assertEqual(deltas, ["Hello ", "world"])
 
-        stop_evt = threading.Event()
-        deltas2 = []
+            stop_evt = threading.Event()
+            deltas2 = []
 
-        def on_delta_stop(chunk):
-            deltas2.append(chunk)
-            stop_evt.set()
+            def on_delta_stop(chunk):
+                deltas2.append(chunk)
+                stop_evt.set()
 
-        with mock.patch("urllib.request.urlopen", return_value=_FakeHTTPResponse(sse_lines)):
-            partial = mgr.chat_stream(
-                [{"role": "user", "content": "hi"}],
-                on_token=on_delta_stop,
-                stop_event=stop_evt,
-                max_tokens=64,
-                temperature=0.2,
-                top_p=0.9,
-                top_k=40,
-                seed=42,
-                enable_thinking=False,
-            )
-        self.assertEqual(deltas2, ["Hello "])
-        self.assertEqual(partial, "Hello")
+            with mock.patch("urllib.request.urlopen", return_value=_FakeHTTPResponse(sse_lines)):
+                partial = mgr.chat_stream(
+                    [{"role": "user", "content": "hi"}],
+                    on_token=on_delta_stop,
+                    stop_event=stop_evt,
+                    max_tokens=64,
+                    temperature=0.2,
+                    top_p=0.9,
+                    top_k=40,
+                    seed=42,
+                    enable_thinking=False,
+                )
+            self.assertEqual(deltas2, ["Hello "])
+            self.assertEqual(partial, "Hello")
 
     # ------------------------------------------------------------------
     # Improvement #4: Batch Folder Vision Captioner + Resume Manifest
     # ------------------------------------------------------------------
 
     def test_batch_folder_captioner_single_load_and_resume(self):
+        import os
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             Image.new("RGB", (32, 32), (200, 100, 50)).save(root / "img_01.png")
             Image.new("RGB", (32, 32), (50, 120, 200)).save(root / "img_02.jpg")
 
-            (api_cfg,) = nodes.ZiggartOpenAIVLMLoader().create_config(
-                api_base_url="http://127.0.0.1:8080/v1",
-                model_name="qwen3-vl",
-            )
-            captioner = nodes.ZiggartBatchFolderVisionCaptioner()
-            with mock.patch.object(nodes.MODEL_MANAGER, "load") as m_load, \
-                 mock.patch.object(nodes.MODEL_MANAGER, "unload"), \
-                 mock.patch.object(
-                     nodes.MODEL_MANAGER,
-                     "chat_batch",
-                     return_value=["A sunset portrait of a warrior.", "A serene blue ocean vista."],
-                 ) as m_batch:
-                master_path, joined, processed, skipped, report_json = captioner.caption_folder(
-                    folder_path=str(root),
-                    model=nodes.NO_MODEL,
-                    mmproj=nodes.NO_MMPROJ,
-                    vlm_config=api_cfg,
-                    caption_preset="krea2_qwen3vl_prose",
-                    verbosity="medium",
-                    skip_existing_txt=True,
-                    save_sidecar_txt=True,
-                    save_master_txt=True,
-                    master_filename="captions.txt",
-                    free_vram_after=True,
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "ZIGGART_ALLOWED_PATH_ROOTS": str(root),
+                    "ZIGGART_ALLOWED_OPENAI_HOSTS": "127.0.0.1:8080",
+                },
+            ):
+                (api_cfg,) = nodes.ZiggartOpenAIVLMLoader().create_config(
+                    api_base_url="http://127.0.0.1:8080/v1",
+                    model_name="qwen3-vl",
+                )
+                captioner = nodes.ZiggartBatchFolderVisionCaptioner()
+                with mock.patch.object(nodes.MODEL_MANAGER, "load") as m_load, \
+                     mock.patch.object(nodes.MODEL_MANAGER, "unload"), \
+                     mock.patch.object(
+                         nodes.MODEL_MANAGER,
+                         "chat_batch",
+                         return_value=["A sunset portrait of a warrior.", "A serene blue ocean vista."],
+                     ) as m_batch:
+                    master_path, joined, processed, skipped, report_json = captioner.caption_folder(
+                        folder_path=str(root),
+                        model=nodes.NO_MODEL,
+                        mmproj=nodes.NO_MMPROJ,
+                        vlm_config=api_cfg,
+                        caption_preset="krea2_qwen3vl_prose",
+                        verbosity="medium",
+                        skip_existing_txt=True,
+                        save_sidecar_txt=True,
+                        save_master_txt=True,
+                        master_filename="captions.txt",
+                        free_vram_after=True,
                 )
 
                 self.assertEqual(m_load.call_count, 1)
@@ -349,12 +369,18 @@ class VisionImprovementsAndHardeningTests(unittest.TestCase):
         import torch
         dummy_img = torch.zeros((1, 8, 8, 3), dtype=torch.float32)
         with tempfile.TemporaryDirectory() as tmp:
-            with self.assertRaises(ValueError):
+            with self.assertRaises(PermissionError):
                 saver.save_recipe(
                     image=dummy_img,
                     filename_prefix="../../escape",
                     output_dir_override=tmp,
                 )
+        with self.assertRaises(ValueError):
+            saver.save_recipe(
+                image=dummy_img,
+                filename_prefix="../../escape",
+                output_dir_override="",
+            )
 
         self.assertFalse(avatar_nodes._is_allowed_avatar_model_path(Path(tempfile.gettempdir()) / "evil.vrm"))
         with self.assertRaises(ValueError):
@@ -599,10 +625,25 @@ class VisionImprovementsAndHardeningTests(unittest.TestCase):
             self.assertEqual(h_gemma.calls[-1], (True, {"enable_thinking": True}))
 
     def test_auto_fallback_to_managed_llama_server_and_clean_unload(self):
+        import os
         import types
 
         loader = nodes.ZiggartGGUFVLMLoader()
-        with mock.patch.object(nodes, "_resolve_gguf", side_effect=["C:/models/inkling2.gguf", "C:/models/mmproj.gguf"]):
+        with mock.patch.object(nodes, "_resolve_gguf", side_effect=["C:/models/inkling2.gguf", "C:/models/mmproj.gguf"]), \
+             mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ZIGGART_LLAMA_SERVER_PATH", None)
+            with self.assertRaises(ValueError):
+                loader.create_config(
+                    model="inkling2.gguf",
+                    mmproj="mmproj.gguf",
+                    backend="auto",
+                    llama_server_path="C:/fake/llama-server.exe",
+                    auto_download_llama_server=False,
+                    image_min_tokens=1024,
+                )
+
+        with mock.patch.object(nodes, "_resolve_gguf", side_effect=["C:/models/inkling2.gguf", "C:/models/mmproj.gguf"]), \
+             mock.patch.dict(os.environ, {"ZIGGART_LLAMA_SERVER_PATH": "C:/fake/llama-server.exe"}):
             (cfg,) = loader.create_config(
                 model="inkling2.gguf",
                 mmproj="mmproj.gguf",

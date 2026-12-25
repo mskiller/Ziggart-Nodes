@@ -28,6 +28,7 @@ if __package__:
         MagnitudeBackendError,
         resolve_local_gguf_folder,
         resolve_preset_model_id,
+        resolve_ssd_root,
         scan_local_gguf_folder,
     )
     from .ziggart.core.vision_session import VisionChatSession
@@ -46,6 +47,7 @@ else:
         MagnitudeBackendError,
         resolve_local_gguf_folder,
         resolve_preset_model_id,
+        resolve_ssd_root,
         scan_local_gguf_folder,
     )
     from ziggart.core.vision_session import VisionChatSession
@@ -319,7 +321,11 @@ class ZiggartMagnitudeMoELoader:
                     "STRING",
                     {
                         "default": "",
-                        "tooltip": "Optional explicit path to magnitude.exe / magnitude (leave empty for automatic portable management).",
+                        "tooltip": (
+                            "Optional path to magnitude.exe / magnitude. For security, workflows may only "
+                            "select a binary inside Ziggart-Nodes/bin/magnitude/ or the operator-configured "
+                            "path in ziggart_config.json (leave empty for automatic portable management)."
+                        ),
                     },
                 ),
                 "verbose_cli": (
@@ -357,7 +363,16 @@ class ZiggartMagnitudeMoELoader:
 
         clean_ssd = (ssd_models_dir or "").strip()
         clean_local = (local_gguf_dir or "").strip()
-        resolved_local = resolve_local_gguf_folder(clean_local, clean_ssd) if clean_local else ""
+        try:
+            if clean_ssd or "\x00" in (ssd_models_dir or ""):
+                resolve_ssd_root(ssd_models_dir)
+            resolved_local = (
+                resolve_local_gguf_folder(local_gguf_dir, ssd_models_dir)
+                if (clean_local or "\x00" in (local_gguf_dir or ""))
+                else ""
+            )
+        except MagnitudeBackendError as exc:
+            raise ValueError(str(exc)) from exc
 
         return (
             ModelConfig(
@@ -702,7 +717,7 @@ def scan_local_folder_payload(
     """Scan a local GGUF directory and return `(json_payload, http_status)` for the UI button."""
     raw_folder = (folder_path or "").strip()
     raw_ssd = (ssd_models_dir or "").strip()
-    if "\x00" in raw_folder or "\x00" in raw_ssd:
+    if "\x00" in (folder_path or "") or "\x00" in (ssd_models_dir or ""):
         return (
             {
                 "ok": False,
@@ -714,33 +729,34 @@ def scan_local_folder_payload(
             400,
         )
 
-    target_dir = resolve_local_gguf_folder(raw_folder, raw_ssd)
-    if not target_dir:
-        return (
-            {
-                "ok": False,
-                "error": "Enter a folder path in local_gguf_dir or ssd_models_dir (e.g. C:\\LLM\\GGUF).",
-                "models": [],
-                "count": 0,
-                "status_text": "Enter local_gguf_dir or ssd_models_dir (e.g. C:\\LLM\\GGUF) and click Scan.",
-            },
-            400,
-        )
-
+    target_dir = ""
     try:
+        target_dir = resolve_local_gguf_folder(raw_folder, raw_ssd)
+        if not target_dir:
+            return (
+                {
+                    "ok": False,
+                    "error": "Enter a folder path in local_gguf_dir or ssd_models_dir (e.g. C:\\LLM\\GGUF).",
+                    "models": [],
+                    "count": 0,
+                    "status_text": "Enter local_gguf_dir or ssd_models_dir (e.g. C:\\LLM\\GGUF) and click Scan.",
+                },
+                400,
+            )
         models = scan_local_gguf_folder(target_dir)
     except MagnitudeBackendError as exc:
         msg = str(exc)
+        status = 403 if msg.lower().startswith("blocked") else 400
         return (
             {
                 "ok": False,
                 "error": msg,
-                "scanned_folder": target_dir,
+                "scanned_folder": target_dir if status == 400 else "",
                 "models": [],
                 "count": 0,
                 "status_text": f"Scan failed: {msg}",
             },
-            400,
+            status,
         )
 
     count = len(models)

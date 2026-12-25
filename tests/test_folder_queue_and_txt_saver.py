@@ -1,9 +1,11 @@
 import importlib.util
+import os
 import sys
 import tempfile
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 from PIL import Image
@@ -43,40 +45,41 @@ class FolderImageQueueLoaderTests(unittest.TestCase):
             (root / "notes.txt").write_text("not an image", encoding="utf-8")
 
             loader = nodes.ZiggartFolderImageQueueLoader()
-            out0 = loader.load_image(folder_path=str(root), image_index=0)
-            (
-                img_tensor,
-                mask_tensor,
-                stem,
-                filename,
-                file_path,
-                directory,
-                curr_idx,
-                total_queues,
-                remaining_queues,
-                summary,
-            ) = out0
+            with mock.patch.dict(os.environ, {"ZIGGART_ALLOWED_PATH_ROOTS": str(root)}):
+                out0 = loader.load_image(folder_path=str(root), image_index=0)
+                (
+                    img_tensor,
+                    mask_tensor,
+                    stem,
+                    filename,
+                    file_path,
+                    directory,
+                    curr_idx,
+                    total_queues,
+                    remaining_queues,
+                    summary,
+                ) = out0
 
-            self.assertEqual(tuple(img_tensor.shape), (1, 12, 16, 3))
-            self.assertEqual(tuple(mask_tensor.shape), (1, 12, 16))
-            self.assertEqual(stem, "img_1")
-            self.assertEqual(filename, "img_1.webp")
-            self.assertEqual(curr_idx, 0)
-            self.assertEqual(total_queues, 3)
-            self.assertEqual(remaining_queues, 2)
-            self.assertIn("Total Queues Needed: 3", summary)
+                self.assertEqual(tuple(img_tensor.shape), (1, 12, 16, 3))
+                self.assertEqual(tuple(mask_tensor.shape), (1, 12, 16))
+                self.assertEqual(stem, "img_1")
+                self.assertEqual(filename, "img_1.webp")
+                self.assertEqual(curr_idx, 0)
+                self.assertEqual(total_queues, 3)
+                self.assertEqual(remaining_queues, 2)
+                self.assertIn("Total Queues Needed: 3", summary)
 
-            # Index 1 -> img_2.jpg (natural sort puts 2 before 10)
-            out1 = loader.load_image(folder_path=str(root), image_index=1)
-            self.assertEqual(out1[3], "img_2.jpg")
-            self.assertEqual(out1[6], 1)
-            self.assertEqual(out1[8], 1)
+                # Index 1 -> img_2.jpg (natural sort puts 2 before 10)
+                out1 = loader.load_image(folder_path=str(root), image_index=1)
+                self.assertEqual(out1[3], "img_2.jpg")
+                self.assertEqual(out1[6], 1)
+                self.assertEqual(out1[8], 1)
 
-            # Index 2 -> img_10.png
-            out2 = loader.load_image(folder_path=str(root), image_index=2)
-            self.assertEqual(out2[3], "img_10.png")
-            self.assertEqual(out2[6], 2)
-            self.assertEqual(out2[8], 0)
+                # Index 2 -> img_10.png
+                out2 = loader.load_image(folder_path=str(root), image_index=2)
+                self.assertEqual(out2[3], "img_10.png")
+                self.assertEqual(out2[6], 2)
+                self.assertEqual(out2[8], 0)
 
     def test_subfolders_and_skip_existing_txt(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -87,27 +90,27 @@ class FolderImageQueueLoaderTests(unittest.TestCase):
             self._save_image(root / "sub" / "a_03.webp")
 
             loader = nodes.ZiggartFolderImageQueueLoader()
+            with mock.patch.dict(os.environ, {"ZIGGART_ALLOWED_PATH_ROOTS": str(root)}):
+                # Without subfolders, with skip_existing_txt=True -> only a_02.png
+                res_no_sub = loader.load_image(
+                    folder_path=str(root),
+                    image_index=0,
+                    include_subfolders=False,
+                    skip_existing_txt=True,
+                )
+                self.assertEqual(res_no_sub[3], "a_02.png")
+                self.assertEqual(res_no_sub[7], 1)  # 1 queue needed
 
-            # Without subfolders, with skip_existing_txt=True -> only a_02.png
-            res_no_sub = loader.load_image(
-                folder_path=str(root),
-                image_index=0,
-                include_subfolders=False,
-                skip_existing_txt=True,
-            )
-            self.assertEqual(res_no_sub[3], "a_02.png")
-            self.assertEqual(res_no_sub[7], 1)  # 1 queue needed
-
-            # With subfolders and skip_existing_txt=True -> a_02.png and sub/a_03.webp (2 queues)
-            res_with_sub = loader.load_image(
-                folder_path=str(root),
-                image_index=1,
-                include_subfolders=True,
-                skip_existing_txt=True,
-            )
-            self.assertEqual(res_with_sub[3], "a_03.webp")
-            self.assertEqual(res_with_sub[7], 2)
-            self.assertEqual(res_with_sub[8], 0)
+                # With subfolders and skip_existing_txt=True -> a_02.png and sub/a_03.webp (2 queues)
+                res_with_sub = loader.load_image(
+                    folder_path=str(root),
+                    image_index=1,
+                    include_subfolders=True,
+                    skip_existing_txt=True,
+                )
+                self.assertEqual(res_with_sub[3], "a_03.webp")
+                self.assertEqual(res_with_sub[7], 2)
+                self.assertEqual(res_with_sub[8], 0)
 
 
 class VisionPromptTxtSaverTests(unittest.TestCase):
@@ -120,67 +123,68 @@ class VisionPromptTxtSaverTests(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as tmp:
             saver = nodes.ZiggartVisionPromptTxtSaver()
-            res1 = saver.save_prompt(
-                prompt_text=multiline_prompt,
-                output_folder=tmp,
-                master_filename="all_prompts_krea2.txt",
-                write_mode="append_new_line",
-                flatten_to_single_line=True,
-                clean_markdown_formatting=False,
-                skip_duplicate_lines=True,
-            )["result"]
+            with mock.patch.dict(os.environ, {"ZIGGART_ALLOWED_PATH_ROOTS": tmp}):
+                res1 = saver.save_prompt(
+                    prompt_text=multiline_prompt,
+                    output_folder=tmp,
+                    master_filename="all_prompts_krea2.txt",
+                    write_mode="append_new_line",
+                    flatten_to_single_line=True,
+                    clean_markdown_formatting=False,
+                    skip_duplicate_lines=True,
+                )["result"]
 
-            formatted, master_path, total_lines, report = res1
-            self.assertNotIn("\n", formatted)
-            self.assertNotIn("\r", formatted)
-            self.assertEqual(total_lines, 1)
+                formatted, master_path, total_lines, report = res1
+                self.assertNotIn("\n", formatted)
+                self.assertNotIn("\r", formatted)
+                self.assertEqual(total_lines, 1)
 
-            # Second pass with a new multiline prompt containing Markdown headers & bullets
-            md_prompt = (
-                "A hyper-detailed illustration of a warrior queen.\n\n"
-                "**Attire & Accessories:**\n"
-                "- **Armor:** Golden plate armor with emerald gems.\n"
-                "- Flowing crimson cape.\n\n"
-                "**Lighting & Atmosphere:**\n"
-                "- Warm torchlight in a stone hall."
-            )
-            res2 = saver.save_prompt(
-                prompt_text=md_prompt,
-                output_folder=tmp,
-                master_filename="all_prompts_krea2.txt",
-                write_mode="append_new_line",
-                flatten_to_single_line=True,
-                clean_markdown_formatting=True,
-                skip_duplicate_lines=True,
-                save_individual_sidecar_txt=True,
-                source_image_path=str(Path(tmp) / "queen_002.webp"),
-                line_prefix="(Masterpiece),",
-                line_suffix="8k",
-            )["result"]
+                # Second pass with a new multiline prompt containing Markdown headers & bullets
+                md_prompt = (
+                    "A hyper-detailed illustration of a warrior queen.\n\n"
+                    "**Attire & Accessories:**\n"
+                    "- **Armor:** Golden plate armor with emerald gems.\n"
+                    "- Flowing crimson cape.\n\n"
+                    "**Lighting & Atmosphere:**\n"
+                    "- Warm torchlight in a stone hall."
+                )
+                res2 = saver.save_prompt(
+                    prompt_text=md_prompt,
+                    output_folder=tmp,
+                    master_filename="all_prompts_krea2.txt",
+                    write_mode="append_new_line",
+                    flatten_to_single_line=True,
+                    clean_markdown_formatting=True,
+                    skip_duplicate_lines=True,
+                    save_individual_sidecar_txt=True,
+                    source_image_path=str(Path(tmp) / "queen_002.webp"),
+                    line_prefix="(Masterpiece),",
+                    line_suffix="8k",
+                )["result"]
 
-            formatted2, _, total_lines2, _ = res2
-            self.assertEqual(total_lines2, 2)
-            self.assertNotIn("**Attire", formatted2)
-            self.assertNotIn("\n", formatted2)
-            self.assertTrue(formatted2.startswith("(Masterpiece),"))
-            self.assertTrue(formatted2.endswith("8k"))
-            self.assertTrue((Path(tmp) / "queen_002.txt").is_file())
+                formatted2, _, total_lines2, _ = res2
+                self.assertEqual(total_lines2, 2)
+                self.assertNotIn("**Attire", formatted2)
+                self.assertNotIn("\n", formatted2)
+                self.assertTrue(formatted2.startswith("(Masterpiece),"))
+                self.assertTrue(formatted2.endswith("8k"))
+                self.assertTrue((Path(tmp) / "queen_002.txt").is_file())
 
-            # Verify file on disk has exactly 2 lines and 0 empty lines
-            raw_lines = Path(master_path).read_text(encoding="utf-8").splitlines()
-            self.assertEqual(len(raw_lines), 2)
-            self.assertTrue(all(line.strip() for line in raw_lines))
+                # Verify file on disk has exactly 2 lines and 0 empty lines
+                raw_lines = Path(master_path).read_text(encoding="utf-8").splitlines()
+                self.assertEqual(len(raw_lines), 2)
+                self.assertTrue(all(line.strip() for line in raw_lines))
 
-            # Duplicate pass should be skipped when skip_duplicate_lines=True
-            res_dup = saver.save_prompt(
-                prompt_text=multiline_prompt,
-                output_folder=tmp,
-                master_filename="all_prompts_krea2.txt",
-                write_mode="append_new_line",
-                flatten_to_single_line=True,
-                skip_duplicate_lines=True,
-            )["result"]
-            self.assertEqual(res_dup[2], 2)
+                # Duplicate pass should be skipped when skip_duplicate_lines=True
+                res_dup = saver.save_prompt(
+                    prompt_text=multiline_prompt,
+                    output_folder=tmp,
+                    master_filename="all_prompts_krea2.txt",
+                    write_mode="append_new_line",
+                    flatten_to_single_line=True,
+                    skip_duplicate_lines=True,
+                )["result"]
+                self.assertEqual(res_dup[2], 2)
 
     def test_resolve_sidecar_txt_path_supports_relative_image_paths(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -188,12 +192,13 @@ class VisionPromptTxtSaverTests(unittest.TestCase):
             rel_img = dest_dir / "subfolder" / "sample_01.webp"
             rel_img.parent.mkdir(parents=True, exist_ok=True)
             rel_img.write_bytes(b"RIFF")
-            rel_sidecar = nodes._resolve_sidecar_txt_path(
-                dest_dir=dest_dir,
-                source_image_path=str(rel_img),
-                master_stem="all_prompts",
-                line_number=1,
-            )
+            with mock.patch.dict(os.environ, {"ZIGGART_ALLOWED_PATH_ROOTS": str(dest_dir)}):
+                rel_sidecar = nodes._resolve_sidecar_txt_path(
+                    dest_dir=dest_dir,
+                    source_image_path=str(rel_img),
+                    master_stem="all_prompts",
+                    line_number=1,
+                )
             self.assertEqual(rel_sidecar.name, "sample_01.txt")
             self.assertEqual(rel_sidecar.parent, rel_img.parent.resolve())
 
@@ -248,43 +253,44 @@ class DatasetCaptionCuratorTests(unittest.TestCase):
             # 02.txt intentionally missing to test missing_sidecar detection & fallback
 
             curator = nodes.ZiggartDatasetCaptionCuratorAndTriggerInjector()
-            res_dry = curator.curate_dataset(
-                folder_path=str(root),
-                write_mode="dry_run_preview_only",
-                trigger_word_prefix="ohwx_char",
-                trigger_word_suffix="lora_v1",
-                format_mode="natural_prose",
-                strip_vlm_boilerplate=True,
-                clean_markdown=True,
-                find_and_replace_rules="cyberpunk hacker -> neon netrunner",
-                banned_phrases="",
-                max_token_budget=128,
-                include_subfolders=False,
-                default_caption_if_missing="",
-                max_preview_tiles=8,
-            )
+            with mock.patch.dict(os.environ, {"ZIGGART_ALLOWED_PATH_ROOTS": str(root)}):
+                res_dry = curator.curate_dataset(
+                    folder_path=str(root),
+                    write_mode="dry_run_preview_only",
+                    trigger_word_prefix="ohwx_char",
+                    trigger_word_suffix="lora_v1",
+                    format_mode="natural_prose",
+                    strip_vlm_boilerplate=True,
+                    clean_markdown=True,
+                    find_and_replace_rules="cyberpunk hacker -> neon netrunner",
+                    banned_phrases="",
+                    max_token_budget=128,
+                    include_subfolders=False,
+                    default_caption_if_missing="",
+                    max_preview_tiles=8,
+                )
 
-            sheet, joined, report_json, count = res_dry
-            self.assertEqual(count, 1)
-            self.assertEqual(len(sheet.shape), 4)
-            self.assertEqual(sheet.shape[0], 1)
-            self.assertEqual(sheet.shape[3], 3)
-            self.assertIn("ohwx_char, A cinematic portrait of a neon netrunner", joined)
-            # Dry run must not have created 02.txt on disk yet
-            self.assertFalse((root / "02.txt").exists())
+                sheet, joined, report_json, count = res_dry
+                self.assertEqual(count, 1)
+                self.assertEqual(len(sheet.shape), 4)
+                self.assertEqual(sheet.shape[0], 1)
+                self.assertEqual(sheet.shape[3], 3)
+                self.assertIn("ohwx_char, A cinematic portrait of a neon netrunner", joined)
+                # Dry run must not have created 02.txt on disk yet
+                self.assertFalse((root / "02.txt").exists())
 
-            report = json.loads(report_json)
-            self.assertEqual(report["total_images"], 2)
-            self.assertEqual(report["missing_txt_count"], 1)
+                report = json.loads(report_json)
+                self.assertEqual(report["total_images"], 2)
+                self.assertEqual(report["missing_txt_count"], 1)
 
-            # Now run in write_in_place_atomic mode
-            curator.curate_dataset(
-                folder_path=str(root),
-                write_mode="write_in_place_atomic",
-                trigger_word_prefix="ohwx_char",
-                trigger_word_suffix="lora_v1",
-                default_caption_if_missing="standing in a neon alley",
-            )
+                # Now run in write_in_place_atomic mode
+                curator.curate_dataset(
+                    folder_path=str(root),
+                    write_mode="write_in_place_atomic",
+                    trigger_word_prefix="ohwx_char",
+                    trigger_word_suffix="lora_v1",
+                    default_caption_if_missing="standing in a neon alley",
+                )
             self.assertTrue((root / "02.txt").is_file())
             self.assertIn("ohwx_char", (root / "01.txt").read_text(encoding="utf-8"))
             self.assertIn("ohwx_char", (root / "02.txt").read_text(encoding="utf-8"))
@@ -357,7 +363,10 @@ class FolderAndTxtHardeningTests(unittest.TestCase):
                 seen_args.update(kwargs)
                 return orig_scan(**kwargs)
 
-            with mock.patch.object(route_nodes, "scan_image_folder", side_effect=spy_scan):
+            with (
+                mock.patch.dict(os.environ, {"ZIGGART_ALLOWED_PATH_ROOTS": str(root)}),
+                mock.patch.object(route_nodes, "scan_image_folder", side_effect=spy_scan),
+            ):
                 resp_ok = asyncio.run(
                     scan_handler(
                         FakeRequest(
@@ -388,21 +397,22 @@ class FolderAndTxtHardeningTests(unittest.TestCase):
             self._save_image(outside_img)
 
             escape_link = scan_dir / "escape.png"
-            try:
-                os.symlink(outside_img, escape_link)
-                res = nodes.scan_image_folder(str(scan_dir))
-            except (OSError, NotImplementedError):
-                # Non-elevated Windows cannot create OS symlinks; simulate a symlink escape via Path.resolve
-                self._save_image(escape_link)
-                orig_resolve = Path.resolve
-
-                def fake_resolve(path_self, *args, **kwargs):
-                    if path_self.name == "escape.png":
-                        return outside_img.resolve()
-                    return orig_resolve(path_self, *args, **kwargs)
-
-                with mock.patch.object(Path, "resolve", fake_resolve):
+            with mock.patch.dict(os.environ, {"ZIGGART_ALLOWED_PATH_ROOTS": str(scan_dir)}):
+                try:
+                    os.symlink(outside_img, escape_link)
                     res = nodes.scan_image_folder(str(scan_dir))
+                except (OSError, NotImplementedError):
+                    # Non-elevated Windows cannot create OS symlinks; simulate a symlink escape via Path.resolve
+                    self._save_image(escape_link)
+                    orig_resolve = Path.resolve
+
+                    def fake_resolve(path_self, *args, **kwargs):
+                        if path_self.name == "escape.png":
+                            return outside_img.resolve()
+                        return orig_resolve(path_self, *args, **kwargs)
+
+                    with mock.patch.object(Path, "resolve", fake_resolve):
+                        res = nodes.scan_image_folder(str(scan_dir))
 
             names = [p.name for p in res["files"]]
             self.assertEqual(names, ["inside.png"])
@@ -428,9 +438,10 @@ class FolderAndTxtHardeningTests(unittest.TestCase):
                     line_number=1,
                 )
 
-            # _resolve_output_folder must validate before mkdir when strict local paths is enabled
+            # _resolve_output_folder must always validate before mkdir (even with is_remote=False)
             disallowed_new = base / "blocked_new_dir" / "img.png"
-            with mock.patch.dict(os.environ, {"ZIGGART_STRICT_LOCAL_PATHS": "1"}):
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("ZIGGART_ALLOWED_PATH_ROOTS", None)
                 with self.assertRaises(PermissionError):
                     nodes._resolve_output_folder("", source_image_path=str(disallowed_new))
             self.assertFalse((base / "blocked_new_dir").exists())
@@ -457,20 +468,21 @@ class FolderAndTxtHardeningTests(unittest.TestCase):
             orig_mgr = nodes.MODEL_MANAGER
             nodes.MODEL_MANAGER = FakeMgr()
             try:
-                _, joined, processed, _, _ = nodes.ZiggartBatchFolderVisionCaptioner().caption_folder(
-                    folder_path=str(root),
-                    model="m",
-                    mmproj="mm",
-                    flatten_to_single_line=False,
-                    clean_markdown=True,
-                    strip_vlm_boilerplate=True,
-                    trigger_word_prefix="ohwx",
-                    trigger_word_suffix="style_tag",
-                    save_sidecar_txt=True,
-                    save_master_txt=False,
-                    free_vram_after=False,
-                    vlm_config=embedded_model.ModelConfig(model_path="m.gguf", mmproj_path="mm.gguf"),
-                )
+                with mock.patch.dict(os.environ, {"ZIGGART_ALLOWED_PATH_ROOTS": str(root)}):
+                    _, joined, processed, _, _ = nodes.ZiggartBatchFolderVisionCaptioner().caption_folder(
+                        folder_path=str(root),
+                        model="m",
+                        mmproj="mm",
+                        flatten_to_single_line=False,
+                        clean_markdown=True,
+                        strip_vlm_boilerplate=True,
+                        trigger_word_prefix="ohwx",
+                        trigger_word_suffix="style_tag",
+                        save_sidecar_txt=True,
+                        save_master_txt=False,
+                        free_vram_after=False,
+                        vlm_config=embedded_model.ModelConfig(model_path="m.gguf", mmproj_path="mm.gguf"),
+                    )
             finally:
                 nodes.MODEL_MANAGER = orig_mgr
 
@@ -484,22 +496,23 @@ class FolderAndTxtHardeningTests(unittest.TestCase):
     def test_m18_txt_saver_multiline_duplicate_uses_block_boundaries(self):
         with tempfile.TemporaryDirectory() as tmp:
             saver = nodes.ZiggartVisionPromptTxtSaver()
-            saver.save_prompt(
-                prompt_text="prefix line one\nline two suffix",
-                output_folder=tmp,
-                master_filename="multi.txt",
-                write_mode="append_new_line",
-                flatten_to_single_line=False,
-                skip_duplicate_lines=True,
-            )
-            res = saver.save_prompt(
-                prompt_text="line one\nline two",
-                output_folder=tmp,
-                master_filename="multi.txt",
-                write_mode="append_new_line",
-                flatten_to_single_line=False,
-                skip_duplicate_lines=True,
-            )["result"]
+            with mock.patch.dict(os.environ, {"ZIGGART_ALLOWED_PATH_ROOTS": tmp}):
+                saver.save_prompt(
+                    prompt_text="prefix line one\nline two suffix",
+                    output_folder=tmp,
+                    master_filename="multi.txt",
+                    write_mode="append_new_line",
+                    flatten_to_single_line=False,
+                    skip_duplicate_lines=True,
+                )
+                res = saver.save_prompt(
+                    prompt_text="line one\nline two",
+                    output_folder=tmp,
+                    master_filename="multi.txt",
+                    write_mode="append_new_line",
+                    flatten_to_single_line=False,
+                    skip_duplicate_lines=True,
+                )["result"]
             self.assertEqual(res[2], 4)
 
     def test_l4_trigger_word_boundary_matching(self):

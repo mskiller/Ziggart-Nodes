@@ -1,6 +1,7 @@
 import base64
 import importlib.util
 import io
+import os
 import sys
 import types
 import unittest
@@ -1279,6 +1280,55 @@ class AuditRegressionTests(unittest.TestCase):
         req = embedded_model.urllib.request.Request("http://127.0.0.1:8000/v1/chat/completions")
         with self.assertRaises(embedded_model.EmbeddedLlamaError):
             handler.redirect_request(req, None, 302, "Found", {}, "http://169.254.169.254/latest/meta-data")
+
+        # Operator allow-list enforced on OpenAI URLs and redirects (fail closed when empty/unlisted)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ZIGGART_ALLOWED_OPENAI_HOSTS", None)
+            with self.assertRaises(embedded_model.EmbeddedLlamaError):
+                embedded_model._validate_openai_base_url("http://127.0.0.1:11434/v1")
+
+        with mock.patch.dict(os.environ, {"ZIGGART_ALLOWED_OPENAI_HOSTS": "127.0.0.1:8000"}):
+            self.assertEqual(
+                embedded_model._validate_openai_base_url("http://127.0.0.1:8000/v1/"),
+                "http://127.0.0.1:8000/v1",
+            )
+            with self.assertRaises(embedded_model.EmbeddedLlamaError):
+                handler.redirect_request(req, None, 302, "Found", {}, "http://127.0.0.1:11434/v1")
+
+        # Managed server origin check allows only exact internal origin and blocks redirect pivots
+        self.assertEqual(
+            embedded_model._validate_openai_base_url(
+                "http://127.0.0.1:9999/v1",
+                require_allowlist=False,
+                allowed_origin="http://127.0.0.1:9999/v1",
+            ),
+            "http://127.0.0.1:9999/v1",
+        )
+        managed_handler = embedded_model._ValidatingRedirectHandler(
+            allowed_origin="http://127.0.0.1:9999/v1",
+            require_allowlist=False,
+        )
+        managed_req = embedded_model.urllib.request.Request("http://127.0.0.1:9999/v1/chat/completions")
+        with self.assertRaises(embedded_model.EmbeddedLlamaError):
+            managed_handler.redirect_request(managed_req, None, 302, "Found", {}, "http://127.0.0.1:11434/v1")
+
+    def test_llama_server_binary_allowlist_and_no_path_fallback(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ZIGGART_LLAMA_SERVER_PATH", None)
+            with self.assertRaises(embedded_model.EmbeddedLlamaError):
+                embedded_model.find_llama_server_binary("C:/Windows/System32/cmd.exe")
+
+            with mock.patch.object(embedded_model.shutil, "which", return_value="C:/untrusted/llama-server.exe"), \
+                 mock.patch.object(embedded_model.os.path, "isfile", side_effect=lambda p: "untrusted" in str(p)):
+                self.assertEqual(embedded_model.find_llama_server_binary(""), "")
+
+            loader = nodes.ZiggartGGUFVLMLoader()
+            with self.assertRaises(ValueError):
+                loader.create_config(
+                    model="m.gguf",
+                    mmproj=nodes.NO_MMPROJ_TEXT_ONLY,
+                    llama_server_path="C:/Windows/System32/cmd.exe",
+                )
 
     def test_m13_llama_init_iterative_type_error_strip_loop(self):
         attempts = []

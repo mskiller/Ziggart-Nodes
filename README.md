@@ -1269,12 +1269,33 @@ To install the optional 3D mesh dependencies (`trimesh`, `pygltflib`, `omegaconf
 pip install -e ".[3d]"
 ```
 
-### 3. Environment Variables & Security Controls
+### 3. Operator Security Config (`ziggart_config.json`) & Environment Variables
+
+Workflows (`.json` / `.png`) are treated as untrusted input: by default, Ziggart Nodes blocks arbitrary workflow-supplied executable paths, paths outside ComfyUI directories, unlisted OpenAI-compatible HTTP endpoints, untrusted 3D Hugging Face repos, and unpinned runtime downloads.
+
+If you intentionally want to grant access to an external NVMe GGUF drive, custom binary path, or specific OpenAI-compatible servers (Ollama, LM Studio, vLLM, `llama-server`), copy [`ziggart_config.example.json`](./ziggart_config.example.json) to `ziggart_config.json` (gitignored, kept strictly on disk):
+
+```json
+{
+  "llama_server_path": "",
+  "magnitude_binary_path": "",
+  "magnitude_ssd_dir": "C:\\LLM\\GGUF",
+  "allowed_model_dirs": ["C:\\LLM\\GGUF"],
+  "allowed_openai_hosts": ["127.0.0.1:8080", "127.0.0.1:11434", "127.0.0.1:1234", "127.0.0.1:8000"],
+  "allowed_path_roots": ["C:\\LLM\\GGUF"],
+  "allowed_3d_model_dirs": []
+}
+```
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
-| `ZIGGART_ALLOWED_PATH_ROOTS` | *(ComfyUI input/output/temp + Ziggart root)* | Optional semicolon/path-separator-delimited list of extra directories permitted for local file/folder/model API routes and batch loaders. |
-| `ZIGGART_ALLOW_EXTERNAL_PATHS` | `0` | Set to `1` only in trusted single-user environments to bypass host directory allowlist checks on local path APIs. |
+| `ZIGGART_OPERATOR_CONFIG_PATH` | `<pack>/ziggart_config.json` | Optional override path to the operator-only JSON config file on disk. |
+| `ZIGGART_LLAMA_SERVER_PATH` | *(unset)* | Optional operator-configured `llama-server` executable path (alternative to `ziggart_config.json`). |
+| `ZIGGART_MAGNITUDE_PATH` | *(unset)* | Optional operator-configured `magnitude` executable path (alternative to `ziggart_config.json`). |
+| `ZIGGART_ALLOWED_MODEL_DIRS` | *(ComfyUI `models/`)* | Optional path-separator-delimited extra directories allowed for Magnitude SSD storage and local GGUF scanning. |
+| `ZIGGART_ALLOWED_OPENAI_HOSTS` | *(empty — fail-closed)* | Comma-separated host / `host:port` allow-list for `ZiggartOpenAIVLMLoader` (e.g. `127.0.0.1:11434,127.0.0.1:1234`). Managed internal `llama-server` and `Magnitude` origins are allowed automatically. |
+| `ZIGGART_ALLOWED_PATH_ROOTS` | *(ComfyUI input/output/temp/models/wildcards + Ziggart root)* | Optional path-separator-delimited extra directories permitted for local file/folder/wildcard API routes and workflow batch loaders. |
+| `ZIGGART_ALLOWED_3D_MODEL_DIRS` | *(ComfyUI `models/`)* | Optional path-separator-delimited extra local directories permitted for 3D model weights and `.glb`/`.gltf`/`.vrm`/`.ply` loading. |
 | `ZIGGART_ALLOW_RUNTIME_PIP` | `0` | Set to `1` to allow 3D/Avatar nodes to run `git clone` / `pip install` automatically at runtime when optional 3D SDKs are missing; disabled by default for safety. |
 | `ZIGGART_TRUST_REMOTE_CODE` | `1` *(allowlisted pipelines)* | Set to `0` (`false`/`no`) to disallow `trust_remote_code=True` when loading custom Diffusers/Transformers pipelines in 3D & Studio nodes. |
 | `ZIGGART_HEADLESS` | `0` | Set to `1` in headless/CI environments so interactive browser gates (such as `ZiggartGGUFVisionPromptChatGate`) do not block waiting on UI interaction. |

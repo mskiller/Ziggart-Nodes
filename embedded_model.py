@@ -38,6 +38,11 @@ if __package__:
         _WindowsJobObject,
         model_supports_vision as magnitude_model_supports_vision,
     )
+    from .ziggart.core.security import (
+        get_operator_binary_path,
+        is_openai_host_allowed,
+        validate_allowed_binary_path,
+    )
     from .ziggart.core.vram import (
         release_aux_vram,
         should_keep_aux_warm,
@@ -50,6 +55,11 @@ else:
         _CREATE_SUSPENDED,
         _WindowsJobObject,
         model_supports_vision as magnitude_model_supports_vision,
+    )
+    from ziggart.core.security import (
+        get_operator_binary_path,
+        is_openai_host_allowed,
+        validate_allowed_binary_path,
     )
     from ziggart.core.vram import (
         release_aux_vram,
@@ -256,16 +266,45 @@ def _assert_ip_allowed(
         )
 
 
-def _validate_openai_base_url(base_url: str, *, error_cls: type[Exception] = EmbeddedLlamaError) -> str:
+def _origin_tuple(url: str) -> tuple[str, str, int] | None:
+    cleaned = (url or "").strip()
+    if not cleaned:
+        return None
+    parsed = urlparse(cleaned)
+    scheme = (parsed.scheme or "").strip().lower()
+    if scheme not in ("http", "https"):
+        return None
+    host = (parsed.hostname or "").strip().lower().rstrip(".").split("%", 1)[0]
+    if not host:
+        return None
+    try:
+        port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
+    except ValueError:
+        return None
+    return (scheme, host, int(port))
+
+
+def _validate_openai_base_url(
+    base_url: str,
+    *,
+    error_cls: type[Exception] = EmbeddedLlamaError,
+    require_allowlist: bool = True,
+    allowed_origin: str = "",
+) -> str:
     cleaned = (base_url or "").strip().rstrip("/")
     if not cleaned.startswith(("http://", "https://")):
         raise error_cls(
             f"Invalid OpenAI-compatible api_base_url: '{cleaned}'. Must start with http:// or https://."
         )
     parsed = urlparse(cleaned)
+    scheme = (parsed.scheme or "").strip().lower()
     host = (parsed.hostname or "").strip().lower()
     if not host:
         raise error_cls(f"Invalid OpenAI-compatible api_base_url: '{cleaned}'. Hostname is missing.")
+    try:
+        port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
+    except ValueError as exc:
+        raise error_cls(f"Invalid OpenAI-compatible api_base_url: '{cleaned}'. Invalid port.") from exc
     host_clean = host.rstrip(".")
     host_no_zone = host_clean.split("%", 1)[0]
     if (
@@ -285,9 +324,8 @@ def _validate_openai_base_url(base_url: str, *, error_cls: type[Exception] = Emb
     if ip_obj is not None:
         _assert_ip_allowed(ip_obj, cleaned, host, error_cls)
     else:
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
         try:
-            addr_infos = socket.getaddrinfo(host_clean, port, type=socket.SOCK_STREAM)
+            addr_infos = socket.getaddrinfo(host_clean, int(port), type=socket.SOCK_STREAM)
         except OSError:
             addr_infos = []
         for _fam, _socktype, _proto, _canon, sockaddr in addr_infos:
@@ -299,15 +337,41 @@ def _validate_openai_base_url(base_url: str, *, error_cls: type[Exception] = Emb
             except ValueError:
                 continue
             _assert_ip_allowed(resolved_ip, cleaned, host, error_cls)
+
+    if allowed_origin:
+        expected_origin = _origin_tuple(allowed_origin)
+        actual_origin = (scheme, host_no_zone, int(port))
+        if expected_origin is None or actual_origin != expected_origin:
+            raise error_cls(
+                f"Blocked OpenAI-compatible URL '{cleaned}': origin does not match managed server '{allowed_origin}'."
+            )
+    elif require_allowlist:
+        if not is_openai_host_allowed(host_no_zone, int(port)):
+            host_disp = f"[{host_no_zone}]:{int(port)}" if ":" in host_no_zone else f"{host_no_zone}:{int(port)}"
+            raise error_cls(
+                f"Blocked OpenAI-compatible api_base_url '{cleaned}': host '{host_disp}' is not in "
+                "the operator allow-list. Add it (e.g. '127.0.0.1:11434') to 'allowed_openai_hosts' "
+                "in ziggart_config.json or set ZIGGART_ALLOWED_OPENAI_HOSTS."
+            )
     return cleaned
 
 
 class _ValidatingRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Re-validates 3xx redirect targets to prevent SSRF via OpenAI-compatible endpoints."""
 
+    def __init__(self, *, allowed_origin: str = "", require_allowlist: bool = True) -> None:
+        super().__init__()
+        self._allowed_origin = allowed_origin
+        self._require_allowlist = require_allowlist
+
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         target_url = urljoin(req.full_url, newurl)
-        _validate_openai_base_url(target_url, error_cls=EmbeddedLlamaError)
+        _validate_openai_base_url(
+            target_url,
+            error_cls=EmbeddedLlamaError,
+            require_allowlist=self._require_allowlist,
+            allowed_origin=self._allowed_origin,
+        )
         return super().redirect_request(req, fp, code, msg, headers, target_url)
 
 
@@ -315,10 +379,29 @@ _STDLIB_URLOPEN = urllib.request.urlopen
 _OPENAI_URL_OPENER = urllib.request.build_opener(_ValidatingRedirectHandler())
 
 
-def _urlopen_validated(req: urllib.request.Request, *, timeout: float) -> Any:
-    _validate_openai_base_url(req.full_url, error_cls=EmbeddedLlamaError)
+def _urlopen_validated(
+    req: urllib.request.Request,
+    *,
+    timeout: float,
+    allowed_origin: str = "",
+    require_allowlist: bool = True,
+) -> Any:
+    _validate_openai_base_url(
+        req.full_url,
+        error_cls=EmbeddedLlamaError,
+        require_allowlist=require_allowlist,
+        allowed_origin=allowed_origin,
+    )
     if urllib.request.urlopen is _STDLIB_URLOPEN:
-        return _OPENAI_URL_OPENER.open(req, timeout=timeout)
+        if not allowed_origin and require_allowlist:
+            return _OPENAI_URL_OPENER.open(req, timeout=timeout)
+        opener = urllib.request.build_opener(
+            _ValidatingRedirectHandler(
+                allowed_origin=allowed_origin,
+                require_allowlist=require_allowlist,
+            )
+        )
+        return opener.open(req, timeout=timeout)
     return urllib.request.urlopen(req, timeout=timeout)
 
 
@@ -903,20 +986,58 @@ def _close_handler_safely(handler: Any) -> None:
         pass
 
 
+def _find_llama_server_in_dir(target_dir: str) -> str:
+    """Locate `llama-server` inside an explicit installer/managed directory."""
+    cleaned = (target_dir or "").strip().strip('"')
+    if not cleaned:
+        return ""
+    exe_name = "llama-server.exe" if os.name == "nt" else "llama-server"
+    for cand in (
+        os.path.join(cleaned, exe_name),
+        os.path.join(cleaned, "build", "bin", exe_name),
+    ):
+        if os.path.isfile(cand):
+            return os.path.abspath(cand)
+    return ""
+
+
 def find_llama_server_binary(custom_path: str = "") -> str:
     """
-    Locate a local `llama-server` binary (explicit custom_path -> ZIGGART_LLAMA_SERVER_PATH ->
-    plugin-local bin/llama.cpp/ -> PATH). Returns empty string if not found.
+    Locate a trusted local `llama-server` binary inside Ziggart-Nodes/bin/llama.cpp/
+    (or its build/bin/ subdirectory) or matching the exact operator-configured path
+    from ziggart_config.json / ZIGGART_LLAMA_SERVER_PATH.
+    Raises EmbeddedLlamaError if an untrusted workflow-supplied *custom_path* is given.
     """
     exe_name = "llama-server.exe" if os.name == "nt" else "llama-server"
+    exe_names = (
+        ("llama-server.exe", "llama-server")
+        if os.name == "nt"
+        else ("llama-server", "llama-server.exe")
+    )
+    op_path = get_operator_binary_path("llama_server")
+
+    custom_clean = (custom_path or "").strip().strip('"')
+    if custom_clean:
+        try:
+            validated = validate_allowed_binary_path(
+                custom_clean,
+                allowed_bin_dir=DEFAULT_LLAMA_SERVER_DIR,
+                operator_path=op_path,
+                exe_names=exe_names,
+            )
+        except PermissionError as exc:
+            raise EmbeddedLlamaError(str(exc)) from exc
+        if validated and os.path.isfile(validated):
+            return os.path.abspath(validated)
+        return ""
+
     candidates: list[str] = []
-    for raw in (custom_path, os.environ.get("ZIGGART_LLAMA_SERVER_PATH", "")):
-        cleaned = (raw or "").strip().strip('"')
-        if cleaned:
-            if os.path.isdir(cleaned):
-                candidates.append(os.path.join(cleaned, exe_name))
-            else:
-                candidates.append(cleaned)
+    if op_path:
+        if os.path.isdir(op_path):
+            candidates.append(os.path.join(op_path, exe_name))
+            candidates.append(os.path.join(op_path, "build", "bin", exe_name))
+        else:
+            candidates.append(op_path)
 
     candidates.append(os.path.join(DEFAULT_LLAMA_SERVER_DIR, exe_name))
     candidates.append(os.path.join(DEFAULT_LLAMA_SERVER_DIR, "build", "bin", exe_name))
@@ -924,10 +1045,6 @@ def find_llama_server_binary(custom_path: str = "") -> str:
     for cand in candidates:
         if cand and os.path.isfile(cand):
             return os.path.abspath(cand)
-
-    on_path = shutil.which("llama-server")
-    if on_path and os.path.isfile(on_path):
-        return os.path.abspath(on_path)
     return ""
 
 
@@ -1171,7 +1288,7 @@ def download_official_llama_server(
     """
     target_dir = dest_dir or DEFAULT_LLAMA_SERVER_DIR
     if not force_update:
-        existing = find_llama_server_binary(target_dir)
+        existing = _find_llama_server_in_dir(target_dir)
         if existing:
             return existing
 
@@ -1217,7 +1334,7 @@ def download_official_llama_server(
     if skip_if_same_tag and selected_tag:
         installed_tag = _read_llama_server_release_tag(str(dest_path))
         if installed_tag and installed_tag == selected_tag:
-            existing = find_llama_server_binary(str(dest_path))
+            existing = _find_llama_server_in_dir(str(dest_path))
             if existing:
                 return existing
 
@@ -1280,7 +1397,7 @@ def download_official_llama_server(
                     pass
                 break
 
-    final_exe = find_llama_server_binary(str(dest_path))
+    final_exe = _find_llama_server_in_dir(str(dest_path))
     if not final_exe:
         raise EmbeddedLlamaError(
             f"Downloaded llama.cpp archive into {dest_path}, but '{exe_name}' was not found."
@@ -2014,7 +2131,13 @@ class EmbeddedModelManager:
                     f"for model '{os.path.basename(config.model_path)}' (arch='{arch or 'unknown'}').\n{tail}{legacy_hint}"
                 )
             try:
-                with urllib.request.urlopen(health_url, timeout=1.5) as resp:
+                health_req = urllib.request.Request(health_url, method="GET")
+                with _urlopen_validated(
+                    health_req,
+                    timeout=1.5,
+                    allowed_origin=f"http://127.0.0.1:{port}",
+                    require_allowlist=False,
+                ) as resp:
                     if resp.status == 200:
                         self._server_base_url = f"http://127.0.0.1:{port}/v1"
                         self._config = config
@@ -2669,6 +2792,7 @@ class EmbeddedModelManager:
             is_magnitude = bool(self._magnitude_active)
             is_llama_server = self._server_proc is not None
             is_managed_server = is_llama_server or is_magnitude
+            managed_origin = self._server_base_url if is_managed_server else ""
             headers: dict[str, str] = {"Content-Type": "application/json"}
             if cfg.api_key and not is_managed_server:
                 headers["Authorization"] = f"Bearer {cfg.api_key}"
@@ -2856,7 +2980,12 @@ class EmbeddedModelManager:
                 )
                 try:
                     t_req_start = time.perf_counter()
-                    with _urlopen_validated(req, timeout=timeout_s) as resp:
+                    with _urlopen_validated(
+                        req,
+                        timeout=timeout_s,
+                        allowed_origin=managed_origin,
+                        require_allowlist=not is_managed_server,
+                    ) as resp:
 
                         def _parse_non_stream_json(raw_body: str) -> str:
                             parsed = json.loads(raw_body)

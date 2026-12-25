@@ -626,5 +626,125 @@ class StudioAndCoreHardeningTests(unittest.TestCase):
         self.assertEqual(stored[0]["metrics"], {"batch_size": 2})
 
 
+class ComfyUIManagerSecurityReviewTests(unittest.TestCase):
+    """End-to-end checks for all 9 ComfyUI-Manager PR #3802 security requirements."""
+
+    def test_operator_config_controls_binaries_ssd_hosts_and_paths(self):
+        sec = sys.modules[f"{PACKAGE}.ziggart.core.security"]
+        mb = sys.modules[f"{PACKAGE}.magnitude_backend"]
+        wn = sys.modules[f"{PACKAGE}.wildcard_nodes"]
+        an = sys.modules[f"{PACKAGE}.avatar_nodes"]
+        td = sys.modules[f"{PACKAGE}.three_d_nodes"]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            outside_exe = tmp_path / "evil.exe"
+            outside_exe.write_bytes(b"MZ")
+            op_llama = tmp_path / "custom_llama_server.exe"
+            op_llama.write_bytes(b"MZ")
+            op_mag = tmp_path / "custom_magnitude.exe"
+            op_mag.write_bytes(b"MZ")
+            op_ssd = tmp_path / "ssd_models"
+            op_ssd.mkdir()
+            op_wc = tmp_path / "wc_dir"
+            op_wc.mkdir()
+            op_3d = tmp_path / "models_3d"
+            op_3d.mkdir()
+            outside_ply = tmp_path / "secret.ply"
+            outside_ply.write_text("ply\nformat ascii 1.0\nend_header\n", encoding="utf-8")
+            outside_glb = tmp_path / "secret.glb"
+            outside_glb.write_bytes(b"glTF" + b"\x00" * 24)
+
+            absent_cfg = tmp_path / "absent.json"
+            with mock.patch.dict(os.environ, {"ZIGGART_OPERATOR_CONFIG_PATH": str(absent_cfg)}):
+                # 1. Arbitrary workflow binaries blocked by default
+                with self.assertRaises(embedded_model.EmbeddedLlamaError):
+                    embedded_model.find_llama_server_binary(str(outside_exe))
+                with self.assertRaises(mb.MagnitudeBackendError):
+                    mb.find_magnitude_binary(str(outside_exe))
+
+                # 2. Magnitude SSD dir outside models/ blocked by default
+                with self.assertRaises(mb.MagnitudeBackendError):
+                    mb.resolve_ssd_root(str(op_ssd))
+
+                # 3. Unlisted OpenAI hosts blocked by default (including loopback)
+                with self.assertRaises(embedded_model.EmbeddedLlamaError):
+                    embedded_model._validate_openai_base_url("http://127.0.0.1:11434/v1")
+
+                # 4. /prompt local host path guard enforced unconditionally
+                with self.assertRaises(PermissionError):
+                    nodes._assert_allowed_host_path(str(tmp_path), is_remote=False)
+
+                # 5. Wildcard custom_wildcards_dir blocked unconditionally
+                with self.assertRaises(PermissionError):
+                    wn.WILDCARD_INDEX.ensure_loaded(extra_dir=str(op_wc))
+
+                # 6. Wildcard output_dir_override outside output/ blocked unconditionally
+                self.assertFalse(sec.is_path_within_dir(sec.get_comfy_output_dir(), op_ssd))
+
+                # 7. 3D model paths outside allowed roots blocked
+                with self.assertRaises(PermissionError):
+                    an.load_vrm_or_glb_avatar(outside_glb)
+                with self.assertRaises(PermissionError):
+                    td.load_gaussian_ply(outside_ply)
+
+                # 8. Untrusted free-text 3D repo blocked
+                with self.assertRaises(td.Ziggart3DError):
+                    td._validate_3d_model_source(
+                        "evil-user/untrusted-3d",
+                        allowed_repos=td._ALLOWED_IDOL_REPOS,
+                        label="Idol",
+                    )
+
+                # 9. Magnitude download uses pinned version & SHA-256 digests
+                self.assertEqual(mb.PINNED_MAGNITUDE_VERSION, "0.3.52")
+                self.assertIn("windows-x64-msvc", mb.PINNED_MAGNITUDE_ARTIFACTS)
+                self.assertEqual(len(mb.PINNED_MAGNITUDE_ARTIFACTS["windows-x64-msvc"]["sha256"]), 64)
+
+            # Now write operator ziggart_config.json on disk and confirm approved overrides work
+            cfg_file = tmp_path / "ziggart_config.json"
+            cfg_file.write_text(
+                json.dumps(
+                    {
+                        "llama_server_path": str(op_llama),
+                        "magnitude_binary_path": str(op_mag),
+                        "magnitude_ssd_dir": str(op_ssd),
+                        "allowed_model_dirs": [str(op_ssd)],
+                        "allowed_openai_hosts": ["127.0.0.1:11434"],
+                        "allowed_path_roots": [str(op_wc), str(tmp_path)],
+                        "allowed_3d_model_dirs": [str(op_3d)],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"ZIGGART_OPERATOR_CONFIG_PATH": str(cfg_file)}):
+                self.assertEqual(
+                    Path(embedded_model.find_llama_server_binary(str(op_llama))).resolve(),
+                    op_llama.resolve(),
+                )
+                self.assertEqual(
+                    Path(mb.find_magnitude_binary(str(op_mag))).resolve(),
+                    op_mag.resolve(),
+                )
+                self.assertEqual(mb.resolve_ssd_root(str(op_ssd)), op_ssd.resolve())
+                self.assertEqual(
+                    embedded_model._validate_openai_base_url("http://127.0.0.1:11434/v1"),
+                    "http://127.0.0.1:11434/v1",
+                )
+                # Still rejects a different unlisted executable or port!
+                with self.assertRaises(embedded_model.EmbeddedLlamaError):
+                    embedded_model.find_llama_server_binary(str(outside_exe))
+                with self.assertRaises(embedded_model.EmbeddedLlamaError):
+                    embedded_model._validate_openai_base_url("http://127.0.0.1:9999/v1")
+                self.assertEqual(
+                    td._validate_3d_model_source(
+                        str(op_3d),
+                        allowed_repos=td._ALLOWED_IDOL_REPOS,
+                        label="Idol",
+                    ),
+                    str(op_3d.resolve()),
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

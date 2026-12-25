@@ -523,24 +523,29 @@ class V111NodesAndSecurityFixesTests(unittest.TestCase):
             Image.new("RGB", (8, 8), (10, 20, 30)).save(outside_dir / "img_out.png")
             Image.new("RGB", (8, 8), (40, 50, 60)).save(allowed_dir / "img_ok.png")
 
-            # Direct _assert_allowed_host_path checks
+            # Direct _assert_allowed_host_path checks — always enforced even when is_remote=False
             with mock.patch.dict(os.environ, {}, clear=False):
                 os.environ.pop("ZIGGART_ALLOWED_PATH_ROOTS", None)
-                os.environ.pop("ZIGGART_ALLOW_EXTERNAL_PATHS", None)
+                os.environ.pop("ZIGGART_ALLOWED_MODEL_DIRS", None)
+                os.environ["ZIGGART_ALLOW_EXTERNAL_PATHS"] = "1"
                 os.environ.pop("ZIGGART_STRICT_LOCAL_PATHS", None)
 
-                self.assertEqual(
-                    nodes._assert_allowed_host_path(outside_dir, is_remote=False),
-                    outside_dir.resolve(),
-                )
+                with self.assertRaises(PermissionError):
+                    nodes._assert_allowed_host_path(outside_dir, is_remote=False)
                 with self.assertRaises(PermissionError):
                     nodes._assert_allowed_host_path(outside_dir, is_remote=True)
 
             with mock.patch.dict(os.environ, {"ZIGGART_ALLOWED_PATH_ROOTS": str(allowed_dir)}):
                 self.assertEqual(
+                    nodes._assert_allowed_host_path(allowed_dir / "img_ok.png", is_remote=False),
+                    (allowed_dir / "img_ok.png").resolve(),
+                )
+                self.assertEqual(
                     nodes._assert_allowed_host_path(allowed_dir / "img_ok.png", is_remote=True),
                     (allowed_dir / "img_ok.png").resolve(),
                 )
+                with self.assertRaises(PermissionError):
+                    nodes._assert_allowed_host_path(outside_dir, is_remote=False)
                 with self.assertRaises(PermissionError):
                     nodes._assert_allowed_host_path(outside_dir, is_remote=True)
 
@@ -590,14 +595,15 @@ class V111NodesAndSecurityFixesTests(unittest.TestCase):
 
             with mock.patch.dict(os.environ, {}, clear=False):
                 os.environ.pop("ZIGGART_ALLOWED_PATH_ROOTS", None)
+                os.environ.pop("ZIGGART_ALLOWED_MODEL_DIRS", None)
                 os.environ.pop("ZIGGART_ALLOW_EXTERNAL_PATHS", None)
                 os.environ.pop("ZIGGART_STRICT_LOCAL_PATHS", None)
                 os.environ.pop("ZIGGART_API_KEY", None)
 
-                # Loopback allowed
-                resp_local = asyncio.run(_invoke(outside_dir, "127.0.0.1"))
-                self.assertEqual(resp_local.status, 200)
-                self.assertTrue(json.loads(resp_local.text)["ok"])
+                # Loopback rejected with 403 for out-of-root directory
+                resp_local_denied = asyncio.run(_invoke(outside_dir, "127.0.0.1"))
+                self.assertEqual(resp_local_denied.status, 403)
+                self.assertFalse(json.loads(resp_local_denied.text)["ok"])
 
                 # Unauthenticated remote rejected with 403 by require_local_or_token (H3)
                 resp_remote_unauth = asyncio.run(_invoke(allowed_dir, "192.168.1.50"))
@@ -611,11 +617,15 @@ class V111NodesAndSecurityFixesTests(unittest.TestCase):
                     self.assertEqual(resp_remote_denied.status, 403)
                     self.assertFalse(json.loads(resp_remote_denied.text)["ok"])
 
-            # Authenticated remote allowed when folder is inside ZIGGART_ALLOWED_PATH_ROOTS
+            # Both loopback and authenticated remote allowed when folder is inside ZIGGART_ALLOWED_PATH_ROOTS
             with mock.patch.dict(
                 os.environ,
                 {"ZIGGART_ALLOWED_PATH_ROOTS": str(allowed_dir), "ZIGGART_API_KEY": "test-scan-token"},
             ):
+                resp_local_ok = asyncio.run(_invoke(allowed_dir, "127.0.0.1"))
+                self.assertEqual(resp_local_ok.status, 200)
+                self.assertTrue(json.loads(resp_local_ok.text)["ok"])
+
                 resp_remote_ok = asyncio.run(
                     _invoke(allowed_dir, "192.168.1.50", headers={"Authorization": "Bearer test-scan-token"})
                 )
@@ -626,15 +636,18 @@ class V111NodesAndSecurityFixesTests(unittest.TestCase):
 
     def test_openai_vlm_loader_rejects_metadata_ip_and_non_http_schemes(self):
         loader = nodes.ZiggartOpenAIVLMLoader()
-        for bad_url in (
-            "http://169.254.169.254/latest/meta-data",
-            "https://169.254.169.254/v1",
-            "file:///etc/passwd",
-            "ftp://127.0.0.1:8080/v1",
-            "javascript:alert(1)",
-        ):
-            with self.assertRaises(ValueError, msg=f"Should reject {bad_url}"):
-                loader.create_config(api_base_url=bad_url, model_name="test")
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ZIGGART_ALLOWED_OPENAI_HOSTS", None)
+            for bad_url in (
+                "http://169.254.169.254/latest/meta-data",
+                "https://169.254.169.254/v1",
+                "file:///etc/passwd",
+                "ftp://127.0.0.1:8080/v1",
+                "javascript:alert(1)",
+                "http://127.0.0.1:11434/v1",
+            ):
+                with self.assertRaises(ValueError, msg=f"Should reject {bad_url}"):
+                    loader.create_config(api_base_url=bad_url, model_name="test")
 
     def test_addon_nodes_extract_first_json_object_non_greedy(self):
         raw = (
@@ -690,6 +703,7 @@ class V111AvatarAndMocapFixesTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             with (
+                mock.patch.dict(os.environ, {"ZIGGART_ALLOWED_PATH_ROOTS": tmp}),
                 mock.patch.object(avatar_nodes, "_get_output_3d_dir", return_value=Path(tmp)),
                 mock.patch.object(three_d_nodes, "_get_output_3d_dir", return_value=Path(tmp)),
             ):

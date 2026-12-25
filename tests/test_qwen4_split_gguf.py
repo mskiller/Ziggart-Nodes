@@ -329,7 +329,7 @@ class Qwen4SplitGGUFTests(unittest.TestCase):
             def __exit__(self, *args):
                 return False
 
-        def fake_urlopen(req, timeout=300.0):
+        def fake_urlopen(req, timeout=300.0, **_kwargs):
             payload = json.loads(req.data.decode("utf-8"))
             sent_payloads.append(payload)
             if len(sent_payloads) == 1:

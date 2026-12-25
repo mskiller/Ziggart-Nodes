@@ -50,7 +50,7 @@ def _make_sphere_gaussians(count: int = 400) -> tuple[np.ndarray, np.ndarray, np
 class GaussianPlyAndMeshConversionTests(unittest.TestCase):
     def test_save_and_load_gaussian_ply_roundtrip(self):
         positions, colors, opacities, scales = _make_sphere_gaussians(64)
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"ZIGGART_ALLOWED_PATH_ROOTS": tmp}):
             ply_path = Path(tmp) / "test_splat.ply"
             three_d_nodes.save_gaussian_ply(ply_path, positions, colors, opacities, scales)
             loaded = three_d_nodes.load_gaussian_ply(ply_path)
@@ -68,7 +68,10 @@ class GaussianPlyAndMeshConversionTests(unittest.TestCase):
             three_d_nodes.save_gaussian_ply(ply_path, positions, colors, opacities, scales)
 
             node = three_d_nodes.ZiggartGaussianToMesh()
-            with mock.patch.object(three_d_nodes, "_get_output_3d_dir", return_value=Path(tmp)):
+            with (
+                mock.patch.dict(os.environ, {"ZIGGART_ALLOWED_PATH_ROOTS": tmp}),
+                mock.patch.object(three_d_nodes, "_get_output_3d_dir", return_value=Path(tmp)),
+            ):
                 glb_path_str, mesh_data, preview = node.convert_to_mesh(
                     method="gaussian_density_surface",
                     export_format="glb",
@@ -119,6 +122,7 @@ class ThreeDNodesMockedInferenceTests(unittest.TestCase):
 
             node = three_d_nodes.ZiggartIdolImageToGaussian()
             with (
+                mock.patch.dict(os.environ, {"ZIGGART_ALLOWED_PATH_ROOTS": tmp}),
                 mock.patch.object(three_d_nodes, "_get_output_3d_dir", return_value=Path(tmp)),
                 mock.patch.object(three_d_nodes.THREED_MANAGER, "run_idol", side_effect=fake_run_idol),
             ):
@@ -179,6 +183,7 @@ class ThreeDNodesMockedInferenceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             node = three_d_nodes.ZiggartIdolImageToGaussian()
             with (
+                mock.patch.dict(os.environ, {"ZIGGART_ALLOWED_PATH_ROOTS": tmp}),
                 mock.patch.dict(
                     sys.modules,
                     {
@@ -538,7 +543,7 @@ class ThreeDNodesMockedInferenceTests(unittest.TestCase):
 
     def test_turntable_renderer_mesh_path(self):
         renderer = three_d_nodes.Ziggart3DTurntableRenderer()
-        with self.assertRaises(FileNotFoundError):
+        with self.assertRaises(PermissionError):
             renderer.render_turntable(mesh_path="/nonexistent/path/to/model.glb")
 
         try:
@@ -546,7 +551,9 @@ class ThreeDNodesMockedInferenceTests(unittest.TestCase):
         except ImportError:
             self.skipTest("trimesh not installed")
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"ZIGGART_ALLOWED_PATH_ROOTS": tmp}):
+            with self.assertRaises(FileNotFoundError):
+                renderer.render_turntable(mesh_path=str(Path(tmp) / "missing_model.glb"))
             obj_path = Path(tmp) / "tri.obj"
             obj_path.write_text(
                 "v 0.0 0.0 0.0\nv 1.0 0.0 0.0\nv 0.0 1.0 0.0\nf 1 2 3\n",
@@ -688,7 +695,7 @@ class BugFixRegressionTests(unittest.TestCase):
         q_inv = three_d_nodes._invert_y_rotations(q_orig)
         np.testing.assert_allclose(q_inv, np.array([[-0.5, 0.5, -0.5, -0.5]], dtype=np.float32), atol=1e-6)
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"ZIGGART_ALLOWED_PATH_ROOTS": tmp}):
             ply_path = Path(tmp) / "rot.ply"
             three_d_nodes.save_gaussian_ply(
                 ply_path,
@@ -773,7 +780,7 @@ class BugFixRegressionTests(unittest.TestCase):
                 self.assertFalse(ok)
 
         # 2. Truncated binary & ASCII PLY raise ValueError in load_gaussian_ply
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"ZIGGART_ALLOWED_PATH_ROOTS": tmp}):
             trunc_bin = Path(tmp) / "trunc_bin.ply"
             trunc_bin.write_bytes(
                 b"ply\nformat binary_little_endian 1.0\nelement vertex 10\n"
@@ -1194,7 +1201,10 @@ class BugFixRegressionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             mesh_node = three_d_nodes.ZiggartGaussianToMesh()
             turntable_node = three_d_nodes.Ziggart3DTurntableRenderer()
-            with mock.patch.object(three_d_nodes, "_get_output_3d_dir", return_value=Path(tmp)):
+            with (
+                mock.patch.dict(os.environ, {"ZIGGART_ALLOWED_PATH_ROOTS": tmp}),
+                mock.patch.object(three_d_nodes, "_get_output_3d_dir", return_value=Path(tmp)),
+            ):
                 glb_path_str, mesh_data, _ = mesh_node.convert_to_mesh(
                     method="gaussian_density_surface",
                     export_format="glb",
@@ -1218,6 +1228,198 @@ class BugFixRegressionTests(unittest.TestCase):
                     mesh_path=glb_path_str,
                 )
                 self.assertEqual(tuple(frames.shape), (4, 64, 64, 3))
+
+
+class ThreeDSecurityAllowlistTests(unittest.TestCase):
+    def test_3d_path_allowlist_blocks_outside_ply_mesh_and_coarse_mesh(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            outside_ply = Path(tmp) / "outside.ply"
+            outside_ply.write_bytes(b"ply\nend_header\n")
+            outside_obj = Path(tmp) / "outside.obj"
+            outside_obj.write_text("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n", encoding="utf-8")
+            outside_glb = Path(tmp) / "outside.glb"
+            outside_glb.write_bytes(b"glTF")
+
+            with mock.patch.object(Path, "open", side_effect=AssertionError("must not open disallowed ply")):
+                with self.assertRaises(PermissionError):
+                    three_d_nodes.load_gaussian_ply(outside_ply)
+
+            with self.assertRaises(PermissionError):
+                three_d_nodes.load_mesh_file(outside_glb)
+
+            with self.assertRaises(PermissionError):
+                three_d_nodes._load_coarse_mesh_arrays(None, str(outside_obj))
+
+            with self.assertRaises(PermissionError):
+                three_d_nodes._load_coarse_mesh_arrays(str(outside_obj), "")
+
+            # Inside operator-configured ZIGGART_ALLOWED_PATH_ROOTS succeeds
+            with mock.patch.dict(os.environ, {"ZIGGART_ALLOWED_PATH_ROOTS": tmp}):
+                verts, faces, _ = three_d_nodes._load_coarse_mesh_arrays(None, str(outside_obj))
+                self.assertEqual(verts.shape, (3, 3))
+                self.assertEqual(faces.shape, (1, 3))
+
+    def test_3d_model_source_allowlist_rejects_untrusted_and_accepts_official_or_allowed_dir(self):
+        mgr = three_d_nodes.Ziggart3DModelManager()
+        img = Image.new("RGB", (16, 16), (128, 128, 128))
+        coarse_v = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
+        coarse_f = np.array([[0, 1, 2]], dtype=np.int32)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            evil_dir = Path(tmp) / "evil_model"
+            evil_dir.mkdir()
+            allowed_dir = Path(tmp) / "allowed_model"
+            allowed_dir.mkdir()
+
+            # 1. Official repo matching (case-insensitive)
+            self.assertEqual(
+                three_d_nodes._validate_3d_model_source(
+                    "Tencent/Hunyuan3D-2Mini",
+                    allowed_repos=three_d_nodes._ALLOWED_HUNYUAN3D_REPOS,
+                    label="Hunyuan3D",
+                ),
+                "Tencent/Hunyuan3D-2Mini",
+            )
+            self.assertEqual(
+                three_d_nodes._validate_3d_model_source(
+                    "  PedroMarinhoDev/Idol-ComfyUI ",
+                    allowed_repos=three_d_nodes._ALLOWED_IDOL_REPOS,
+                    label="Idol",
+                ),
+                "PedroMarinhoDev/Idol-ComfyUI",
+            )
+            self.assertEqual(
+                three_d_nodes._validate_3d_model_source(
+                    "MostAadTech/Direct3D-V3-int8",
+                    allowed_repos=three_d_nodes._ALLOWED_DIRECT3D_V3_REPOS,
+                    label="Direct3D-V3",
+                ),
+                "MostAadTech/Direct3D-V3-int8",
+            )
+            self.assertEqual(
+                three_d_nodes._validate_3d_model_source(
+                    "facebook/dinov3-vith16plus-pretrain-lvd1689m",
+                    allowed_repos=three_d_nodes._ALLOWED_DINOV3_REPOS,
+                    label="DINOv3 image encoder",
+                ),
+                "facebook/dinov3-vith16plus-pretrain-lvd1689m",
+            )
+
+            # 2. Operator-configured local directory accepted
+            with mock.patch.dict(os.environ, {"ZIGGART_ALLOWED_3D_MODEL_DIRS": str(allowed_dir)}):
+                self.assertEqual(
+                    three_d_nodes._validate_3d_model_source(
+                        str(allowed_dir),
+                        allowed_repos=three_d_nodes._ALLOWED_SPAR3D_REPOS,
+                        label="SPAR3D",
+                    ),
+                    str(allowed_dir.resolve()),
+                )
+
+            # 3. Untrusted repo IDs and arbitrary host directories rejected in all 4 runners
+            for bad_src in ("evil-attacker/backdoor-3d", str(evil_dir)):
+                with self.assertRaises(three_d_nodes.Ziggart3DError):
+                    mgr.run_idol(
+                        pil_image=img,
+                        mode="synthetic",
+                        num_gaussians=1024,
+                        precision="fp16",
+                        seed=1,
+                        model_id_or_path=bad_src,
+                        hf_token="",
+                        unload_comfy_models=False,
+                        free_vram_after=True,
+                        output_ply_path=Path(tmp) / "out.ply",
+                        auto_download_weights=False,
+                    )
+                with self.assertRaises(three_d_nodes.Ziggart3DError):
+                    mgr.run_spar3d(
+                        pil_image=img,
+                        model_id_or_path=bad_src,
+                        low_vram_mode=True,
+                        bake_resolution=512,
+                        remesh_option="none",
+                        target_vertex_count=-1,
+                        hf_token="",
+                        unload_comfy_models=False,
+                        free_vram_after=True,
+                        output_glb_path=Path(tmp) / "out.glb",
+                        output_ply_path=Path(tmp) / "out.ply",
+                    )
+                with self.assertRaises(three_d_nodes.Ziggart3DError):
+                    mgr.run_hunyuan3d(
+                        pil_image=img,
+                        model_variant="Hunyuan3D-2mini (0.6B - 6GB VRAM)",
+                        custom_model_path=bad_src,
+                        steps=1,
+                        guidance_scale=5.0,
+                        octree_resolution=64,
+                        num_chunks=100,
+                        generate_texture=False,
+                        max_faces=0,
+                        seed=1,
+                        unload_comfy_models=False,
+                        free_vram_after=True,
+                        output_glb_path=Path(tmp) / "out.glb",
+                    )
+                with self.assertRaises(three_d_nodes.Ziggart3DError):
+                    mgr.run_direct3d_v3(
+                        view_images={"front": img},
+                        coarse_vertices=coarse_v,
+                        coarse_faces=coarse_f,
+                        coarse_colors=None,
+                        model_precision="int8 (5.9 GB - 8GB VRAM Recommended)",
+                        resolution=512,
+                        start_from="same_as_resolution",
+                        steps=1,
+                        guidance_scale=4.0,
+                        guidance_method="cfg",
+                        skip_guidance_last_steps=0,
+                        speed_mode="lossless",
+                        multiview_speed="fast",
+                        max_tokens=1000,
+                        fit_large_meshes=True,
+                        sharp_edges=False,
+                        target_faces=0,
+                        color_transfer="transfer_from_coarse",
+                        seed=1,
+                        custom_model_path=bad_src,
+                        image_encoder_override="",
+                        hf_token="",
+                        auto_download_weights=False,
+                        unload_comfy_models=False,
+                        free_vram_after=True,
+                        output_mesh_path=Path(tmp) / "out.glb",
+                    )
+                with self.assertRaises(three_d_nodes.Ziggart3DError):
+                    mgr.run_direct3d_v3(
+                        view_images={"front": img},
+                        coarse_vertices=coarse_v,
+                        coarse_faces=coarse_f,
+                        coarse_colors=None,
+                        model_precision="int8 (5.9 GB - 8GB VRAM Recommended)",
+                        resolution=512,
+                        start_from="same_as_resolution",
+                        steps=1,
+                        guidance_scale=4.0,
+                        guidance_method="cfg",
+                        skip_guidance_last_steps=0,
+                        speed_mode="lossless",
+                        multiview_speed="fast",
+                        max_tokens=1000,
+                        fit_large_meshes=True,
+                        sharp_edges=False,
+                        target_faces=0,
+                        color_transfer="transfer_from_coarse",
+                        seed=1,
+                        custom_model_path="",
+                        image_encoder_override=bad_src,
+                        hf_token="",
+                        auto_download_weights=False,
+                        unload_comfy_models=False,
+                        free_vram_after=True,
+                        output_mesh_path=Path(tmp) / "out.glb",
+                    )
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -620,6 +621,7 @@ class ComfyNodeAndDownloaderTests(unittest.TestCase):
         node = three_d_nodes.ZiggartDirect3DV3Refine()
         with tempfile.TemporaryDirectory() as tmp:
             with (
+                mock.patch.dict(os.environ, {"ZIGGART_ALLOWED_PATH_ROOTS": tmp}),
                 mock.patch.object(three_d_nodes, "_get_output_3d_dir", return_value=Path(tmp)),
                 mock.patch.object(three_d_nodes.THREED_MANAGER, "run_direct3d_v3", side_effect=fake_run_d3d) as m_run,
             ):

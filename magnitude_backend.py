@@ -22,6 +22,27 @@ import urllib.error
 from urllib.parse import urlparse
 import urllib.request
 
+if __package__:
+    from .ziggart.core.security import (
+        PACK_ROOT,
+        get_allowed_magnitude_roots,
+        get_comfy_models_dir,
+        get_operator_binary_path,
+        get_operator_magnitude_ssd_dir,
+        is_path_within_dir,
+        validate_allowed_binary_path,
+    )
+else:
+    from ziggart.core.security import (
+        PACK_ROOT,
+        get_allowed_magnitude_roots,
+        get_comfy_models_dir,
+        get_operator_binary_path,
+        get_operator_magnitude_ssd_dir,
+        is_path_within_dir,
+        validate_allowed_binary_path,
+    )
+
 
 class MagnitudeBackendError(RuntimeError):
     """Raised for Magnitude portable runtime, download, storage, or server errors."""
@@ -35,16 +56,48 @@ DEFAULT_MAGNITUDE_PORT = 10100
 DEFAULT_MAGNITUDE_ORIGIN = f"http://{DEFAULT_MAGNITUDE_HOST}:{DEFAULT_MAGNITUDE_PORT}"
 DEFAULT_MAGNITUDE_API_BASE = f"{DEFAULT_MAGNITUDE_ORIGIN}/inference/v1"
 
-MAGNITUDE_GITHUB_RELEASES_API = (
-    "https://api.github.com/repos/magnitudedev/magnitude/releases/latest"
+PINNED_MAGNITUDE_RELEASE_TAG = "@magnitudedev/cli@0.3.52"
+PINNED_MAGNITUDE_VERSION = "0.3.52"
+PINNED_MAGNITUDE_DOWNLOAD_BASE = (
+    "https://github.com/magnitudedev/magnitude/releases/download/%40magnitudedev%2Fcli%400.3.52"
 )
+PINNED_MAGNITUDE_ARTIFACTS: dict[str, dict[str, Any]] = {
+    "darwin-arm64": {
+        "filename": "magnitude-cli-only-darwin-arm64.tar.gz",
+        "bytes": 143256580,
+        "sha256": "7148cd85cd2b1e8bab17d4fe800e289369d94bd136aee0c510e26fe67d2d7c65",
+    },
+    "darwin-x64": {
+        "filename": "magnitude-cli-only-darwin-x64.tar.gz",
+        "bytes": 148086474,
+        "sha256": "9b2ab34a905dc9c9182c7ddc87ff1e15e04e22ed2aa62da341c6b655d8b5f98e",
+    },
+    "linux-arm64-gnu": {
+        "filename": "magnitude-cli-only-linux-arm64-gnu.tar.gz",
+        "bytes": 164192770,
+        "sha256": "d718dfb5fe5390c3e1d27c41935a153100eccefefee8a0112c76db6b3225ab16",
+    },
+    "linux-x64-gnu": {
+        "filename": "magnitude-cli-only-linux-x64-gnu.tar.gz",
+        "bytes": 163641621,
+        "sha256": "b58648657031f4d6bbb1c2f32f7b31f2905c57a678966ee2f6d558c7ae0cfeac",
+    },
+    "windows-arm64-msvc": {
+        "filename": "magnitude-cli-only-windows-arm64-msvc.tar.gz",
+        "bytes": 163848765,
+        "sha256": "aaf6a43839f3abd8f4b0a1462167effba75bb4c670727ee5e64388e677f09aaa",
+    },
+    "windows-x64-msvc": {
+        "filename": "magnitude-cli-only-windows-x64-msvc.tar.gz",
+        "bytes": 170598148,
+        "sha256": "bb2b5807deef57f82e25af49619e557892511dba59af2bf06c070d967e0f985a",
+    },
+}
 _ALLOWED_DOWNLOAD_HOSTS = frozenset(
     {
-        "api.github.com",
         "github.com",
         "objects.githubusercontent.com",
         "release-assets.githubusercontent.com",
-        "magnitude.dev",
     }
 )
 _MAX_ARCHIVE_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB safety ceiling
@@ -210,28 +263,55 @@ def _safe_extract_tar_gz(archive_path: Path, dest_dir: Path) -> None:
 
 def find_magnitude_binary(custom_path: str = "") -> str:
     """
-    Locate a Magnitude CLI executable in strict priority order:
-    1. Explicit custom_path (file or directory)
-    2. ZIGGART_MAGNITUDE_PATH env var
-    3. Portable plugin-local bin/magnitude/current -> bin/magnitude/<ver>/magnitude(.exe)
-    4. Direct bin/magnitude/magnitude(.exe)
-    5. User PATH or standard user-local Magnitude install locations
+    Locate a trusted Magnitude CLI executable in strict priority order:
+    1. Validated custom_path (must reside inside DEFAULT_MAGNITUDE_BIN_DIR or match
+       the operator-configured path from ziggart_config.json / ZIGGART_MAGNITUDE_PATH;
+       arbitrary workflow-supplied executables raise MagnitudeBackendError)
+    2. Operator-configured path on disk (ziggart_config.json / ZIGGART_MAGNITUDE_PATH)
+    3. Portable plugin-local bin/magnitude/cli/current -> bin/magnitude/cli/<ver>/magnitude(.exe)
+       (auto-migrating legacy bin/magnitude/<ver>/ layout inside bin/magnitude/)
+    4. Direct bin/magnitude/magnitude(.exe) or bin/magnitude/bin/magnitude(.exe)
     Returns empty string if not found.
     """
     exe_name = _magnitude_exe_name()
-    candidates: list[str] = []
+    exe_names = (
+        ("magnitude.exe", "magnitude")
+        if os.name == "nt"
+        else ("magnitude", "magnitude.exe")
+    )
+    op_path = get_operator_binary_path("magnitude")
 
-    for raw in (custom_path, os.environ.get("ZIGGART_MAGNITUDE_PATH", "")):
-        cleaned = (raw or "").strip().strip('"')
-        if cleaned:
-            if os.path.isdir(cleaned):
-                candidates.append(os.path.join(cleaned, exe_name))
-            else:
-                candidates.append(cleaned)
+    if "\x00" in (custom_path or ""):
+        raise MagnitudeBackendError("Binary path contains null bytes.")
+    cleaned_custom = (custom_path or "").strip().strip('"')
+    if cleaned_custom:
+        try:
+            validated_custom = validate_allowed_binary_path(
+                cleaned_custom,
+                allowed_bin_dir=DEFAULT_MAGNITUDE_BIN_DIR,
+                operator_path=op_path,
+                exe_names=exe_names,
+            )
+        except PermissionError as exc:
+            raise MagnitudeBackendError(str(exc)) from exc
+        if validated_custom and os.path.isfile(validated_custom):
+            return os.path.abspath(validated_custom)
+
+    if op_path and "\x00" not in op_path:
+        op_cand = Path(os.path.expanduser(op_path))
+        if op_cand.is_dir():
+            op_cand = op_cand / exe_name
+        try:
+            op_resolved = str(Path(os.path.realpath(str(op_cand))))
+        except OSError:
+            op_resolved = ""
+        if op_resolved and os.path.isfile(op_resolved):
+            return os.path.abspath(op_resolved)
 
     bin_root = Path(DEFAULT_MAGNITUDE_BIN_DIR)
     cli_root = bin_root / "cli"
     cli_current = cli_root / "current"
+    candidates: list[str] = []
     if cli_current.is_file():
         try:
             ver = cli_current.read_text(encoding="utf-8").strip()
@@ -249,7 +329,11 @@ def find_magnitude_binary(custom_path: str = "") -> str:
             if ver and "/" not in ver and "\\" not in ver and ".." not in ver:
                 legacy_ver_dir = bin_root / ver
                 target_ver_dir = cli_root / ver
-                if (legacy_ver_dir / exe_name).is_file():
+                if (
+                    is_path_within_dir(bin_root, legacy_ver_dir)
+                    and is_path_within_dir(bin_root, target_ver_dir)
+                    and (legacy_ver_dir / exe_name).is_file()
+                ):
                     cli_root.mkdir(parents=True, exist_ok=True)
                     if not (target_ver_dir / exe_name).is_file():
                         if target_ver_dir.exists():
@@ -271,56 +355,14 @@ def find_magnitude_binary(custom_path: str = "") -> str:
 
     for cand in candidates:
         if cand and os.path.isfile(cand):
-            return os.path.abspath(cand)
+            try:
+                resolved_cand = os.path.realpath(cand)
+            except OSError:
+                continue
+            if is_path_within_dir(bin_root, resolved_cand) and os.path.isfile(resolved_cand):
+                return os.path.abspath(resolved_cand)
 
-    on_path = shutil.which("magnitude")
-    if on_path and os.path.isfile(on_path):
-        return os.path.abspath(on_path)
-
-    # Check standard user-level install locations as a non-intrusive fallback
-    user_fallbacks: list[Path] = []
-    if os.name == "nt":
-        local_app = os.environ.get("LOCALAPPDATA", "")
-        if local_app:
-            user_fallbacks.append(Path(local_app) / "Programs" / "Magnitude CLI" / exe_name)
-    home = Path.home()
-    cli_cur = home / ".magnitude" / "cli" / "current"
-    if cli_cur.is_file():
-        try:
-            ver = cli_cur.read_text(encoding="utf-8").strip()
-            if ver and "/" not in ver and "\\" not in ver and ".." not in ver:
-                user_fallbacks.append(home / ".magnitude" / "cli" / ver / exe_name)
-        except OSError:
-            pass
-    for fb in user_fallbacks:
-        if fb.is_file():
-            return str(fb.resolve())
     return ""
-
-
-def _http_get_bytes(url: str, *, timeout: float = 60.0, max_bytes: int = _MAX_ARCHIVE_BYTES) -> bytes:
-    safe_url = _validate_https_url(url)
-    req = urllib.request.Request(
-        safe_url,
-        headers={
-            "User-Agent": "Ziggart-Nodes/1.15 (ComfyUI Magnitude Runtime)",
-            "Accept": "application/vnd.github+json, application/json, application/octet-stream",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            chunk = resp.read(1024 * 1024)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > max_bytes:
-                raise MagnitudeBackendError(
-                    f"Download from '{safe_url}' exceeded safety limit ({max_bytes} bytes)."
-                )
-            chunks.append(chunk)
-        return b"".join(chunks)
 
 
 def _http_download_to_file(
@@ -359,69 +401,36 @@ def download_magnitude_runtime(
     progress_cb: Callable[[str], None] | None = None,
 ) -> str:
     """
-    Download, verify (SHA-256 + exact byte length), and extract the portable
-    `magnitude-cli-only-<host>.tar.gz` release into `Ziggart-nodes/bin/magnitude/`.
+    Download, verify (hardcoded pinned SHA-256 + exact byte length), and extract the
+    pinned `magnitude-cli-only-<host>.tar.gz` release into `Ziggart-nodes/bin/magnitude/`.
     Returns the absolute path to the installed `magnitude(.exe)` binary.
     """
     log = progress_cb or (lambda msg: logging.info("[Ziggart Magnitude] %s", msg))
     target_root = Path(dest_dir) if dest_dir is not None else Path(DEFAULT_MAGNITUDE_BIN_DIR)
     host = get_magnitude_host_triple()
-    expected_filename = f"magnitude-cli-only-{host}.tar.gz"
+    artifact_meta = PINNED_MAGNITUDE_ARTIFACTS.get(host)
+    if not isinstance(artifact_meta, dict):
+        raise MagnitudeBackendError(
+            f"No pinned Magnitude release artifact is available for host '{host}'."
+        )
+    version = PINNED_MAGNITUDE_VERSION
+    if not version or not re.match(r"^[0-9A-Za-z._+-]{1,96}$", version) or ".." in version:
+        raise MagnitudeBackendError(f"Invalid pinned Magnitude version: {version!r}")
+
+    expected_filename = str(artifact_meta.get("filename") or "").strip()
+    if not expected_filename or "/" in expected_filename or "\\" in expected_filename or ".." in expected_filename:
+        raise MagnitudeBackendError(f"Invalid pinned Magnitude filename for '{host}': {expected_filename!r}")
+    expected_sha = str(artifact_meta.get("sha256") or "").strip().lower()
+    expected_bytes = int(artifact_meta.get("bytes") or 0)
+    if not re.match(r"^[a-f0-9]{64}$", expected_sha):
+        raise MagnitudeBackendError(f"Pinned metadata has invalid SHA-256 for '{expected_filename}'.")
+    if expected_bytes <= 0 or expected_bytes > _MAX_ARCHIVE_BYTES:
+        raise MagnitudeBackendError(f"Pinned metadata has invalid byte size for '{expected_filename}'.")
+
+    archive_url = _validate_https_url(f"{PINNED_MAGNITUDE_DOWNLOAD_BASE}/{expected_filename}")
     exe_name = _magnitude_exe_name()
 
     with _DOWNLOAD_LOCK:
-        log(f"Checking latest Magnitude portable release for {host}...")
-        try:
-            release_raw = _http_get_bytes(MAGNITUDE_GITHUB_RELEASES_API, timeout=30.0, max_bytes=4 * 1024 * 1024)
-            release_data = json.loads(release_raw.decode("utf-8"))
-        except Exception as exc:
-            raise MagnitudeBackendError(
-                f"Failed to fetch Magnitude release metadata from GitHub: {exc}"
-            ) from exc
-
-        assets = release_data.get("assets") or []
-        by_name = {
-            str(a.get("name") or ""): str(a.get("browser_download_url") or "")
-            for a in assets
-            if isinstance(a, dict) and a.get("name") and a.get("browser_download_url")
-        }
-        manifest_url = by_name.get("magnitude-release.json", "")
-        archive_url = by_name.get(expected_filename, "")
-        if not manifest_url or not archive_url:
-            raise MagnitudeBackendError(
-                f"Latest Magnitude release is missing required assets "
-                f"('magnitude-release.json' or '{expected_filename}')."
-            )
-
-        try:
-            manifest_raw = _http_get_bytes(manifest_url, timeout=30.0, max_bytes=4 * 1024 * 1024)
-            manifest = json.loads(manifest_raw.decode("utf-8"))
-        except Exception as exc:
-            raise MagnitudeBackendError(
-                f"Failed to fetch Magnitude release manifest: {exc}"
-            ) from exc
-
-        version = str(manifest.get("version") or "").strip()
-        if not version or not re.match(r"^[0-9A-Za-z._+-]{1,96}$", version) or ".." in version:
-            raise MagnitudeBackendError(f"Invalid Magnitude version in manifest: {version!r}")
-
-        artifact_meta: dict[str, Any] | None = None
-        for item in manifest.get("artifacts") or []:
-            if isinstance(item, dict) and str(item.get("filename") or "") == expected_filename:
-                artifact_meta = item
-                break
-        if artifact_meta is None:
-            raise MagnitudeBackendError(
-                f"Manifest 'magnitude-release.json' does not list '{expected_filename}'."
-            )
-
-        expected_sha = str(artifact_meta.get("sha256") or "").strip().lower()
-        expected_bytes = int(artifact_meta.get("bytes") or 0)
-        if not re.match(r"^[a-f0-9]{64}$", expected_sha):
-            raise MagnitudeBackendError(f"Manifest has invalid SHA-256 for '{expected_filename}'.")
-        if expected_bytes <= 0 or expected_bytes > _MAX_ARCHIVE_BYTES:
-            raise MagnitudeBackendError(f"Manifest has invalid byte size for '{expected_filename}'.")
-
         # Magnitude's standalone runtime check requires .../cli/<version>/magnitude(.exe)
         cli_root = target_root / "cli"
         version_dir = cli_root / version
@@ -440,7 +449,10 @@ def download_magnitude_runtime(
             archive_file.unlink(missing_ok=True)
 
         try:
-            log(f"Downloading Magnitude {version} portable CLI ({expected_bytes / (1024 * 1024):.1f} MB)...")
+            log(
+                f"Downloading pinned Magnitude {version} ({PINNED_MAGNITUDE_RELEASE_TAG}) "
+                f"portable CLI for {host} ({expected_bytes / (1024 * 1024):.1f} MB)..."
+            )
             actual_bytes, actual_sha = _http_download_to_file(
                 archive_url, archive_file, timeout=300.0, max_bytes=_MAX_ARCHIVE_BYTES
             )
@@ -492,15 +504,7 @@ def download_magnitude_runtime(
 
 
 def _discover_comfy_models_root() -> Path | None:
-    try:
-        import folder_paths  # type: ignore
-
-        models_dir = getattr(folder_paths, "models_dir", None)
-        if models_dir:
-            return Path(models_dir).resolve()
-    except Exception:
-        pass
-    return None
+    return get_comfy_models_dir()
 
 
 def _discover_default_local_gguf_dirs() -> list[str]:
@@ -510,21 +514,53 @@ def _discover_default_local_gguf_dirs() -> list[str]:
         for sub in ("LLM", "llm", "clip", "text_encoders", "gguf"):
             cand = models_root / sub
             if cand.is_dir():
-                resolved = str(cand.resolve())
-                if resolved not in dirs:
+                resolved = str(Path(os.path.realpath(str(cand))))
+                if is_path_within_dir(models_root, resolved) and resolved not in dirs:
                     dirs.append(resolved)
     return dirs
 
 
+def _is_magnitude_path_allowed(candidate: str | Path, allowed_roots: list[Path] | None = None) -> bool:
+    roots = allowed_roots if allowed_roots is not None else get_allowed_magnitude_roots()
+    return any(is_path_within_dir(root, candidate) for root in roots)
+
+
 def resolve_ssd_root(ssd_models_dir: str = "") -> Path:
-    """Resolve the NVMe SSD root directory used for Magnitude models, cache, and config."""
-    cleaned = (ssd_models_dir or "").strip().strip('"')
-    if cleaned:
-        return Path(os.path.expanduser(cleaned)).resolve()
+    """
+    Resolve the confined NVMe SSD root directory used for Magnitude models, cache, and config.
+    Workflow-provided paths must remain inside ComfyUI's `models/` directory (or
+    `PACK_ROOT/.cache/magnitude` when running standalone) or an operator-configured directory
+    in `ziggart_config.json` / `ZIGGART_ALLOWED_MODEL_DIRS`.
+    """
+    if "\x00" in (ssd_models_dir or ""):
+        raise MagnitudeBackendError("Blocked ssd_models_dir: path contains null bytes.")
+
     models_root = _discover_comfy_models_root()
-    if models_root is not None:
-        return (models_root / "magnitude").resolve()
-    return (Path(os.path.dirname(os.path.abspath(__file__))) / ".cache" / "magnitude").resolve()
+    default_base = (
+        (models_root / "magnitude").resolve()
+        if models_root is not None
+        else (PACK_ROOT / ".cache" / "magnitude").resolve()
+    )
+    cleaned = (ssd_models_dir or "").strip().strip('"')
+    if not cleaned:
+        op_ssd = get_operator_magnitude_ssd_dir()
+        if op_ssd and "\x00" not in op_ssd:
+            return Path(os.path.realpath(os.path.expandvars(os.path.expanduser(op_ssd))))
+        return default_base
+
+    cand = Path(os.path.expanduser(cleaned))
+    if not cand.is_absolute():
+        anchor = models_root if models_root is not None else (PACK_ROOT / ".cache" / "magnitude")
+        cand = anchor / cand
+    resolved = Path(os.path.realpath(str(cand)))
+    allowed_roots = get_allowed_magnitude_roots()
+    if not _is_magnitude_path_allowed(resolved, allowed_roots):
+        raise MagnitudeBackendError(
+            f"Blocked ssd_models_dir '{cleaned}': Magnitude storage must stay inside "
+            "ComfyUI's models/ directory (or an operator-configured directory in "
+            "ziggart_config.json / ZIGGART_ALLOWED_MODEL_DIRS)."
+        )
+    return resolved
 
 
 _SPLIT_GGUF_RE = re.compile(
@@ -545,44 +581,88 @@ def _format_human_size(num_bytes: int) -> str:
 
 def resolve_local_gguf_folder(local_gguf_dir: str = "", ssd_models_dir: str = "") -> str:
     """
-    Resolve a local GGUF folder path. Supports:
-    - Direct absolute path in `local_gguf_dir` (e.g. `C:\\LLM\\GGUF`)
+    Resolve a confined local GGUF folder path. Supports:
+    - Direct absolute path in `local_gguf_dir` inside allowed roots
     - Relative subfolder name in `local_gguf_dir` resolved under `ssd_models_dir`
-      (e.g. `ssd_models_dir=C:\\LLM\\GGUF`, `local_gguf_dir=Qwen4-35B-A3B-UD-Q8_K_XL`)
+      (or ComfyUI `models/` / `PACK_ROOT/.cache/magnitude` when `ssd_models_dir` is blank)
     - Fallback to `ssd_models_dir` if `local_gguf_dir` is empty
+    Raises MagnitudeBackendError if any path escapes allowed Magnitude roots.
     """
+    if "\x00" in (local_gguf_dir or "") or "\x00" in (ssd_models_dir or ""):
+        raise MagnitudeBackendError("Blocked local GGUF path: path contains null bytes.")
+
     cleaned_local = (local_gguf_dir or "").strip().strip('"')
     cleaned_ssd = (ssd_models_dir or "").strip().strip('"')
-    if cleaned_local:
-        direct = Path(os.path.expanduser(cleaned_local))
-        if direct.is_dir():
-            return str(direct.resolve())
-        if cleaned_ssd:
-            combined = Path(os.path.expanduser(cleaned_ssd)) / cleaned_local
-            if combined.is_dir():
-                return str(combined.resolve())
-        return cleaned_local
+    allowed_roots = get_allowed_magnitude_roots()
+
+    validated_ssd: Path | None = None
     if cleaned_ssd:
-        ssd_path = Path(os.path.expanduser(cleaned_ssd))
-        if ssd_path.is_dir():
-            return str(ssd_path.resolve())
-        return str(ssd_path)
+        validated_ssd = resolve_ssd_root(cleaned_ssd)
+
+    if cleaned_local:
+        local_cand = Path(os.path.expanduser(cleaned_local))
+        if local_cand.is_absolute():
+            resolved = Path(os.path.realpath(str(local_cand)))
+            if not _is_magnitude_path_allowed(resolved, allowed_roots):
+                raise MagnitudeBackendError(
+                    f"Blocked local_gguf_dir '{cleaned_local}': path must stay inside "
+                    "ComfyUI's models/ directory (or an operator-configured directory in "
+                    "ziggart_config.json / ZIGGART_ALLOWED_MODEL_DIRS)."
+                )
+            return str(resolved)
+
+        if validated_ssd is not None:
+            combined = Path(os.path.realpath(str(validated_ssd / local_cand)))
+            if not _is_magnitude_path_allowed(combined, allowed_roots):
+                raise MagnitudeBackendError(
+                    f"Blocked local_gguf_dir '{cleaned_local}': path escapes allowed "
+                    "Magnitude roots."
+                )
+            return str(combined)
+
+        models_root = _discover_comfy_models_root()
+        anchor = models_root if models_root is not None else (PACK_ROOT / ".cache" / "magnitude")
+        combined = Path(os.path.realpath(str(anchor / local_cand)))
+        if not _is_magnitude_path_allowed(combined, allowed_roots):
+            raise MagnitudeBackendError(
+                f"Blocked local_gguf_dir '{cleaned_local}': path escapes allowed "
+                "Magnitude roots."
+            )
+        if not combined.is_dir():
+            op_ssd = get_operator_magnitude_ssd_dir()
+            if op_ssd and "\x00" not in op_ssd:
+                op_base = Path(os.path.realpath(os.path.expandvars(os.path.expanduser(op_ssd))))
+                op_combined = Path(os.path.realpath(str(op_base / local_cand)))
+                if _is_magnitude_path_allowed(op_combined, allowed_roots) and op_combined.is_dir():
+                    return str(op_combined)
+        return str(combined)
+
+    if validated_ssd is not None:
+        return str(validated_ssd)
     return ""
 
 
 def scan_local_gguf_folder(folder_path: str, *, max_depth: int = 3) -> list[dict[str, Any]]:
     """
-    Recursively scan `folder_path` for local `.gguf` models (grouping multi-part split
-    GGUFs like `*-00001-of-00002.gguf` into one entry and pairing sibling `mmproj*.gguf`
+    Recursively scan a confined `folder_path` for local `.gguf` models (grouping multi-part
+    split GGUFs like `*-00001-of-00002.gguf` into one entry and pairing sibling `mmproj*.gguf`
     projectors for vision detection). Returns entries sorted alphabetically by model_name.
     """
+    if "\x00" in (folder_path or ""):
+        raise MagnitudeBackendError("Blocked local GGUF folder: path contains null bytes.")
     cleaned = (folder_path or "").strip().strip('"')
     if not cleaned:
         return []
-    root = Path(os.path.expanduser(cleaned))
-    if not root.is_dir():
+    root_resolved = Path(os.path.realpath(os.path.expanduser(cleaned)))
+    allowed_roots = get_allowed_magnitude_roots()
+    if not _is_magnitude_path_allowed(root_resolved, allowed_roots):
+        raise MagnitudeBackendError(
+            f"Blocked local GGUF folder '{cleaned}': path must stay inside "
+            "ComfyUI's models/ directory (or an operator-configured directory in "
+            "ziggart_config.json / ZIGGART_ALLOWED_MODEL_DIRS)."
+        )
+    if not root_resolved.is_dir():
         raise MagnitudeBackendError(f"Local GGUF folder does not exist: '{cleaned}'")
-    root_resolved = root.resolve()
 
     mmproj_by_dir: dict[Path, list[Path]] = {}
     grouped_models: dict[tuple[Path, str], dict[str, Any]] = {}
@@ -597,7 +677,7 @@ def scan_local_gguf_folder(folder_path: str, *, max_depth: int = 3) -> list[dict
         for entry in entries:
             if entry.is_symlink():
                 try:
-                    if not entry.resolve().is_relative_to(root_resolved):
+                    if not is_path_within_dir(root_resolved, entry):
                         continue
                 except OSError:
                     continue
@@ -692,10 +772,25 @@ def prepare_magnitude_env(
     local_gguf_dir: str = "",
 ) -> tuple[dict[str, str], Path]:
     """
-    Prepare portable SSD storage layout, merge `<ssd_root>/.magnitude/config.json`
-    non-destructively, and return `(subprocess_env, ssd_root)`.
+    Prepare confined portable SSD storage layout, merge `<ssd_root>/.magnitude/config.json`
+    non-destructively (filtering model directory entries to allowed roots), and return
+    `(subprocess_env, ssd_root)`.
     """
     ssd_root = resolve_ssd_root(ssd_models_dir)
+    allowed_roots = get_allowed_magnitude_roots()
+
+    def _confine_dir_entry(raw_entry: Any) -> str:
+        if not isinstance(raw_entry, str):
+            return ""
+        text = raw_entry.strip()
+        if not text or "\x00" in text:
+            return ""
+        try:
+            res = Path(os.path.realpath(os.path.expanduser(text)))
+        except OSError:
+            return ""
+        return str(res) if _is_magnitude_path_allowed(res, allowed_roots) else ""
+
     models_store = ssd_root / "models"
     cfg_dir = ssd_root / ".magnitude"
     cfg_file = cfg_dir / "config.json"
@@ -714,42 +809,41 @@ def prepare_magnitude_env(
 
     extra_dirs: list[str] = []
     for raw_existing in existing_cfg.get("extraModelDirs") or []:
-        if isinstance(raw_existing, str) and raw_existing.strip():
-            norm = str(Path(raw_existing.strip()).resolve())
-            if norm not in extra_dirs:
-                extra_dirs.append(norm)
+        norm = _confine_dir_entry(raw_existing)
+        if norm and norm not in extra_dirs:
+            extra_dirs.append(norm)
 
     resolved_local = resolve_local_gguf_folder(local_gguf_dir, ssd_models_dir)
     has_explicit_local = False
     if resolved_local:
         local_path = Path(resolved_local)
         if local_path.is_dir():
-            s = str(local_path.resolve())
-            if s not in extra_dirs:
+            s = _confine_dir_entry(str(local_path))
+            if s and s not in extra_dirs:
                 extra_dirs.append(s)
             has_explicit_local = True
             # Also add parent folder if user pointed directly at a single model subfolder
-            if cleaned_ssd := (ssd_models_dir or "").strip().strip('"'):
-                ssd_p = Path(os.path.expanduser(cleaned_ssd))
+            if (ssd_models_dir or "").strip().strip('"'):
+                ssd_p = resolve_ssd_root(ssd_models_dir)
                 if ssd_p.is_dir():
-                    ssd_s = str(ssd_p.resolve())
-                    if ssd_s not in extra_dirs:
+                    ssd_s = _confine_dir_entry(str(ssd_p))
+                    if ssd_s and ssd_s not in extra_dirs:
                         extra_dirs.append(ssd_s)
 
     if not has_explicit_local:
         for comfy_dir in _discover_default_local_gguf_dirs():
-            if comfy_dir not in extra_dirs:
-                extra_dirs.append(comfy_dir)
+            confined = _confine_dir_entry(comfy_dir)
+            if confined and confined not in extra_dirs:
+                extra_dirs.append(confined)
 
     models_section = existing_cfg.get("models")
     if not isinstance(models_section, dict):
         models_section = {}
-    existing_model_paths = [
-        str(Path(p).resolve())
-        for p in (models_section.get("paths") or [])
-        if isinstance(p, str) and p.strip()
-    ]
-    merged_model_paths = list(existing_model_paths)
+    merged_model_paths: list[str] = []
+    for p in models_section.get("paths") or []:
+        norm_p = _confine_dir_entry(p)
+        if norm_p and norm_p not in merged_model_paths:
+            merged_model_paths.append(norm_p)
     for d in extra_dirs:
         if d not in merged_model_paths:
             merged_model_paths.append(d)
@@ -1033,15 +1127,19 @@ def _extract_installed_magnitude_version(binary_path: str) -> str:
     return ""
 
 
+def _parse_version_tuple(version: str) -> tuple[int, ...] | None:
+    parts = (version or "").strip().split(".")
+    if not parts or not all(p.isdigit() for p in parts):
+        return None
+    return tuple(int(p) for p in parts)
+
+
 def _is_portable_managed_binary(binary_path: str) -> bool:
     """Return True if `binary_path` lives inside Ziggart's portable `bin/magnitude/` folder."""
     cleaned = (binary_path or "").strip()
     if not cleaned:
         return False
-    try:
-        return Path(cleaned).resolve().is_relative_to(Path(DEFAULT_MAGNITUDE_BIN_DIR).resolve())
-    except (OSError, ValueError):
-        return False
+    return is_path_within_dir(DEFAULT_MAGNITUDE_BIN_DIR, cleaned)
 
 
 class ManagedMagnitudeRuntime:
@@ -1133,7 +1231,8 @@ class ManagedMagnitudeRuntime:
             raise MagnitudeBackendError(
                 "Magnitude portable runtime was not found. Enable 'auto_download_runtime' "
                 "on ZiggartMagnitudeMoELoader to download it automatically into "
-                "Ziggart-nodes/bin/magnitude/, or specify 'magnitude_binary_path'."
+                "Ziggart-nodes/bin/magnitude/, or configure 'magnitude_binary_path' in "
+                "ziggart_config.json."
             )
         return download_magnitude_runtime(progress_cb=progress_cb)
 
@@ -1191,7 +1290,7 @@ class ManagedMagnitudeRuntime:
             if resolved_local and os.path.isdir(resolved_local):
                 folders.append(resolved_local)
         if cleaned_ssd:
-            ssd_p = Path(os.path.expanduser(cleaned_ssd))
+            ssd_p = resolve_ssd_root(cleaned_ssd)
             if ssd_p.is_dir():
                 try:
                     has_ggufs = bool(scan_local_gguf_folder(str(ssd_p), max_depth=2))
@@ -1276,9 +1375,9 @@ class ManagedMagnitudeRuntime:
                     flags |= _CREATE_SUSPENDED
                 popen_kwargs["creationflags"] = flags
 
-            log(f"Starting managed Magnitude server ({exe}) with SSD store '{ssd_root}'...")
+            log(f"Starting managed Magnitude server ({self._binary_path}) with SSD store '{ssd_root}'...")
             try:
-                proc = subprocess.Popen([exe, "serve"], **popen_kwargs)
+                proc = subprocess.Popen([self._binary_path, "serve"], **popen_kwargs)
             except Exception:
                 if win_job is not None:
                     win_job.close(terminate=False)
@@ -1448,8 +1547,9 @@ class ManagedMagnitudeRuntime:
         progress_cb: Callable[[str], None] | None = None,
     ) -> str:
         """
-        Check once per runtime session whether a newer portable Magnitude CLI release
-        exists on GitHub and restart the managed server with it if upgraded.
+        Check once per runtime session whether the portable Magnitude CLI is older than
+        `PINNED_MAGNITUDE_VERSION` and restart the managed server with the pinned runtime
+        if upgraded. Never fetches unpinned releases.
         Returns the new executable path when upgraded, else ''.
         """
         log = progress_cb or (lambda msg: logging.info("[Ziggart Magnitude] %s", msg))
@@ -1458,16 +1558,28 @@ class ManagedMagnitudeRuntime:
                 return ""
             self._checked_portable_upgrade = True
             old_exe = self._binary_path
-            old_ver = _extract_installed_magnitude_version(old_exe) or "unknown"
+            old_ver = _extract_installed_magnitude_version(old_exe)
+            if old_ver == PINNED_MAGNITUDE_VERSION:
+                return ""
+            old_tuple = _parse_version_tuple(old_ver)
+            pinned_tuple = _parse_version_tuple(PINNED_MAGNITUDE_VERSION)
+            if old_tuple is not None and pinned_tuple is not None and old_tuple >= pinned_tuple:
+                return ""
             try:
                 new_exe = download_magnitude_runtime(progress_cb=log)
             except Exception as exc:
-                log(f"Warning: could not check/upgrade portable Magnitude runtime: {exc}")
+                log(
+                    f"Warning: could not upgrade portable Magnitude runtime to pinned "
+                    f"v{PINNED_MAGNITUDE_VERSION}: {exc}"
+                )
                 return ""
             if not new_exe or os.path.normcase(os.path.abspath(new_exe)) == os.path.normcase(os.path.abspath(old_exe)):
                 return ""
-            new_ver = _extract_installed_magnitude_version(new_exe) or "latest"
-            log(f"Upgraded portable Magnitude runtime ({old_ver} -> {new_ver}); restarting managed server...")
+            new_ver = _extract_installed_magnitude_version(new_exe) or PINNED_MAGNITUDE_VERSION
+            log(
+                f"Upgraded portable Magnitude runtime ({old_ver or 'unknown'} -> {new_ver}); "
+                "restarting managed server..."
+            )
             if self._active_model_id:
                 self._run_stop_model_cli(self._active_model_id)
             self._active_model_id = ""
@@ -1725,7 +1837,8 @@ class ManagedMagnitudeRuntime:
                     ver_label = ver or "portable"
                     log(
                         f"Magnitude {ver_label} marked local model '{cid}' as '{tag or 'unservable'}'; "
-                        "checking GitHub for a newer portable Magnitude runtime..."
+                        f"checking whether portable Magnitude can be upgraded to pinned "
+                        f"v{PINNED_MAGNITUDE_VERSION}..."
                     )
                     if self.maybe_upgrade_portable_runtime(progress_cb=log):
                         served = self.fetch_served_models()
@@ -1751,8 +1864,9 @@ class ManagedMagnitudeRuntime:
                     raise MagnitudeBackendError(
                         f"Local Magnitude model '{cid}' was discovered on disk, but Magnitude {ver_str} "
                         f"cannot serve it (servingState={tag or 'unservable'}{detail_part}).{load_err_part} "
-                        "Check RAM/VRAM fit, verify all split GGUF shards are complete, or update Magnitude "
-                        f"to the latest release (delete bin/magnitude/ and re-run with auto_download_runtime=True).{tail_part}"
+                        "Check RAM/VRAM fit, verify all split GGUF shards are complete, or reinstall "
+                        f"the pinned Magnitude v{PINNED_MAGNITUDE_VERSION} runtime "
+                        f"(delete bin/magnitude/ and re-run with auto_download_runtime=True).{tail_part}"
                     )
 
             if matched is None:

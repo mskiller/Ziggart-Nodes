@@ -34,6 +34,18 @@ except ImportError:  # Allows lightweight unit tests outside ComfyUI.
     folder_paths = None
 
 from .embedded_model import empty_accelerator_cache, release_comfy_vram
+if __package__:
+    from .ziggart.core.security import (
+        get_allowed_3d_model_dirs,
+        is_allowed_3d_model_path,
+        is_path_within_dir,
+    )
+else:
+    from ziggart.core.security import (
+        get_allowed_3d_model_dirs,
+        is_allowed_3d_model_path,
+        is_path_within_dir,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -542,6 +554,10 @@ def load_gaussian_ply(ply_path: str | Path, invert_y: bool = False) -> dict[str,
       - rotations: (N, 4) float32 normalized quaternions
       - ply_path: str
     """
+    if not is_allowed_3d_model_path(ply_path, allowed_suffixes=(".ply",)):
+        raise PermissionError(
+            f"Access denied: Gaussian PLY path '{ply_path}' is outside allowed ComfyUI directories."
+        )
     path = Path(ply_path).resolve()
     if not path.is_file():
         raise FileNotFoundError(f"Gaussian PLY file not found: {path}")
@@ -2325,6 +2341,10 @@ def load_mesh_file(mesh_path: str | Path) -> dict[str, Any]:
     and `trimesh.load` + `_extract_trimesh_arrays` for general meshes.
     """
     resolved = Path(os.path.expandvars(os.path.expanduser(str(mesh_path).strip()))).resolve()
+    if not is_allowed_3d_model_path(resolved, allowed_suffixes=(".glb", ".gltf", ".ply", ".obj", ".vrm")):
+        raise PermissionError(
+            f"Access denied: 3D mesh path '{mesh_path}' is outside allowed ComfyUI directories."
+        )
     if not resolved.is_file():
         raise FileNotFoundError(f"Mesh file not found: {resolved}")
 
@@ -3340,6 +3360,46 @@ def _normalize_idol_camera(raw_cam: Any) -> dict[str, float]:
     }
 
 
+_ALLOWED_IDOL_REPOS = frozenset({"speridlabs/idol", "pedromarinhodev/idol-comfyui"})
+_ALLOWED_SPAR3D_REPOS = frozenset({"stabilityai/stable-point-aware-3d"})
+_ALLOWED_HUNYUAN3D_REPOS = frozenset({"tencent/hunyuan3d-2", "tencent/hunyuan3d-2mini"})
+_ALLOWED_DIRECT3D_V3_REPOS = frozenset({"mostaadtech/direct3d-v3-int8", "wushuang98/direct3d-v3"})
+_ALLOWED_DINOV3_REPOS = frozenset({"facebook/dinov3-vith16plus-pretrain-lvd1689m"})
+
+
+def _validate_3d_model_source(
+    source: str,
+    *,
+    allowed_repos: frozenset[str],
+    label: str,
+) -> str:
+    """Allow only official Hugging Face repo IDs or local directories inside allowed 3D model dirs."""
+    cleaned = str(source or "").strip()
+    if not cleaned:
+        return ""
+    if "\x00" in cleaned:
+        raise Ziggart3DError(f"Blocked untrusted {label} model source containing null bytes.")
+    allowed_lower = {repo.lower() for repo in allowed_repos}
+    if cleaned.lower() in allowed_lower:
+        return cleaned
+    try:
+        resolved = Path(os.path.realpath(os.path.expanduser(cleaned)))
+    except OSError:
+        resolved = None
+    if (
+        resolved is not None
+        and resolved.is_dir()
+        and any(is_path_within_dir(root, resolved) for root in get_allowed_3d_model_dirs())
+    ):
+        return str(resolved)
+    raise Ziggart3DError(
+        f"Blocked untrusted {label} model source '{cleaned}'. "
+        f"Only official repositories ({', '.join(sorted(allowed_repos))}) or local folders "
+        "inside ComfyUI/models/ (or operator-configured 'allowed_3d_model_dirs' in ziggart_config.json) "
+        "are allowed."
+    )
+
+
 class Ziggart3DModelManager:
     """
     Manages in-process 3D generation pipelines (Idol, SPAR3D, Hunyuan3D-2mini)
@@ -3406,6 +3466,14 @@ class Ziggart3DModelManager:
         **kwargs: Any,
     ) -> tuple[Path, Image.Image, dict[str, float]]:
         with self._lock:
+            model_id_or_path = (
+                _validate_3d_model_source(
+                    model_id_or_path,
+                    allowed_repos=_ALLOWED_IDOL_REPOS,
+                    label="Idol",
+                )
+                or "speridlabs/idol"
+            )
             self._last_idol_camera = dict(DEFAULT_IDOL_CAMERA)
             key = ("idol", model_id_or_path, precision)
             self._prepare_vram("idol", key, unload_comfy_models)
@@ -3688,6 +3756,14 @@ class Ziggart3DModelManager:
         output_ply_path: Path,
     ) -> tuple[Path, Path, dict[str, Any]]:
         with self._lock:
+            model_id_or_path = (
+                _validate_3d_model_source(
+                    model_id_or_path,
+                    allowed_repos=_ALLOWED_SPAR3D_REPOS,
+                    label="SPAR3D",
+                )
+                or "stabilityai/stable-point-aware-3d"
+            )
             _ensure_backend_installed("spar3d", auto_install=_runtime_pip_allowed())
             env_updates: dict[str, str | None] = {}
             if hf_token and hf_token.strip():
@@ -3855,9 +3931,16 @@ class Ziggart3DModelManager:
         output_glb_path: Path,
     ) -> tuple[Path, Image.Image, dict[str, Any]]:
         with self._lock:
-            _ensure_backend_installed("hy3dgen", auto_install=_runtime_pip_allowed())
+            validated_custom_model_path = ""
             if custom_model_path and custom_model_path.strip():
-                repo_id = custom_model_path.strip()
+                validated_custom_model_path = _validate_3d_model_source(
+                    custom_model_path,
+                    allowed_repos=_ALLOWED_HUNYUAN3D_REPOS,
+                    label="Hunyuan3D",
+                )
+            _ensure_backend_installed("hy3dgen", auto_install=_runtime_pip_allowed())
+            if validated_custom_model_path:
+                repo_id = validated_custom_model_path
                 subfolder = None
             elif "Turbo" in model_variant:
                 repo_id = "tencent/Hunyuan3D-2mini"
@@ -4031,6 +4114,24 @@ class Ziggart3DModelManager:
         from .direct3d_v3_backend import run_direct3d_v3_pipeline
 
         with self._lock:
+            clean_custom = str(custom_model_path or "").strip()
+            if clean_custom and clean_custom.lower() not in ("true", "false"):
+                custom_model_path = _validate_3d_model_source(
+                    clean_custom,
+                    allowed_repos=_ALLOWED_DIRECT3D_V3_REPOS,
+                    label="Direct3D-V3",
+                )
+            else:
+                custom_model_path = ""
+            clean_encoder = str(image_encoder_override or "").strip()
+            if clean_encoder and clean_encoder.lower() not in ("true", "false"):
+                image_encoder_override = _validate_3d_model_source(
+                    clean_encoder,
+                    allowed_repos=_ALLOWED_DINOV3_REPOS,
+                    label="DINOv3 image encoder",
+                )
+            else:
+                image_encoder_override = ""
             self.unload()
             _release_other_ziggart_vram()
             if unload_comfy_models:
@@ -5399,6 +5500,10 @@ def _load_coarse_mesh_arrays(
         if isinstance(mesh_data, dict):
             mesh_dict = mesh_data
         elif isinstance(mesh_data, (str, Path)):
+            if not is_allowed_3d_model_path(mesh_data, allowed_suffixes=(".glb", ".gltf", ".ply", ".obj", ".vrm")):
+                raise PermissionError(
+                    f"Access denied: 3D mesh path '{mesh_data}' is outside allowed ComfyUI directories."
+                )
             mesh_dict = load_mesh_file(mesh_data)
         elif isinstance(mesh_data, tuple):
             mesh_dict = {"vertices": mesh_data[0], "faces": mesh_data[1], "vertex_colors": mesh_data[2] if len(mesh_data) > 2 else None}
@@ -5409,7 +5514,11 @@ def _load_coarse_mesh_arrays(
                 mesh_dict = {"vertices": getattr(mesh_data, "vertices", []), "faces": getattr(mesh_data, "faces", []), "vertex_colors": getattr(mesh_data, "vertex_colors", None)}
     elif mesh_path and str(mesh_path).strip() and str(mesh_path).strip().lower() not in ("true", "false"):
         clean_path = str(mesh_path).strip()
-        p = Path(clean_path).expanduser()
+        p = Path(os.path.expandvars(os.path.expanduser(clean_path))).resolve()
+        if not is_allowed_3d_model_path(p, allowed_suffixes=(".glb", ".gltf", ".ply", ".obj", ".vrm")):
+            raise PermissionError(
+                f"Access denied: 3D mesh path '{mesh_path}' is outside allowed ComfyUI directories."
+            )
         if p.is_file():
             try:
                 import trimesh as _tm
@@ -5422,7 +5531,7 @@ def _load_coarse_mesh_arrays(
                 raise
             except Exception:
                 pass
-        mesh_dict = load_mesh_file(mesh_path)
+        mesh_dict = load_mesh_file(p)
 
     if mesh_dict is None or len(mesh_dict.get("vertices", [])) == 0:
         raise ValueError("Connect 'mesh_data' (ZIGGART_MESH) or provide a valid 'mesh_path' (.glb/.obj/.ply).")

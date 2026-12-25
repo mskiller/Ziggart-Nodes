@@ -57,6 +57,11 @@ if __package__:
         _resolve_gguf,
         image_to_data_uri,
     )
+    from .ziggart.core.security import (
+        get_comfy_output_dir,
+        is_path_within_dir,
+        load_operator_config,
+    )
 else:
     from detailer_nodes import _safe_interpolate_nhwc
     from embedded_model import (
@@ -74,6 +79,11 @@ else:
         _normalize_and_validate_split_gguf,
         _resolve_gguf,
         image_to_data_uri,
+    )
+    from ziggart.core.security import (
+        get_comfy_output_dir,
+        is_path_within_dir,
+        load_operator_config,
     )
 
 try:
@@ -167,12 +177,7 @@ def normalize_wildcard_key(key: str) -> str:
 
 def _is_path_within_dir(base_dir: str | Path, candidate_path: str | Path) -> bool:
     """Returns True only if `candidate_path` resolves inside `base_dir` (Windows case-safe, symlink-safe)."""
-    try:
-        base_abs = os.path.normcase(os.path.realpath(str(base_dir)))
-        cand_abs = os.path.normcase(os.path.realpath(str(candidate_path)))
-        return os.path.commonpath([base_abs, cand_abs]) == base_abs
-    except Exception:
-        return False
+    return is_path_within_dir(base_dir, candidate_path)
 
 
 def _is_numeric(val: str) -> bool:
@@ -491,18 +496,11 @@ class ZiggartWildcardIndex:
         with self._lock:
             dirs = list(discover_default_wildcard_dirs())
             if extra_dir and extra_dir.strip():
-                custom = Path(os.path.expandvars(os.path.expanduser(extra_dir.strip())))
-                if custom.is_dir():
-                    c_str = str(custom.resolve())
+                c_str = _require_allowed_wildcard_dir(extra_dir)
+                if c_str:
                     c_norm = os.path.normcase(c_str)
-                    strict_env = os.environ.get("ZIGGART_STRICT_LOCAL_PATHS", "").strip().lower() in ("1", "true", "yes")
-                    roots_env = os.environ.get("ZIGGART_ALLOWED_PATH_ROOTS", "").strip()
-                    if strict_env or roots_env:
-                        if not _is_allowed_wildcard_dir(c_str):
-                            c_str = ""
-                    if c_str:
-                        if not any(os.path.normcase(d) == c_norm for d in dirs):
-                            dirs.insert(0, c_str)
+                    if not any(os.path.normcase(d) == c_norm for d in dirs):
+                        dirs.insert(0, c_str)
 
             if self._initialized and not force_refresh and dirs == self._dirs:
                 return
@@ -1295,7 +1293,8 @@ def _get_wildcard_index(extra_dir: str = "") -> ZiggartWildcardIndex:
     `_MAX_WILDCARD_INDEX_CACHE_SIZE` custom entries) so concurrent runs do not clobber `WILDCARD_INDEX`
     or grow memory unboundedly.
     """
-    key = _normalize_extra_dir_key(extra_dir)
+    resolved_extra = _require_allowed_wildcard_dir(extra_dir)
+    key = _normalize_extra_dir_key(resolved_extra)
     if not key:
         return WILDCARD_INDEX
     with _WILDCARD_INDEX_CACHE_LOCK:
@@ -2566,15 +2565,23 @@ class ZiggartWildcardRecipeSaver:
         detailer_or_vlm_notes: str = "",
         output_dir_override: str = "",
     ) -> tuple[torch.Tensor, str, str]:
+        base_output_dir = get_comfy_output_dir()
         if output_dir_override and output_dir_override.strip():
             raw_override = output_dir_override.strip()
             if "\x00" in raw_override or ".." in raw_override.replace("\\", "/").split("/"):
                 raise ValueError(f"Unsafe output_dir_override rejected: {output_dir_override!r}")
-            out_root = Path(os.path.expandvars(os.path.expanduser(raw_override)))
-        elif folder_paths is not None and hasattr(folder_paths, "get_output_directory"):
-            out_root = Path(folder_paths.get_output_directory())
+            expanded_override = os.path.expandvars(os.path.expanduser(raw_override))
+            override_path = Path(expanded_override)
+            if override_path.is_absolute():
+                out_root = override_path.resolve()
+            else:
+                out_root = (base_output_dir / override_path).resolve()
+            if not is_path_within_dir(base_output_dir, out_root):
+                raise PermissionError(
+                    f"output_dir_override '{output_dir_override}' must stay inside ComfyUI's output directory ({base_output_dir})."
+                )
         else:
-            out_root = Path(__file__).resolve().parent / "output"
+            out_root = base_output_dir
 
         prefix_raw = filename_prefix.strip().replace("\\", "/")
         if "\x00" in prefix_raw or ":" in prefix_raw or prefix_raw.startswith("/"):
@@ -2583,11 +2590,12 @@ class ZiggartWildcardRecipeSaver:
         if any(part in (".", "..") for part in prefix_clean.split("/")):
             raise ValueError(f"Path traversal in filename_prefix rejected: {filename_prefix!r}")
         target_path_prefix = out_root / prefix_clean
-        strict_env = os.environ.get("ZIGGART_STRICT_LOCAL_PATHS", "").strip().lower() in ("1", "true", "yes")
-        roots_env = os.environ.get("ZIGGART_ALLOWED_PATH_ROOTS", "").strip()
-        if strict_env or roots_env:
-            if not _is_path_within_dir(out_root, target_path_prefix):
-                raise ValueError(f"Output path escapes target root directory: {target_path_prefix}")
+        if not is_path_within_dir(base_output_dir, target_path_prefix) or not is_path_within_dir(
+            out_root, target_path_prefix
+        ):
+            raise PermissionError(
+                f"Output path '{target_path_prefix}' escapes ComfyUI's output directory ({base_output_dir})."
+            )
         target_dir = target_path_prefix.parent
         base_stem = target_path_prefix.name
         target_dir.mkdir(parents=True, exist_ok=True)
@@ -3437,7 +3445,9 @@ class ZiggartCharacterUnitBuilder:
         custom_action_text: str = "",
     ) -> tuple[CharacterSlotData, str, str]:
         eff_seed = int(seed) if seed != 0 else (int(context.get("seed", 0)) if isinstance(context, dict) else 0)
-        extra_dir = str(context.get("custom_wildcards_dir", "")) if isinstance(context, dict) else ""
+        extra_dir = _require_allowed_wildcard_dir(
+            str(context.get("custom_wildcards_dir", "")) if isinstance(context, dict) else ""
+        )
         override_char_needs_occlusion = False
         if isinstance(custom_char_slot_override, CharacterSlotData):
             if not custom_character_text.strip() and custom_char_slot_override.character_desc.strip():
@@ -3594,7 +3604,9 @@ class ZiggartSceneStageAtmosphere:
         mood_filter = str(context.get("mood_filter", "[Any / No Filter]")) if isinstance(context, dict) else "[Any / No Filter]"
         kw_filter = str(context.get("keyword_filter", "")) if isinstance(context, dict) else ""
         exclude_full = bool(context.get("exclude_full_prompts", True)) if isinstance(context, dict) else True
-        extra_dir = str(context.get("custom_wildcards_dir", "")) if isinstance(context, dict) else ""
+        extra_dir = _require_allowed_wildcard_dir(
+            str(context.get("custom_wildcards_dir", "")) if isinstance(context, dict) else ""
+        )
         theme_name = str(context.get("name", "Free Crossover")) if isinstance(context, dict) else "Free Crossover"
 
         # 1. Style
@@ -4254,7 +4266,9 @@ class ZiggartAnatomyCharacterCreator:
         **section_kwargs: Any,
     ) -> tuple[CharacterSlotData, str, str, str, str]:
         eff_seed = int(seed) if seed != 0 else (int(context.get("seed", 0)) if isinstance(context, dict) else 0)
-        extra_dir = str(context.get("custom_wildcards_dir", "")) if isinstance(context, dict) else ""
+        extra_dir = _require_allowed_wildcard_dir(
+            str(context.get("custom_wildcards_dir", "")) if isinstance(context, dict) else ""
+        )
         index = _get_wildcard_index(extra_dir)
         index.ensure_loaded(extra_dir=extra_dir)
         anat_salt = 0x9E3779B9 if slot_role == "Tertiary" else (0x5A5A5A5A if slot_role == "Secondary" else 0x2468ACE0)
@@ -4632,7 +4646,9 @@ class ZiggartKrea2TrioEnsembleDirector:
     ):
         eff_context = context if isinstance(context, dict) else (theme_context if isinstance(theme_context, dict) else None)
         eff_seed = int(seed) if seed != 0 else (int(eff_context.get("seed", 0)) if isinstance(eff_context, dict) else 0)
-        extra_dir = str(eff_context.get("custom_wildcards_dir", "")) if isinstance(eff_context, dict) else ""
+        extra_dir = _require_allowed_wildcard_dir(
+            str(eff_context.get("custom_wildcards_dir", "")) if isinstance(eff_context, dict) else ""
+        )
 
         prop_expanded = (
             process_wildcards(companion_or_prop_text.strip(), seed=eff_seed, extra_dir=extra_dir)
@@ -6154,13 +6170,23 @@ _TRUSTED_WILDCARD_DIRS: set[str] = set()
 
 def _get_trusted_wildcard_dirs() -> set[str]:
     roots: set[str] = set(discover_default_wildcard_dirs()) | set(_TRUSTED_WILDCARD_DIRS)
+    raw_entries: list[str] = []
+    cfg = load_operator_config()
+    cfg_roots = cfg.get("allowed_path_roots")
+    if isinstance(cfg_roots, str) and cfg_roots.strip():
+        raw_entries.append(cfg_roots.strip())
+    elif isinstance(cfg_roots, list):
+        for item in cfg_roots:
+            if isinstance(item, str) and item.strip():
+                raw_entries.append(item.strip())
     extra_env = os.environ.get("ZIGGART_ALLOWED_PATH_ROOTS", "")
     for entry in extra_env.split(os.pathsep):
         cleaned = entry.strip()
-        if not cleaned:
-            continue
+        if cleaned:
+            raw_entries.append(cleaned)
+    for entry in raw_entries:
         try:
-            p = Path(os.path.expandvars(os.path.expanduser(cleaned))).resolve()
+            p = Path(os.path.expandvars(os.path.expanduser(entry))).resolve()
             if p.is_dir():
                 roots.add(str(p))
         except OSError:
@@ -6172,14 +6198,31 @@ def _is_allowed_wildcard_dir(candidate_dir: str) -> bool:
     """Returns True only if `candidate_dir` resolves inside a trusted wildcard root."""
     if not candidate_dir or not candidate_dir.strip():
         return True
+    if "\x00" in candidate_dir:
+        return False
     try:
-        cand = Path(os.path.expandvars(os.path.expanduser(candidate_dir.strip()))).resolve()
+        expanded = os.path.expandvars(os.path.expanduser(candidate_dir.strip()))
+        cand = Path(os.path.realpath(expanded))
         if not cand.is_dir():
             return False
         allowed_roots = _get_trusted_wildcard_dirs()
-        return any(_is_path_within_dir(root, cand) for root in allowed_roots)
+        return any(is_path_within_dir(root, cand) for root in allowed_roots)
     except Exception:
         return False
+
+
+def _require_allowed_wildcard_dir(extra_dir: str) -> str:
+    """Unconditionally validate `extra_dir` against trusted wildcard roots and return its realpath (or `""`)."""
+    raw = str(extra_dir or "").strip()
+    if not raw:
+        return ""
+    if not _is_allowed_wildcard_dir(raw):
+        raise PermissionError(
+            f"Access denied: custom_wildcards_dir '{extra_dir}' is outside trusted wildcard directories. "
+            "Configure it in ziggart_config.json ('allowed_path_roots') on disk if intentional."
+        )
+    expanded = os.path.expandvars(os.path.expanduser(raw))
+    return os.path.realpath(expanded)
 
 
 if PromptServer is not None and getattr(PromptServer, "instance", None) is not None and web is not None:
@@ -6216,17 +6259,18 @@ if PromptServer is not None and getattr(PromptServer, "instance", None) is not N
             seed = 0
         inputs = data.get("inputs")
         if isinstance(inputs, dict):
-            custom_dir = str(inputs.get("custom_wildcards_dir", "") or "")
-            is_remote = _is_remote_http_request(request)
-            strict_local = os.environ.get("ZIGGART_STRICT_LOCAL_PATHS", "").strip().lower() in ("1", "true", "yes")
-            if custom_dir and (is_remote or strict_local) and not _is_allowed_wildcard_dir(custom_dir):
+            custom_dir = str(inputs.get("custom_wildcards_dir", "") or "").strip()
+            if custom_dir and not _is_allowed_wildcard_dir(custom_dir):
                 return web.json_response(
                     {"error": "custom_wildcards_dir must resolve inside a configured wildcard directory."},
                     status=403,
                 )
             if "wildcard_text" not in inputs and "text" in data:
                 inputs["wildcard_text"] = str(data.get("text", ""))
-            expanded = await asyncio.to_thread(_resolve_node_preview_prompt, cls_type, inputs, seed)
+            try:
+                expanded = await asyncio.to_thread(_resolve_node_preview_prompt, cls_type, inputs, seed)
+            except PermissionError as exc:
+                return web.json_response({"error": str(exc)}, status=403)
         else:
             text = str(data.get("text", ""))
             expanded = await asyncio.to_thread(process_wildcards, text, seed=seed)

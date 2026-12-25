@@ -154,6 +154,7 @@ def test_idol_camera_json_wires_into_idol_input_camera_and_turntable(tmp_path):
     idol_node = three_d_nodes.ZiggartIdolImageToGaussian()
     img = torch.rand((1, 64, 64, 3), dtype=torch.float32)
     with (
+        mock.patch.dict("os.environ", {"ZIGGART_ALLOWED_PATH_ROOTS": str(tmp_path)}),
         mock.patch.object(three_d_nodes, "_get_output_3d_dir", return_value=tmp_path),
         mock.patch.object(three_d_nodes.THREED_MANAGER, "run_idol", side_effect=fake_run_idol),
     ):
@@ -199,6 +200,7 @@ def test_typed_upstream_path_wiring_mesh_to_rigger_to_vrm_to_turntable(tmp_path)
     assert "fast_geometric_fallback" in choices
 
     with (
+        mock.patch.dict("os.environ", {"ZIGGART_ALLOWED_PATH_ROOTS": str(tmp_path)}),
         mock.patch.object(
             avatar_nodes,
             "_next_output_path",
@@ -227,12 +229,12 @@ def test_typed_upstream_path_wiring_mesh_to_rigger_to_vrm_to_turntable(tmp_path)
         assert Path(vrm_path).suffix.lower() == ".vrm"
         assert len(avatar_data["bone_names"]) >= 25
 
-    # VRM path wires directly into Ziggart3DTurntableRenderer via vrm_path
-    frames, masks = three_d_nodes.Ziggart3DTurntableRenderer().render_turntable(
-        vrm_path=vrm_path,
-        num_frames=2,
-        resolution=64,
-    )
+        # VRM path wires directly into Ziggart3DTurntableRenderer via vrm_path
+        frames, masks = three_d_nodes.Ziggart3DTurntableRenderer().render_turntable(
+            vrm_path=vrm_path,
+            num_frames=2,
+            resolution=64,
+        )
     assert frames.shape == (2, 64, 64, 3)
     assert masks.shape == (2, 64, 64)
 

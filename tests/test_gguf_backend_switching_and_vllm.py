@@ -306,7 +306,7 @@ def test_vllm_auto_model_discovery_sampling_reasoning_and_fallback(monkeypatch: 
     mgr = em.EmbeddedModelManager()
     sent_payloads: list[dict] = []
 
-    def fake_urlopen(req, timeout=30.0):
+    def fake_urlopen(req, timeout=30.0, **_kwargs):
         url = req.full_url
         if url.endswith("/models"):
             return _FakeHTTPResp(
@@ -331,6 +331,7 @@ def test_vllm_auto_model_discovery_sampling_reasoning_and_fallback(monkeypatch: 
             ).encode("utf-8")
         )
 
+    monkeypatch.setenv("ZIGGART_ALLOWED_OPENAI_HOSTS", "127.0.0.1:8000")
     monkeypatch.setattr(em, "_urlopen_validated", fake_urlopen)
 
     cfg = em.ModelConfig(
@@ -366,7 +367,7 @@ def test_vllm_auto_model_discovery_sampling_reasoning_and_fallback(monkeypatch: 
     # Strict OpenAI server rejecting extra fields (400) falls back cleanly to base_payload
     strict_attempts: list[dict] = []
 
-    def strict_urlopen(req, timeout=30.0):
+    def strict_urlopen(req, timeout=30.0, **_kwargs):
         payload = json.loads(req.data.decode("utf-8"))
         strict_attempts.append(payload)
         if "chat_template_kwargs" in payload or "repetition_penalty" in payload or "stream_options" in payload:
@@ -435,6 +436,8 @@ def test_magnitude_ensure_server_restarts_when_ssd_dir_changes(
 
     ssd1 = tmp_path / "ssd1"
     ssd2 = tmp_path / "ssd2"
+    monkeypatch.setenv("ZIGGART_MAGNITUDE_PATH", str(exe))
+    monkeypatch.setenv("ZIGGART_ALLOWED_MODEL_DIRS", os.pathsep.join([str(ssd1), str(ssd2)]))
     rt.ensure_server_running(binary_path=str(exe), auto_download=False, ssd_models_dir=str(ssd1))
     assert len(procs) == 1
     assert procs[0].terminated is False
@@ -517,7 +520,7 @@ def test_nemochonk_reasoning_payload_and_min_p_preserved_on_500_jinja_fallback(
 
     sent: list[dict] = []
 
-    def fake_urlopen(req, timeout=30.0):
+    def fake_urlopen(req, timeout=30.0, **_kwargs):
         payload = json.loads(req.data.decode("utf-8"))
         sent.append(payload)
         if "chat_template_kwargs" in payload:
@@ -733,7 +736,7 @@ def test_nemochonk_and_muse_glimmer_fallback_without_top_level_reasoning_effort(
 
         sent: list[dict] = []
 
-        def fake_urlopen(req, timeout=30.0):
+        def fake_urlopen(req, timeout=30.0, **_kwargs):
             payload = json.loads(req.data.decode("utf-8"))
             sent.append(payload)
             if "reasoning_effort" in payload:
@@ -806,7 +809,9 @@ def test_auto_backend_does_not_double_start_llama_server_and_hints_nemochonk(
     assert calls["server"] == 1
 
 
-def test_start_llama_server_rejects_invalid_dflash_and_mtp_with_draft_model(tmp_path: Path):
+def test_start_llama_server_rejects_invalid_dflash_and_mtp_with_draft_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     import embedded_model as em
 
     mgr = em.EmbeddedModelManager()
@@ -814,6 +819,7 @@ def test_start_llama_server_rejects_invalid_dflash_and_mtp_with_draft_model(tmp_
     draft_gguf.write_bytes(b"GGUF\x03\x00\x00\x00")
     fake_exe = tmp_path / "llama-server.exe"
     fake_exe.write_bytes(b"")
+    monkeypatch.setenv("ZIGGART_LLAMA_SERVER_PATH", str(fake_exe))
 
     cfg_bad_dflash = em.ModelConfig(
         model_path=str(draft_gguf),

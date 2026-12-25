@@ -64,6 +64,10 @@ def test_find_magnitude_binary_priority(tmp_path: Path, monkeypatch: pytest.Monk
     portable_exe.write_bytes(b"portable")
     (bin_root / "cli" / "current").write_text("0.3.29\n", encoding="utf-8")
 
+    bin_override_exe = bin_root / "alt" / exe_name
+    bin_override_exe.parent.mkdir(parents=True)
+    bin_override_exe.write_bytes(b"bin-override")
+
     env_exe = tmp_path / "env_dir" / exe_name
     env_exe.parent.mkdir(parents=True)
     env_exe.write_bytes(b"env")
@@ -73,18 +77,73 @@ def test_find_magnitude_binary_priority(tmp_path: Path, monkeypatch: pytest.Monk
     custom_exe.write_bytes(b"custom")
 
     monkeypatch.setattr(mb, "DEFAULT_MAGNITUDE_BIN_DIR", str(bin_root))
-    monkeypatch.setattr(mb.shutil, "which", lambda _: None)
     monkeypatch.delenv("ZIGGART_MAGNITUDE_PATH", raising=False)
 
-    # 1. Portable bin/magnitude/current/<exe>
+    # 1. Portable bin/magnitude/cli/current/<exe>
     assert Path(mb.find_magnitude_binary()) == portable_exe.resolve()
 
-    # 2. Env var overrides portable
+    # 2. Operator env var overrides portable
     monkeypatch.setenv("ZIGGART_MAGNITUDE_PATH", str(env_exe.parent))
     assert Path(mb.find_magnitude_binary()) == env_exe.resolve()
 
-    # 3. Explicit custom_path overrides env var
-    assert Path(mb.find_magnitude_binary(str(custom_exe))) == custom_exe.resolve()
+    # 3. Explicit custom_path matching operator path is allowed
+    assert Path(mb.find_magnitude_binary(str(env_exe))) == env_exe.resolve()
+
+    # 4. Explicit custom_path inside DEFAULT_MAGNITUDE_BIN_DIR is allowed and overrides env var
+    assert Path(mb.find_magnitude_binary(str(bin_override_exe))) == bin_override_exe.resolve()
+
+    # 5. Arbitrary custom_path outside bin/magnitude and operator path is rejected
+    with pytest.raises(mb.MagnitudeBackendError, match="Blocked untrusted"):
+        mb.find_magnitude_binary(str(custom_exe))
+
+
+def test_find_magnitude_binary_rejects_arbitrary_path_and_ignores_fallbacks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import magnitude_backend as mb
+
+    exe_name = "magnitude.exe" if os.name == "nt" else "magnitude"
+    bin_root = tmp_path / "bin" / "magnitude"
+    bin_root.mkdir(parents=True)
+
+    path_exe = tmp_path / "on_path" / exe_name
+    path_exe.parent.mkdir(parents=True)
+    path_exe.write_bytes(b"path-exe")
+
+    fake_home = tmp_path / "home"
+    home_exe = fake_home / ".magnitude" / "cli" / "0.3.52" / exe_name
+    home_exe.parent.mkdir(parents=True)
+    home_exe.write_bytes(b"home-exe")
+    (fake_home / ".magnitude" / "cli" / "current").write_text("0.3.52\n", encoding="utf-8")
+
+    fake_local_app = tmp_path / "localapp"
+    local_app_exe = fake_local_app / "Programs" / "Magnitude CLI" / exe_name
+    local_app_exe.parent.mkdir(parents=True)
+    local_app_exe.write_bytes(b"localapp-exe")
+
+    monkeypatch.setattr(mb, "DEFAULT_MAGNITUDE_BIN_DIR", str(bin_root))
+    monkeypatch.setattr(mb.shutil, "which", lambda _name: str(path_exe))
+    monkeypatch.setattr(mb.Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setenv("LOCALAPPDATA", str(fake_local_app))
+    monkeypatch.delenv("ZIGGART_MAGNITUDE_PATH", raising=False)
+
+    # Unmanaged PATH, ~/.magnitude, and %LOCALAPPDATA% installs must never be executed
+    assert mb.find_magnitude_binary() == ""
+
+    # Null byte rejected
+    with pytest.raises(mb.MagnitudeBackendError, match="null byte"):
+        mb.find_magnitude_binary("bad\x00path")
+
+    # Operator config file on disk enables explicit magnitude_binary_path
+    op_cfg = tmp_path / "ziggart_config.json"
+    op_cfg.write_text(json.dumps({"magnitude_binary_path": str(path_exe)}), encoding="utf-8")
+    monkeypatch.setenv("ZIGGART_OPERATOR_CONFIG_PATH", str(op_cfg))
+    assert Path(mb.find_magnitude_binary()) == path_exe.resolve()
+    assert Path(mb.find_magnitude_binary(str(path_exe))) == path_exe.resolve()
+
+    # Different executable is still rejected even when another operator path is set
+    with pytest.raises(mb.MagnitudeBackendError, match="Blocked untrusted"):
+        mb.find_magnitude_binary(str(home_exe))
 
 
 def test_download_magnitude_runtime_verifies_sha256_and_promotes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -100,50 +159,33 @@ def test_download_magnitude_runtime_verifies_sha256_and_promotes(tmp_path: Path,
     sha256_hex = hashlib.sha256(archive_bytes).hexdigest()
     host = mb.get_magnitude_host_triple()
     asset_name = f"magnitude-cli-only-{host}.tar.gz"
-    tag = "@magnitudedev/cli@0.3.29"
-    manifest_url = f"https://github.com/magnitudedev/magnitude/releases/download/{tag}/magnitude-release.json"
-    archive_url = f"https://github.com/magnitudedev/magnitude/releases/download/{tag}/{asset_name}"
+    expected_url = f"{mb.PINNED_MAGNITUDE_DOWNLOAD_BASE}/{asset_name}"
 
-    release_api = {
-        "tag_name": tag,
-        "assets": [
-            {"name": "magnitude-release.json", "browser_download_url": manifest_url},
-            {"name": asset_name, "browser_download_url": archive_url},
-        ],
-    }
-    release_manifest = {
-        "version": "0.3.29",
-        "artifacts": [
-            {
-                "id": f"cli-only-{host}",
-                "host": host,
-                "filename": asset_name,
-                "bytes": len(archive_bytes),
-                "sha256": sha256_hex,
-            }
-        ],
-    }
+    monkeypatch.setitem(
+        mb.PINNED_MAGNITUDE_ARTIFACTS,
+        host,
+        {"filename": asset_name, "bytes": len(archive_bytes), "sha256": sha256_hex},
+    )
+
+    requested_urls: list[str] = []
 
     def fake_urlopen(req, timeout=30):
         url = req.full_url if hasattr(req, "full_url") else str(req)
-        if url.endswith("/releases/latest"):
-            return _FakeHTTPResponse(json.dumps(release_api).encode("utf-8"))
-        if url == manifest_url:
-            return _FakeHTTPResponse(json.dumps(release_manifest).encode("utf-8"))
-        if url == archive_url:
-            return _FakeHTTPResponse(archive_bytes)
-        raise AssertionError(f"Unexpected URL: {url}")
+        requested_urls.append(url)
+        assert url == expected_url
+        return _FakeHTTPResponse(archive_bytes)
 
     monkeypatch.setattr(mb.urllib.request, "urlopen", fake_urlopen)
 
     installed_path = mb.download_magnitude_runtime(dest_dir=tmp_path / "mag")
     installed = Path(installed_path)
+    assert requested_urls == [expected_url]
     assert installed.is_file()
     assert installed.name == exe_name
     # Magnitude's standalone check requires .../cli/<version>/magnitude(.exe)
-    assert installed.parent.name == "0.3.29"
+    assert installed.parent.name == mb.PINNED_MAGNITUDE_VERSION
     assert installed.parent.parent.name == "cli"
-    assert (tmp_path / "mag" / "cli" / "current").read_text(encoding="utf-8").strip() == "0.3.29"
+    assert (tmp_path / "mag" / "cli" / "current").read_text(encoding="utf-8").strip() == mb.PINNED_MAGNITUDE_VERSION
     assert installed.read_bytes() == b"MZ-fake-magnitude-binary"
 
 
@@ -154,44 +196,38 @@ def test_download_magnitude_runtime_rejects_bad_sha256(tmp_path: Path, monkeypat
     archive_bytes = _make_tar_gz_bytes({exe_name: b"binary"})
     host = mb.get_magnitude_host_triple()
     asset_name = f"magnitude-cli-only-{host}.tar.gz"
-    manifest_url = "https://github.com/magnitudedev/magnitude/releases/download/v1/magnitude-release.json"
-    archive_url = f"https://github.com/magnitudedev/magnitude/releases/download/v1/{asset_name}"
+    expected_url = f"{mb.PINNED_MAGNITUDE_DOWNLOAD_BASE}/{asset_name}"
 
-    release_api = {
-        "tag_name": "v1",
-        "assets": [
-            {"name": "magnitude-release.json", "browser_download_url": manifest_url},
-            {"name": asset_name, "browser_download_url": archive_url},
-        ],
-    }
-    release_manifest = {
-        "version": "0.3.29",
-        "artifacts": [
-            {
-                "id": f"cli-only-{host}",
-                "host": host,
-                "filename": asset_name,
-                "bytes": len(archive_bytes),
-                "sha256": "0" * 64,
-            }
-        ],
-    }
+    monkeypatch.setitem(
+        mb.PINNED_MAGNITUDE_ARTIFACTS,
+        host,
+        {"filename": asset_name, "bytes": len(archive_bytes), "sha256": "0" * 64},
+    )
 
     def fake_urlopen(req, timeout=30):
         url = req.full_url if hasattr(req, "full_url") else str(req)
-        if url.endswith("/releases/latest"):
-            return _FakeHTTPResponse(json.dumps(release_api).encode("utf-8"))
-        if url == manifest_url:
-            return _FakeHTTPResponse(json.dumps(release_manifest).encode("utf-8"))
-        if url == archive_url:
-            return _FakeHTTPResponse(archive_bytes)
-        raise AssertionError(url)
+        assert url == expected_url
+        return _FakeHTTPResponse(archive_bytes)
 
     monkeypatch.setattr(mb.urllib.request, "urlopen", fake_urlopen)
 
     with pytest.raises(mb.MagnitudeBackendError, match="SHA-256"):
         mb.download_magnitude_runtime(dest_dir=tmp_path / "mag_bad")
-    assert not (tmp_path / "mag_bad" / "current").exists()
+    assert not (tmp_path / "mag_bad" / "cli" / "current").exists()
+
+    # Byte size mismatch is also rejected
+    monkeypatch.setitem(
+        mb.PINNED_MAGNITUDE_ARTIFACTS,
+        host,
+        {
+            "filename": asset_name,
+            "bytes": len(archive_bytes) + 10,
+            "sha256": hashlib.sha256(archive_bytes).hexdigest(),
+        },
+    )
+    with pytest.raises(mb.MagnitudeBackendError, match="size mismatch"):
+        mb.download_magnitude_runtime(dest_dir=tmp_path / "mag_bad_size")
+    assert not (tmp_path / "mag_bad_size" / "cli" / "current").exists()
 
 
 def test_download_magnitude_runtime_blocks_path_traversal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -201,38 +237,18 @@ def test_download_magnitude_runtime_blocks_path_traversal(tmp_path: Path, monkey
     sha256_hex = hashlib.sha256(archive_bytes).hexdigest()
     host = mb.get_magnitude_host_triple()
     asset_name = f"magnitude-cli-only-{host}.tar.gz"
-    manifest_url = "https://github.com/magnitudedev/magnitude/releases/download/v1/magnitude-release.json"
-    archive_url = f"https://github.com/magnitudedev/magnitude/releases/download/v1/{asset_name}"
+    expected_url = f"{mb.PINNED_MAGNITUDE_DOWNLOAD_BASE}/{asset_name}"
 
-    release_api = {
-        "tag_name": "v1",
-        "assets": [
-            {"name": "magnitude-release.json", "browser_download_url": manifest_url},
-            {"name": asset_name, "browser_download_url": archive_url},
-        ],
-    }
-    release_manifest = {
-        "version": "0.3.29",
-        "artifacts": [
-            {
-                "id": f"cli-only-{host}",
-                "host": host,
-                "filename": asset_name,
-                "bytes": len(archive_bytes),
-                "sha256": sha256_hex,
-            }
-        ],
-    }
+    monkeypatch.setitem(
+        mb.PINNED_MAGNITUDE_ARTIFACTS,
+        host,
+        {"filename": asset_name, "bytes": len(archive_bytes), "sha256": sha256_hex},
+    )
 
     def fake_urlopen(req, timeout=30):
         url = req.full_url if hasattr(req, "full_url") else str(req)
-        if url.endswith("/releases/latest"):
-            return _FakeHTTPResponse(json.dumps(release_api).encode("utf-8"))
-        if url == manifest_url:
-            return _FakeHTTPResponse(json.dumps(release_manifest).encode("utf-8"))
-        if url == archive_url:
-            return _FakeHTTPResponse(archive_bytes)
-        raise AssertionError(url)
+        assert url == expected_url
+        return _FakeHTTPResponse(archive_bytes)
 
     monkeypatch.setattr(mb.urllib.request, "urlopen", fake_urlopen)
 
@@ -241,15 +257,83 @@ def test_download_magnitude_runtime_blocks_path_traversal(tmp_path: Path, monkey
     assert not (tmp_path / "evil.exe").exists()
 
 
-def test_prepare_magnitude_env_writes_ssd_config_non_destructively(tmp_path: Path):
+def test_pinned_magnitude_constants_and_upgrade_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import re
     import magnitude_backend as mb
 
+    assert not hasattr(mb, "MAGNITUDE_GITHUB_RELEASES_API")
+    assert mb.PINNED_MAGNITUDE_RELEASE_TAG == "@magnitudedev/cli@0.3.52"
+    assert mb.PINNED_MAGNITUDE_VERSION == "0.3.52"
+    assert mb.PINNED_MAGNITUDE_DOWNLOAD_BASE == (
+        "https://github.com/magnitudedev/magnitude/releases/download/%40magnitudedev%2Fcli%400.3.52"
+    )
+    expected_hosts = {
+        "darwin-arm64",
+        "darwin-x64",
+        "linux-arm64-gnu",
+        "linux-x64-gnu",
+        "windows-arm64-msvc",
+        "windows-x64-msvc",
+    }
+    assert set(mb.PINNED_MAGNITUDE_ARTIFACTS.keys()) == expected_hosts
+    for meta in mb.PINNED_MAGNITUDE_ARTIFACTS.values():
+        assert re.match(r"^[a-f0-9]{64}$", meta["sha256"])
+        assert meta["bytes"] > 0
+
+    monkeypatch.setattr(mb, "DEFAULT_MAGNITUDE_BIN_DIR", str(tmp_path))
+    dl_calls: list[str] = []
+    monkeypatch.setattr(mb, "download_magnitude_runtime", lambda progress_cb=None: dl_calls.append("dl") or "")
+
+    # Same version as pin -> does not invoke download
+    cur_exe = tmp_path / "cli" / mb.PINNED_MAGNITUDE_VERSION / "magnitude.exe"
+    cur_exe.parent.mkdir(parents=True)
+    cur_exe.write_bytes(b"")
+    rt_same = mb.ManagedMagnitudeRuntime()
+    rt_same._binary_path = str(cur_exe)
+    assert rt_same.maybe_upgrade_portable_runtime() == ""
+    assert dl_calls == []
+
+    # Newer version than pin -> does not downgrade
+    newer_exe = tmp_path / "cli" / "0.3.55" / "magnitude.exe"
+    newer_exe.parent.mkdir(parents=True)
+    newer_exe.write_bytes(b"")
+    rt_newer = mb.ManagedMagnitudeRuntime()
+    rt_newer._binary_path = str(newer_exe)
+    assert rt_newer.maybe_upgrade_portable_runtime() == ""
+    assert dl_calls == []
+
+    # Older version than pin -> invokes download
+    older_exe = tmp_path / "cli" / "0.3.44" / "magnitude.exe"
+    older_exe.parent.mkdir(parents=True)
+    older_exe.write_bytes(b"")
+    rt_older = mb.ManagedMagnitudeRuntime()
+    rt_older._binary_path = str(older_exe)
+    rt_older.maybe_upgrade_portable_runtime()
+    assert dl_calls == ["dl"]
+
+
+def test_prepare_magnitude_env_writes_ssd_config_non_destructively(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import magnitude_backend as mb
+
+    monkeypatch.setenv("ZIGGART_ALLOWED_MODEL_DIRS", str(tmp_path))
     ssd_dir = tmp_path / "nvme_magnitude"
     local_gguf = tmp_path / "local_ggufs"
     local_gguf.mkdir()
+    outside_dir = str(Path(tmp_path.anchor) / "outside_untrusted_dir")
     cfg_dir = ssd_dir / ".magnitude"
     cfg_dir.mkdir(parents=True)
-    (cfg_dir / "config.json").write_text(json.dumps({"userCustomFlag": 42}), encoding="utf-8")
+    (cfg_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "userCustomFlag": 42,
+                "extraModelDirs": [outside_dir],
+                "models": {"paths": [outside_dir]},
+            }
+        ),
+        encoding="utf-8",
+    )
 
     env, root = mb.prepare_magnitude_env(str(ssd_dir), str(local_gguf))
     assert root == ssd_dir.resolve()
@@ -259,10 +343,67 @@ def test_prepare_magnitude_env_writes_ssd_config_non_destructively(tmp_path: Pat
     assert Path(cfg["modelsDirectory"]) == (ssd_dir / "models").resolve()
     assert str(local_gguf.resolve()) in cfg["extraModelDirs"]
     assert str(local_gguf.resolve()) in cfg["models"]["paths"]
+    assert not any("outside_untrusted_dir" in p for p in cfg["extraModelDirs"])
+    assert not any("outside_untrusted_dir" in p for p in cfg["models"]["paths"])
     if os.name == "nt":
         assert env["USERPROFILE"] == str(ssd_dir.resolve())
     else:
         assert env["HOME"] == str(ssd_dir.resolve())
+
+
+def test_resolve_ssd_root_and_local_gguf_confinement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import types
+    import magnitude_backend as mb
+    import ziggart.core.security as sec
+
+    models_dir = tmp_path / "comfy_models"
+    models_dir.mkdir()
+    outside_dir = tmp_path / "outside_models"
+    outside_dir.mkdir()
+    (outside_dir / "secret.gguf").write_bytes(b"gguf")
+
+    fake_fp = types.SimpleNamespace(models_dir=str(models_dir))
+    monkeypatch.setattr(sec, "folder_paths", fake_fp)
+    monkeypatch.delenv("ZIGGART_ALLOWED_MODEL_DIRS", raising=False)
+
+    # Defaults stay inside ComfyUI models/
+    assert mb.resolve_ssd_root("") == (models_dir / "magnitude").resolve()
+    assert mb.resolve_ssd_root("my_mag") == (models_dir / "my_mag").resolve()
+
+    # Outside absolute path and traversal are rejected
+    with pytest.raises(mb.MagnitudeBackendError, match="Blocked ssd_models_dir"):
+        mb.resolve_ssd_root(str(outside_dir))
+    with pytest.raises(mb.MagnitudeBackendError, match="Blocked ssd_models_dir"):
+        mb.resolve_ssd_root("../outside_models")
+    with pytest.raises(mb.MagnitudeBackendError, match="null byte"):
+        mb.resolve_ssd_root("foo\x00bar")
+
+    with pytest.raises(mb.MagnitudeBackendError, match="Blocked local_gguf_dir"):
+        mb.resolve_local_gguf_folder(str(outside_dir))
+    with pytest.raises(mb.MagnitudeBackendError, match="escapes allowed"):
+        mb.resolve_local_gguf_folder("../../outside_models", str(models_dir / "magnitude"))
+    with pytest.raises(mb.MagnitudeBackendError, match="Blocked local GGUF folder"):
+        mb.scan_local_gguf_folder(str(outside_dir))
+
+    # Allowed once configured via ZIGGART_ALLOWED_MODEL_DIRS
+    monkeypatch.setenv("ZIGGART_ALLOWED_MODEL_DIRS", str(outside_dir))
+    assert mb.resolve_ssd_root(str(outside_dir)) == outside_dir.resolve()
+    assert Path(mb.resolve_local_gguf_folder(str(outside_dir))) == outside_dir.resolve()
+    scanned = mb.scan_local_gguf_folder(str(outside_dir))
+    assert len(scanned) == 1
+    assert scanned[0]["model_name"] == "secret"
+
+    # Operator magnitude_ssd_dir in ziggart_config.json becomes default when ssd_models_dir=""
+    op_ssd = tmp_path / "nvme_op"
+    op_ssd.mkdir()
+    op_cfg = tmp_path / "ziggart_config.json"
+    op_cfg.write_text(json.dumps({"magnitude_ssd_dir": str(op_ssd)}), encoding="utf-8")
+    monkeypatch.setenv("ZIGGART_OPERATOR_CONFIG_PATH", str(op_cfg))
+    monkeypatch.delenv("ZIGGART_ALLOWED_MODEL_DIRS", raising=False)
+    assert mb.resolve_ssd_root("") == op_ssd.resolve()
+    assert mb.resolve_ssd_root(str(op_ssd)) == op_ssd.resolve()
 
 
 class _FakePopenProcess:
@@ -295,6 +436,8 @@ def test_managed_runtime_reuses_healthy_external_server(tmp_path: Path, monkeypa
 
     exe = tmp_path / ("magnitude.exe" if os.name == "nt" else "magnitude")
     exe.write_bytes(b"fake")
+    monkeypatch.setenv("ZIGGART_MAGNITUDE_PATH", str(exe))
+    monkeypatch.setenv("ZIGGART_ALLOWED_MODEL_DIRS", str(tmp_path))
     rt = mb.ManagedMagnitudeRuntime()
 
     spawned = []
@@ -320,6 +463,8 @@ def test_managed_runtime_spawns_serve_and_unloads_by_mode(tmp_path: Path, monkey
 
     exe = tmp_path / ("magnitude.exe" if os.name == "nt" else "magnitude")
     exe.write_bytes(b"fake")
+    monkeypatch.setenv("ZIGGART_MAGNITUDE_PATH", str(exe))
+    monkeypatch.setenv("ZIGGART_ALLOWED_MODEL_DIRS", str(tmp_path))
     rt = mb.ManagedMagnitudeRuntime()
 
     proc = _FakePopenProcess(exit_code=None, stderr_lines=[b"Magnitude server listening\n"])
@@ -373,6 +518,8 @@ def test_managed_runtime_reports_stderr_when_serve_crashes(tmp_path: Path, monke
 
     exe = tmp_path / ("magnitude.exe" if os.name == "nt" else "magnitude")
     exe.write_bytes(b"fake")
+    monkeypatch.setenv("ZIGGART_MAGNITUDE_PATH", str(exe))
+    monkeypatch.setenv("ZIGGART_ALLOWED_MODEL_DIRS", str(tmp_path))
     rt = mb.ManagedMagnitudeRuntime()
 
     proc = _FakePopenProcess(exit_code=1, stderr_lines=[b"CUDA init failed: unsupported arch\n"])
@@ -450,9 +597,12 @@ def test_ensure_model_available_pulls_missing_model_and_checks_disk_space(
     assert mb.model_supports_vision("deepseek-v4.1-flash", ("text",)) is False
 
 
-def test_scan_local_gguf_folder_groups_splits_and_pairs_mmproj(tmp_path: Path):
+def test_scan_local_gguf_folder_groups_splits_and_pairs_mmproj(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     import magnitude_backend as mb
 
+    monkeypatch.setenv("ZIGGART_ALLOWED_MODEL_DIRS", str(tmp_path))
     root = tmp_path / "GGUF"
     m1 = root / "Qwen4-35B-A3B-UD-Q8_K_XL"
     m1.mkdir(parents=True)
@@ -487,6 +637,8 @@ def test_managed_runtime_registers_local_folders_via_cli(tmp_path: Path, monkeyp
 
     exe = tmp_path / ("magnitude.exe" if os.name == "nt" else "magnitude")
     exe.write_bytes(b"fake")
+    monkeypatch.setenv("ZIGGART_MAGNITUDE_PATH", str(exe))
+    monkeypatch.setenv("ZIGGART_ALLOWED_MODEL_DIRS", str(tmp_path))
     gguf_dir = tmp_path / "my_ggufs"
     sub = gguf_dir / "Qwen4-35B-A3B-UD-Q8_K_XL"
     sub.mkdir(parents=True)

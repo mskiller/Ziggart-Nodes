@@ -44,6 +44,7 @@ except Exception:
     web = None
 
 from .embedded_model import (
+    DEFAULT_LLAMA_SERVER_DIR,
     MODEL_MANAGER,
     VALID_REASONING_EFFORTS,
     EmbeddedLlamaError,
@@ -59,6 +60,19 @@ from .ziggart.api.vlm_routes import register_ziggart_api_routes
 from .ziggart.core.http_auth import require_local_or_token
 from .ziggart.core.manifests import record_manifest
 from .ziggart.core.vision_session import VisionChatSession, is_vision_chat_session
+
+if __package__:
+    from .ziggart.core.security import (
+        get_allowed_host_path_roots,
+        get_operator_binary_path,
+        validate_allowed_binary_path,
+    )
+else:
+    from ziggart.core.security import (
+        get_allowed_host_path_roots,
+        get_operator_binary_path,
+        validate_allowed_binary_path,
+    )
 
 
 MODEL_FOLDER = "llm_gguf"
@@ -1442,6 +1456,25 @@ class ZiggartGGUFVLMLoader:
                 "draft_model / speculative_dflash is only supported by 'auto' or 'llama_server' backend, "
                 "not 'in_process_gguf'."
             )
+        cleaned_server_path = (llama_server_path or "").strip()
+        if cleaned_server_path:
+            exe_names = (
+                ("llama-server.exe", "llama-server")
+                if os.name == "nt"
+                else ("llama-server", "llama-server.exe")
+            )
+            try:
+                validate_allowed_binary_path(
+                    cleaned_server_path,
+                    allowed_bin_dir=DEFAULT_LLAMA_SERVER_DIR,
+                    operator_path=get_operator_binary_path("llama_server"),
+                    exe_names=exe_names,
+                )
+            except PermissionError as exc:
+                raise ValueError(
+                    f"{exc} Place llama-server inside Ziggart-Nodes/bin/llama.cpp/ or configure "
+                    "'llama_server_path' in ziggart_config.json (or ZIGGART_LLAMA_SERVER_PATH)."
+                ) from exc
         model_path = _resolve_gguf(model, model_path_override, "model GGUF")
         model_path = _normalize_and_validate_split_gguf(model_path, parsed_shards)
         projector_path = _resolve_gguf(
@@ -1461,7 +1494,7 @@ class ZiggartGGUFVLMLoader:
                 kv_cache_type=str(kv_cache_type or "f16"),
                 n_batch=int(n_batch),
                 backend=eff_backend,
-                llama_server_path=(llama_server_path or "").strip(),
+                llama_server_path=cleaned_server_path,
                 auto_download_llama_server=bool(auto_download_llama_server),
                 image_min_tokens=int(image_min_tokens),
                 verbose_cli=bool(verbose_cli),
@@ -3613,79 +3646,27 @@ def _is_remote_http_request(request: Any) -> bool:
 
 
 def _allowed_host_path_roots() -> list[Path]:
-    roots: list[Path] = []
-    seen: set[str] = set()
-
-    def _add_root(candidate: str | Path | None) -> None:
-        if not candidate:
-            return
-        try:
-            resolved = Path(os.path.expandvars(os.path.expanduser(str(candidate)))).resolve()
-            key = os.path.normcase(str(resolved))
-            if key not in seen:
-                seen.add(key)
-                roots.append(resolved)
-        except Exception:
-            pass
-
-    ziggart_dir = Path(__file__).resolve().parent
-    _add_root(ziggart_dir)
-    _add_root(ziggart_dir / "wildcards")
-
-    if ziggart_dir.parent.name.lower() == "custom_nodes":
-        comfy_root = ziggart_dir.parent.parent
-        _add_root(comfy_root / "input")
-        _add_root(comfy_root / "output")
-        _add_root(comfy_root / "wildcards")
-
-    if folder_paths is not None:
-        for fn_name in ("get_input_directory", "get_output_directory"):
-            fn = getattr(folder_paths, fn_name, None)
-            if callable(fn):
-                try:
-                    _add_root(fn())
-                except Exception:
-                    pass
-        base_path = getattr(folder_paths, "base_path", None)
-        if base_path:
-            bp = Path(base_path)
-            _add_root(bp / "input")
-            _add_root(bp / "output")
-            _add_root(bp / "wildcards")
-
-    extra_roots = os.environ.get("ZIGGART_ALLOWED_PATH_ROOTS", "")
-    for entry in extra_roots.split(os.pathsep):
-        cleaned = entry.strip()
-        if cleaned:
-            _add_root(cleaned)
-
-    return roots
+    return get_allowed_host_path_roots()
 
 
 def _assert_allowed_host_path(path_str: str | Path, *, is_remote: bool = False) -> Path:
     """
-    Option A host path guard:
-    - Local requests (`is_remote=False`) are allowed unless `ZIGGART_STRICT_LOCAL_PATHS=1`.
-    - Remote HTTP requests (`is_remote=True`) are confined to ComfyUI input/, output/,
-      wildcards/, Ziggart-Nodes/, or `ZIGGART_ALLOWED_PATH_ROOTS` unless
-      `ZIGGART_ALLOW_EXTERNAL_PATHS=1`.
+    Enforce host path confinement for all workflow (/prompt) and remote HTTP requests.
+    Paths must resolve inside ComfyUI input/, output/, temp/, models/, wildcards/,
+    pack output/example_workflows/, or operator-configured `allowed_path_roots` /
+    `allowed_model_dirs` (ziggart_config.json or env vars).
     """
+    del is_remote  # Always enforced identically regardless of request origin.
     raw = str(path_str or "").strip().strip('"').strip("'")
     if not raw:
         raise ValueError("No path provided.")
-    resolved = Path(os.path.expandvars(os.path.expanduser(raw))).resolve()
-
-    strict_local = os.environ.get("ZIGGART_STRICT_LOCAL_PATHS", "").strip().lower() in ("1", "true", "yes")
-    allow_external = os.environ.get("ZIGGART_ALLOW_EXTERNAL_PATHS", "").strip().lower() in ("1", "true", "yes")
-
-    if not is_remote and not strict_local:
-        return resolved
-    if is_remote and allow_external:
-        return resolved
+    if "\x00" in raw:
+        raise PermissionError("Access denied: path contains null bytes.")
+    resolved = Path(os.path.realpath(os.path.expandvars(os.path.expanduser(raw))))
 
     cand_norm = os.path.normcase(str(resolved))
     for root in _allowed_host_path_roots():
-        root_norm = os.path.normcase(str(root))
+        root_norm = os.path.normcase(str(Path(os.path.realpath(str(root)))))
         try:
             if os.path.commonpath([root_norm, cand_norm]) == root_norm:
                 return resolved
@@ -3693,7 +3674,9 @@ def _assert_allowed_host_path(path_str: str | Path, *, is_remote: bool = False) 
             continue
 
     raise PermissionError(
-        f"Access denied: path '{resolved}' is outside allowed ComfyUI directories."
+        f"Access denied: path '{resolved}' is outside allowed ComfyUI directories. "
+        "Add custom directories to 'allowed_path_roots' in ziggart_config.json "
+        "(or ZIGGART_ALLOWED_PATH_ROOTS)."
     )
 
 
@@ -4450,10 +4433,12 @@ class ZiggartVisionPromptTxtSaver:
                 p = Path(os.path.expandvars(os.path.expanduser(out_clean)))
                 if not p.is_absolute() and folder_paths is not None and hasattr(folder_paths, "get_output_directory"):
                     p = Path(folder_paths.get_output_directory()) / p
-                dest_candidate = p.resolve()
+                dest_candidate = _assert_allowed_host_path(p, is_remote=False)
             elif src_clean:
                 sp = Path(os.path.expandvars(os.path.expanduser(src_clean)))
-                dest_candidate = sp.resolve() if sp.is_dir() else sp.parent.resolve()
+                dest_candidate = _assert_allowed_host_path(
+                    sp if sp.is_dir() else sp.parent, is_remote=False
+                )
             elif folder_paths is not None and hasattr(folder_paths, "get_output_directory"):
                 dest_candidate = Path(folder_paths.get_output_directory()).resolve()
             else:
@@ -4466,7 +4451,7 @@ class ZiggartVisionPromptTxtSaver:
             master_mtime = _safe_mtime(master_path) if master_path.is_file() else 0.0
             src_mtime = 0.0
             if src_clean:
-                sp = Path(os.path.expandvars(os.path.expanduser(src_clean)))
+                sp = _assert_allowed_host_path(src_clean, is_remote=False)
                 if sp.exists():
                     src_mtime = _safe_mtime(sp)
 

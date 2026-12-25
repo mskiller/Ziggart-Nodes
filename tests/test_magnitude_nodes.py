@@ -126,19 +126,50 @@ def test_embedded_manager_loads_chats_guards_modality_and_unloads_magnitude(monk
     assert "magnitude_unload:stop_server" in events
 
 
-def test_magnitude_moe_loader_creates_valid_config_and_handles_custom_override():
+def test_magnitude_moe_loader_creates_valid_config_and_handles_custom_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     import magnitude_nodes as mn
     import magnitude_backend as mb
+
+    allowed_root = tmp_path / "NVMe"
+    ssd_dir = allowed_root / "magnitude"
+    gguf_dir = allowed_root / "ggufs"
+    outside_dir = tmp_path / "outside_dir"
+    ssd_dir.mkdir(parents=True)
+    gguf_dir.mkdir(parents=True)
+    outside_dir.mkdir(parents=True)
 
     loader = mn.ZiggartMagnitudeMoELoader()
     assert mn.ZiggartMagnitudeMoELoader.RETURN_TYPES == ("GGUF_VL_MODEL",)
     assert mn.ZiggartMagnitudeMoELoader.CATEGORY == "Ziggart/LLM"
 
+    opt_inputs = mn.ZiggartMagnitudeMoELoader.INPUT_TYPES()["optional"]
+    bin_tooltip = opt_inputs["magnitude_binary_path"][1]["tooltip"]
+    assert "bin/magnitude/" in bin_tooltip
+    assert "ziggart_config.json" in bin_tooltip
+
+    # Unauthorized ssd_models_dir / local_gguf_dir rejected cleanly with ValueError
+    with pytest.raises(ValueError, match="Blocked ssd_models_dir"):
+        loader.create_config(
+            model_preset="Qwen4 35B-A3B (MoE · Vision + Chat)",
+            context_size=16384,
+            ssd_models_dir=str(outside_dir),
+        )
+    with pytest.raises(ValueError, match="Blocked local_gguf_dir"):
+        loader.create_config(
+            model_preset="Qwen4 35B-A3B (MoE · Vision + Chat)",
+            context_size=16384,
+            local_gguf_dir=str(outside_dir),
+        )
+
+    monkeypatch.setenv("ZIGGART_ALLOWED_MODEL_DIRS", str(allowed_root))
+
     (cfg,) = loader.create_config(
         model_preset="Qwen4 35B-A3B (MoE · Vision + Chat)",
         context_size=16384,
-        ssd_models_dir="D:/NVMe/magnitude",
-        local_gguf_dir="D:/NVMe/ggufs",
+        ssd_models_dir=str(ssd_dir),
+        local_gguf_dir=str(gguf_dir),
         auto_download_runtime=True,
         auto_pull_model=True,
         unload_mode="stop_model",
@@ -149,8 +180,8 @@ def test_magnitude_moe_loader_creates_valid_config_and_handles_custom_override()
     assert cfg.api_model == "qwen4-35b-a3b"
     assert cfg.uses_local_vram is True
     assert cfg.context_size == 16384
-    assert cfg.magnitude_ssd_dir == "D:/NVMe/magnitude"
-    assert cfg.magnitude_local_gguf_dir == "D:/NVMe/ggufs"
+    assert Path(cfg.magnitude_ssd_dir) == ssd_dir
+    assert Path(cfg.magnitude_local_gguf_dir) == gguf_dir.resolve()
     assert cfg.magnitude_unload_mode == "stop_model"
     assert cfg.verbose_cli is True
 
@@ -330,7 +361,9 @@ def test_magnitude_nodes_registered_in_package_mappings():
     assert "ZiggartMagnitudeChatVision" in root_pkg.NODE_DISPLAY_NAME_MAPPINGS
 
 
-def test_scan_local_folder_payload_handles_valid_and_missing_folders(tmp_path: Path):
+def test_scan_local_folder_payload_handles_valid_and_missing_folders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     import magnitude_nodes as mn
 
     gguf_dir = tmp_path / "GGUF"
@@ -339,6 +372,16 @@ def test_scan_local_folder_payload_handles_valid_and_missing_folders(tmp_path: P
     (sub / "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf").write_bytes(b"1" * 1024)
     (sub / "Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf").write_bytes(b"2" * 1024)
     (sub / "Qwen4-35B-A3B-UD-Q8_K_XL-mmproj-BF16.gguf").write_bytes(b"m" * 256)
+
+    # Outside allowed roots -> HTTP 403
+    blocked_payload, blocked_status = mn.scan_local_folder_payload(
+        folder_path=str(gguf_dir), ssd_models_dir=""
+    )
+    assert blocked_status == 403
+    assert blocked_payload["ok"] is False
+    assert "blocked" in blocked_payload["error"].lower()
+
+    monkeypatch.setenv("ZIGGART_ALLOWED_MODEL_DIRS", str(tmp_path))
 
     ok_payload, status_code = mn.scan_local_folder_payload(
         folder_path=str(gguf_dir), ssd_models_dir=""
@@ -356,7 +399,7 @@ def test_scan_local_folder_payload_handles_valid_and_missing_folders(tmp_path: P
     assert fb_status == 200
     assert fb_payload["count"] == 1
 
-    # Missing folder returns clean HTTP 400 payload
+    # Missing folder inside allowed root returns clean HTTP 400 payload
     err_payload, err_status = mn.scan_local_folder_payload(
         folder_path=str(tmp_path / "does_not_exist"), ssd_models_dir=""
     )
@@ -365,9 +408,12 @@ def test_scan_local_folder_payload_handles_valid_and_missing_folders(tmp_path: P
     assert "does not exist" in err_payload["error"].lower()
 
 
-def test_magnitude_loader_resolves_relative_local_gguf_subfolder(tmp_path: Path):
+def test_magnitude_loader_resolves_relative_local_gguf_subfolder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     import magnitude_nodes as mn
 
+    monkeypatch.setenv("ZIGGART_ALLOWED_MODEL_DIRS", str(tmp_path))
     ssd = tmp_path / "GGUF"
     sub = ssd / "Qwen4-35B-A3B-UD-Q8_K_XL"
     sub.mkdir(parents=True)

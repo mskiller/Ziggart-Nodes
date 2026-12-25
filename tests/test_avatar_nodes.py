@@ -2,6 +2,7 @@ import base64
 import importlib.util
 import io
 import json
+import os
 import struct
 import sys
 import tempfile
@@ -166,6 +167,7 @@ class AvatarPipelineEndToEndTests(unittest.TestCase):
         mesh_data = _make_humanoid_dummy_mesh()
         with tempfile.TemporaryDirectory() as tmp:
             with (
+                mock.patch.dict(os.environ, {"ZIGGART_ALLOWED_PATH_ROOTS": tmp}),
                 mock.patch.object(avatar_nodes, "_get_output_3d_dir", return_value=Path(tmp)),
                 mock.patch.object(three_d_nodes, "_get_output_3d_dir", return_value=Path(tmp)),
             ):
@@ -291,13 +293,28 @@ class AvatarPipelineEndToEndTests(unittest.TestCase):
     def test_avatar_model_path_allowlist_and_root_translation(self):
         # 1. Verify _is_allowed_avatar_model_path blocks arbitrary host paths and non-model extensions
         inside_glb = (ROOT / "dummy_avatar.glb").resolve()
+        inside_gltf = (ROOT / "dummy_avatar.gltf").resolve()
         inside_py = (ROOT / "avatar_nodes.py").resolve()
         self.assertTrue(avatar_nodes._is_allowed_avatar_model_path(inside_glb))
+        self.assertTrue(avatar_nodes._is_allowed_avatar_model_path(inside_gltf))
         self.assertFalse(avatar_nodes._is_allowed_avatar_model_path(inside_py))
         with tempfile.TemporaryDirectory() as tmp:
-            outside_file = Path(tmp).resolve() / "secret.glb"
-            outside_file.write_bytes(b"glb")
-            self.assertFalse(avatar_nodes._is_allowed_avatar_model_path(outside_file))
+            outside_glb = Path(tmp).resolve() / "secret.glb"
+            outside_vrm = Path(tmp).resolve() / "secret.vrm"
+            outside_glb.write_bytes(b"glb")
+            outside_vrm.write_bytes(b"vrm")
+            self.assertFalse(avatar_nodes._is_allowed_avatar_model_path(outside_glb))
+            self.assertFalse(avatar_nodes._is_allowed_avatar_model_path(outside_vrm))
+            with mock.patch.object(Path, "read_bytes", side_effect=AssertionError("must not read disallowed file")):
+                with self.assertRaises(PermissionError):
+                    avatar_nodes.load_vrm_or_glb_avatar(outside_glb)
+                with self.assertRaises(PermissionError):
+                    avatar_nodes.load_vrm_or_glb_avatar(outside_vrm)
+            asm = avatar_nodes.ZiggartVRMAssembler()
+            with self.assertRaises(PermissionError):
+                asm.assemble_vrm(rigged_glb_path=str(outside_glb))
+            with self.assertRaises(PermissionError):
+                asm.assemble_vrm(rigged_mesh=_make_humanoid_dummy_mesh(), hair_glb_path=str(outside_glb))
 
         # 2. Verify evaluate_avatar_pose_and_physics applies root_translation
         mesh_data = _make_humanoid_dummy_mesh()
@@ -364,7 +381,7 @@ class AvatarRegressionFixesTests(unittest.TestCase):
             "morph_targets": {},
         }
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"ZIGGART_ALLOWED_PATH_ROOTS": tmp}):
             p1 = Path(tmp) / "bind_rot.vrm"
             avatar_nodes.export_vrm_avatar_file(p1, avatar_in)
             gltf1 = _read_glb_json(p1)
@@ -443,6 +460,7 @@ class AvatarRegressionFixesTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             with (
+                mock.patch.dict(os.environ, {"ZIGGART_ALLOWED_PATH_ROOTS": tmp}),
                 mock.patch.object(avatar_nodes, "_get_output_3d_dir", return_value=Path(tmp)),
                 mock.patch.object(three_d_nodes, "_get_output_3d_dir", return_value=Path(tmp)),
             ):
@@ -579,7 +597,7 @@ class AvatarRegressionFixesTests(unittest.TestCase):
             self.assertAlmostEqual(captured_calls[2][2], 2.0 / 20.0, places=5)
 
         # 2. load_vrm_or_glb_avatar: inverse-transpose normals on non-uniform scale & no synthetic rig overwrite
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"ZIGGART_ALLOWED_PATH_ROOTS": tmp}):
             # Build a minimal unskinned GLB with non-uniform scale node [2, 1, 1] and JOINTS_0/WEIGHTS_0 (no skins)
             v = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
             n = np.full((3, 3), [1.0 / np.sqrt(2.0), 1.0 / np.sqrt(2.0), 0.0], dtype=np.float32)
