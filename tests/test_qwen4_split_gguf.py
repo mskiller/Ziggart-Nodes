@@ -136,7 +136,8 @@ class Qwen4SplitGGUFTests(unittest.TestCase):
             # Providing extra_shards (e.g. --ple engram swap) permits missing shard 2
             engram = root / "Qwen4-35B-A3B-engram-Q8_0.gguf_file"
             engram.write_bytes(b"GGUF")
-            parsed_shards = nodes._resolve_extra_shards(str(engram))
+            with mock.patch.dict("os.environ", {"ZIGGART_ALLOWED_MODEL_DIRS": str(root)}):
+                parsed_shards = nodes._resolve_extra_shards(str(engram))
             self.assertEqual(parsed_shards, (str(engram.resolve()),))
             norm_with_ple = nodes._normalize_and_validate_split_gguf(str(shard1), parsed_shards)
             self.assertEqual(Path(norm_with_ple).name, shard1.name)
@@ -162,31 +163,31 @@ class Qwen4SplitGGUFTests(unittest.TestCase):
             )
             bad_ext = root / "not_a_shard.txt"
             bad_ext.write_text("hi", encoding="utf-8")
-            with self.assertRaises(ValueError):
-                nodes._resolve_extra_shards(str(bad_ext))
-
             engram = root / "Qwen4-35B-A3B-engram-Q8_0.gguf_file"
             engram.write_bytes(b"GGUF")
             loader = nodes.ZiggartGGUFVLMLoader()
-            with self.assertRaises(ValueError):
-                loader.create_config(
+            with mock.patch.dict("os.environ", {"ZIGGART_ALLOWED_MODEL_DIRS": str(root)}):
+                with self.assertRaises(ValueError):
+                    nodes._resolve_extra_shards(str(bad_ext))
+                with self.assertRaises(ValueError):
+                    loader.create_config(
+                        model=nodes.NO_MODEL,
+                        mmproj=nodes.NO_MMPROJ_TEXT_ONLY,
+                        model_path_override=str(shard1),
+                        backend="in_process_gguf",
+                        extra_shards=str(engram),
+                    )
+
+                (cfg,) = loader.create_config(
                     model=nodes.NO_MODEL,
                     mmproj=nodes.NO_MMPROJ_TEXT_ONLY,
                     model_path_override=str(shard1),
-                    backend="in_process_gguf",
+                    backend="auto",
                     extra_shards=str(engram),
+                    n_cpu_moe=12,
+                    override_tensors="per_layer_token_embd=CPU",
+                    speculative_mtp=True,
                 )
-
-            (cfg,) = loader.create_config(
-                model=nodes.NO_MODEL,
-                mmproj=nodes.NO_MMPROJ_TEXT_ONLY,
-                model_path_override=str(shard1),
-                backend="auto",
-                extra_shards=str(engram),
-                n_cpu_moe=12,
-                override_tensors="per_layer_token_embd=CPU",
-                speculative_mtp=True,
-            )
             self.assertEqual(cfg.extra_shards, (str(engram.resolve()),))
             self.assertEqual(cfg.n_cpu_moe, 12)
             self.assertEqual(cfg.override_tensors, "per_layer_token_embd=CPU")

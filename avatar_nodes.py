@@ -4130,25 +4130,25 @@ class ZiggartVRMAssembler:
         if rigged_mesh is None:
             if not rigged_glb_path or not str(rigged_glb_path).strip():
                 raise ValueError("Provide either 'rigged_mesh' or 'rigged_glb_path' to ZiggartVRMAssembler.")
-            resolved_rig = Path(os.path.expandvars(os.path.expanduser(str(rigged_glb_path).strip()))).resolve()
+            resolved_rig = Path(os.path.expanduser(str(rigged_glb_path).strip())).resolve()
             if not _is_allowed_avatar_model_path(resolved_rig):
                 raise PermissionError(
-                    f"Access denied: 3D avatar path '{rigged_glb_path}' is outside allowed ComfyUI directories."
+                    "Access denied: 3D avatar path is outside allowed ComfyUI directories."
                 )
             if not resolved_rig.is_file():
-                raise FileNotFoundError(f"Rigged avatar file not found: {resolved_rig}")
+                raise FileNotFoundError("Rigged avatar file not found.")
             rigged_mesh = load_vrm_or_glb_avatar(resolved_rig)
             if rigged_mesh is None:
-                raise Ziggart3DError(f"Failed to load rigged avatar from '{resolved_rig}'.")
+                raise Ziggart3DError("Failed to load rigged avatar file.")
 
         if hair_data is None and hair_glb_path and str(hair_glb_path).strip():
-            resolved_hair = Path(os.path.expandvars(os.path.expanduser(str(hair_glb_path).strip()))).resolve()
+            resolved_hair = Path(os.path.expanduser(str(hair_glb_path).strip())).resolve()
             if not _is_allowed_avatar_model_path(resolved_hair):
                 raise PermissionError(
-                    f"Access denied: 3D avatar path '{hair_glb_path}' is outside allowed ComfyUI directories."
+                    "Access denied: 3D avatar path is outside allowed ComfyUI directories."
                 )
             if not resolved_hair.is_file():
-                raise FileNotFoundError(f"Hair mesh file not found: {resolved_hair}")
+                raise FileNotFoundError("Hair mesh file not found.")
             hair_data = load_vrm_or_glb_avatar(resolved_hair, auto_rig_if_unskinned=False)
             if hair_data is None:
                 hair_data = load_mesh_file(resolved_hair)

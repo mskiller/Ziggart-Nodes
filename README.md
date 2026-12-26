@@ -1281,6 +1281,7 @@ If you intentionally want to grant access to an external NVMe GGUF drive, custom
   "magnitude_binary_path": "",
   "magnitude_ssd_dir": "C:\\LLM\\GGUF",
   "allowed_model_dirs": ["C:\\LLM\\GGUF"],
+  "allowed_magnitude_models": ["Qwen4-35B-A3B-Uncensored-APEX-I-Quality"],
   "allowed_openai_hosts": ["127.0.0.1:8080", "127.0.0.1:11434", "127.0.0.1:1234", "127.0.0.1:8000"],
   "allowed_path_roots": ["C:\\LLM\\GGUF"],
   "allowed_3d_model_dirs": []
@@ -1292,10 +1293,11 @@ If you intentionally want to grant access to an external NVMe GGUF drive, custom
 | `ZIGGART_OPERATOR_CONFIG_PATH` | `<pack>/ziggart_config.json` | Optional override path to the operator-only JSON config file on disk. |
 | `ZIGGART_LLAMA_SERVER_PATH` | *(unset)* | Optional operator-configured `llama-server` executable path (alternative to `ziggart_config.json`). |
 | `ZIGGART_MAGNITUDE_PATH` | *(unset)* | Optional operator-configured `magnitude` executable path (alternative to `ziggart_config.json`). |
-| `ZIGGART_ALLOWED_MODEL_DIRS` | *(ComfyUI `models/`)* | Optional path-separator-delimited extra directories allowed for Magnitude SSD storage and local GGUF scanning. |
+| `ZIGGART_ALLOWED_MODEL_DIRS` | *(ComfyUI `models/LLM`)* | Optional path-separator-delimited extra directories allowed for GGUF overrides/shards/drafts, Magnitude SSD storage, and local GGUF scanning. |
+| `ZIGGART_ALLOWED_MAGNITUDE_MODELS` | *(curated catalog only)* | Optional comma-separated list of custom Magnitude model IDs permitted in addition to the curated catalog (values starting with `-` are always rejected). |
 | `ZIGGART_ALLOWED_OPENAI_HOSTS` | *(empty — fail-closed)* | Comma-separated host / `host:port` allow-list for `ZiggartOpenAIVLMLoader` (e.g. `127.0.0.1:11434,127.0.0.1:1234`). Managed internal `llama-server` and `Magnitude` origins are allowed automatically. |
 | `ZIGGART_ALLOWED_PATH_ROOTS` | *(ComfyUI input/output/temp/models/wildcards + Ziggart root)* | Optional path-separator-delimited extra directories permitted for local file/folder/wildcard API routes and workflow batch loaders. |
-| `ZIGGART_ALLOWED_3D_MODEL_DIRS` | *(ComfyUI `models/`)* | Optional path-separator-delimited extra local directories permitted for 3D model weights and `.glb`/`.gltf`/`.vrm`/`.ply` loading. |
+| `ZIGGART_ALLOWED_3D_MODEL_DIRS` | *(empty — official repos only)* | Optional path-separator-delimited operator-configured local directories permitted for 3D model loader overrides (in addition to official repositories). |
 | `ZIGGART_ALLOW_RUNTIME_PIP` | `0` | Set to `1` to allow 3D/Avatar nodes to run `git clone` / `pip install` automatically at runtime when optional 3D SDKs are missing; disabled by default for safety. |
 | `ZIGGART_TRUST_REMOTE_CODE` | `1` *(allowlisted pipelines)* | Set to `0` (`false`/`no`) to disallow `trust_remote_code=True` when loading custom Diffusers/Transformers pipelines in 3D & Studio nodes. |
 | `ZIGGART_HEADLESS` | `0` | Set to `1` in headless/CI environments so interactive browser gates (such as `ZiggartGGUFVisionPromptChatGate`) do not block waiting on UI interaction. |

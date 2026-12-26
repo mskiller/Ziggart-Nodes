@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.15.3] - 2026-12-26
+
+### Security
+- **ComfyUI-Manager PR #3802 Follow-Up Hardening (`ziggart/core/security.py`, `ziggart_config.example.json`, `nodes.py`, `magnitude_backend.py`, `mocap_nodes.py`, `three_d_nodes.py`, `avatar_nodes.py`, `wildcard_nodes.py`)**:
+  - **GGUF model path confinement**: Added `get_allowed_gguf_roots()` and `_assert_allowed_gguf_path()` to confine `model_path_override`, `mmproj_path_override`, `extra_shards`, and `draft_model` (including `VALIDATE_INPUTS`) strictly inside ComfyUI's LLM model folders or operator-configured `allowed_model_dirs` / `magnitude_ssd_dir`.
+  - **Magnitude `custom_model_id` allow-list & flag guard**: Added `validate_magnitude_model_id()` and `get_allowed_magnitude_models()` rejecting leading `-`, null bytes, and newlines, and accepting only curated catalog IDs or operator-configured `allowed_magnitude_models` entries on disk (`ziggart_config.json` / `ZIGGART_ALLOWED_MAGNITUDE_MODELS`) across `resolve_preset_model_id()`, `ensure_model_available()`, `_run_load_model_cli()`, and `_run_stop_model_cli()`.
+  - **FlowHMR/Mocap & 3D local model dir restrictions**: Restricted `custom_repo_id` in `is_mocap_model_cached()` and `download_mocap_model()` strictly to the 5 known `MOCAP_MODEL_REGISTRY` repositories; tightened `get_allowed_3d_model_dirs()` to return **only** operator-configured `allowed_3d_model_dirs` (no longer blanket-allowing `ComfyUI/models/` or `.cache/`).
+  - **No `os.path.expandvars` on workflow paths & scrubbed error text**: Removed `os.path.expandvars()` from workflow-supplied path inputs across `nodes.py`, `wildcard_nodes.py`, `three_d_nodes.py`, and `avatar_nodes.py`, and removed resolved/expanded host paths from error messages.
+
 ## [1.15.2] - 2026-12-25
 
 ### Security

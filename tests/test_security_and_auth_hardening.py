@@ -163,7 +163,10 @@ class VlmRoutesHardeningTests(unittest.TestCase):
 
             async def _run():
                 with (
-                    mock.patch.dict(os.environ, {"ZIGGART_TEST_SECRET_DIR": tmp}),
+                    mock.patch.dict(
+                        os.environ,
+                        {"ZIGGART_TEST_SECRET_DIR": tmp, "ZIGGART_ALLOWED_MODEL_DIRS": tmp},
+                    ),
                     mock.patch.object(nodes, "folder_paths", fake_fp),
                 ):
                     for bad_model in (
@@ -212,6 +215,7 @@ class VlmRoutesHardeningTests(unittest.TestCase):
 
             async def _run():
                 with (
+                    mock.patch.dict(os.environ, {"ZIGGART_ALLOWED_MODEL_DIRS": tmp}),
                     mock.patch.object(nodes, "folder_paths", fake_fp),
                     mock.patch.object(embedded_model, "MODEL_MANAGER", fake_mgr),
                 ):
@@ -736,6 +740,118 @@ class ComfyUIManagerSecurityReviewTests(unittest.TestCase):
                     embedded_model.find_llama_server_binary(str(outside_exe))
                 with self.assertRaises(embedded_model.EmbeddedLlamaError):
                     embedded_model._validate_openai_base_url("http://127.0.0.1:9999/v1")
+                self.assertEqual(
+                    td._validate_3d_model_source(
+                        str(op_3d),
+                        allowed_repos=td._ALLOWED_IDOL_REPOS,
+                        label="Idol",
+                    ),
+                    str(op_3d.resolve()),
+                )
+
+    def test_pr3802_followup_gguf_magnitude_mocap_3d_and_expandvars(self):
+        mb = sys.modules[f"{PACKAGE}.magnitude_backend"]
+        mc = sys.modules[f"{PACKAGE}.mocap_nodes"]
+        td = sys.modules[f"{PACKAGE}.three_d_nodes"]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            secret_val = "SUPER_SECRET_TOKEN_XYZ_987654"
+            outside_gguf = tmp_path / "outside.gguf"
+            outside_gguf.write_bytes(b"GGUF")
+            outside_shard = tmp_path / "extra.gguf_file"
+            outside_shard.write_bytes(b"GGUF")
+            allowed_dir = tmp_path / "allowed_llms"
+            allowed_dir.mkdir()
+            allowed_gguf = allowed_dir / "ok.gguf"
+            allowed_gguf.write_bytes(b"GGUF")
+            fake_models_dir = tmp_path / "comfy_models"
+            sub_3d = fake_models_dir / "3d_unapproved"
+            sub_3d.mkdir(parents=True)
+            op_3d = tmp_path / "operator_3d"
+            op_3d.mkdir()
+
+            absent_cfg = tmp_path / "absent.json"
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "ZIGGART_OPERATOR_CONFIG_PATH": str(absent_cfg),
+                    "ZIGGART_SECRET_ENV": secret_val,
+                },
+            ):
+                # 1. GGUF model_path_override, mmproj_path_override, extra_shards, draft_model blocked outside LLM/allowed_model_dirs
+                with self.assertRaises(PermissionError) as ctx_g:
+                    nodes._resolve_gguf(nodes.NO_MODEL, str(outside_gguf), "model GGUF")
+                self.assertNotIn(str(outside_gguf), str(ctx_g.exception))
+                with self.assertRaises(PermissionError):
+                    nodes._resolve_gguf(nodes.NO_MMPROJ, str(outside_gguf), "mmproj GGUF")
+                with self.assertRaises(PermissionError):
+                    nodes._resolve_extra_shards(str(outside_shard))
+                with self.assertRaises(PermissionError):
+                    nodes._resolve_draft_model_gguf(str(outside_gguf))
+                val_res = nodes.ZiggartGGUFVLMLoader.VALIDATE_INPUTS(draft_model=str(outside_gguf))
+                self.assertIsInstance(val_res, str)
+                self.assertNotIn(str(outside_gguf), val_res)
+
+                # 2. Magnitude custom_model_id rejects flag-like and unlisted IDs, accepts curated catalog IDs
+                with self.assertRaises(mb.MagnitudeBackendError):
+                    mb.resolve_preset_model_id(mb.CUSTOM_MAGNITUDE_PRESET, "--help")
+                with self.assertRaises(mb.MagnitudeBackendError):
+                    mb.resolve_preset_model_id(mb.CUSTOM_MAGNITUDE_PRESET, "-v")
+                with self.assertRaises(mb.MagnitudeBackendError):
+                    mb.resolve_preset_model_id(mb.CUSTOM_MAGNITUDE_PRESET, "untrusted-org/evil-model")
+                self.assertEqual(
+                    mb.resolve_preset_model_id(mb.CUSTOM_MAGNITUDE_PRESET, "qwen4-35b-a3b"),
+                    "qwen4-35b-a3b",
+                )
+
+                # 3. Mocap custom_repo_id restricted to known FlowHMR/Mocap repos; 3D local dir rejects ComfyUI/models/ without operator config
+                with self.assertRaises(ValueError):
+                    mc.download_mocap_model("motius_flowhmr_base", custom_repo_id="evil-org/bad-mocap")
+                with self.assertRaises(ValueError):
+                    mc.is_mocap_model_cached("motius_flowhmr_base", custom_repo_id="evil-org/bad-mocap")
+                fake_fp = types.SimpleNamespace(models_dir=str(fake_models_dir))
+                with mock.patch.object(td, "folder_paths", fake_fp):
+                    with self.assertRaises(td.Ziggart3DError):
+                        td._validate_3d_model_source(
+                            str(sub_3d),
+                            allowed_repos=td._ALLOWED_IDOL_REPOS,
+                            label="Idol",
+                        )
+
+                # 4. os.path.expandvars NOT expanded in workflow paths & resolved paths scrubbed from errors
+                for fn in (
+                    lambda: nodes._resolve_gguf(nodes.NO_MODEL, "%ZIGGART_SECRET_ENV%/m.gguf", "model GGUF"),
+                    lambda: nodes._resolve_extra_shards("$ZIGGART_SECRET_ENV/s.gguf"),
+                    lambda: nodes._resolve_draft_model_gguf("%ZIGGART_SECRET_ENV%/d.gguf"),
+                    lambda: nodes._assert_allowed_host_path("%ZIGGART_SECRET_ENV%/dir", is_remote=False),
+                    lambda: nodes._resolve_image_folder("$ZIGGART_SECRET_ENV/imgs", is_remote=False),
+                ):
+                    with self.assertRaises((PermissionError, ValueError)) as exc_ctx:
+                        fn()
+                    self.assertNotIn(secret_val, str(exc_ctx.exception))
+
+            # Operator ziggart_config.json enables approved GGUF dir, Magnitude model ID, and 3D dir
+            cfg_file = tmp_path / "ziggart_config.json"
+            cfg_file.write_text(
+                json.dumps(
+                    {
+                        "allowed_model_dirs": [str(allowed_dir)],
+                        "allowed_magnitude_models": ["Local-Approved-MoE"],
+                        "allowed_3d_model_dirs": [str(op_3d)],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"ZIGGART_OPERATOR_CONFIG_PATH": str(cfg_file)}):
+                self.assertEqual(
+                    Path(nodes._resolve_gguf(nodes.NO_MODEL, str(allowed_gguf), "model GGUF")).resolve(),
+                    allowed_gguf.resolve(),
+                )
+                self.assertEqual(
+                    mb.resolve_preset_model_id(mb.CUSTOM_MAGNITUDE_PRESET, "Local-Approved-MoE"),
+                    "Local-Approved-MoE",
+                )
                 self.assertEqual(
                     td._validate_3d_model_source(
                         str(op_3d),

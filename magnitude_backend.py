@@ -25,6 +25,7 @@ import urllib.request
 if __package__:
     from .ziggart.core.security import (
         PACK_ROOT,
+        get_allowed_magnitude_models,
         get_allowed_magnitude_roots,
         get_comfy_models_dir,
         get_operator_binary_path,
@@ -35,6 +36,7 @@ if __package__:
 else:
     from ziggart.core.security import (
         PACK_ROOT,
+        get_allowed_magnitude_models,
         get_allowed_magnitude_roots,
         get_comfy_models_dir,
         get_operator_binary_path,
@@ -873,17 +875,55 @@ def prepare_magnitude_env(
     return env, ssd_root
 
 
+def _validate_magnitude_cli_arg(model_id: str) -> str:
+    """Reject empty, control-char, or flag-like (`-...`) Magnitude CLI model arguments."""
+    cleaned = str(model_id or "").strip()
+    if not cleaned:
+        raise MagnitudeBackendError("Requested Magnitude model_id is empty.")
+    if "\x00" in cleaned or "\n" in cleaned or "\r" in cleaned:
+        raise MagnitudeBackendError("Magnitude model_id contains invalid control characters.")
+    if cleaned.startswith("-"):
+        raise MagnitudeBackendError(
+            "Invalid Magnitude model_id: model identifiers cannot start with '-'."
+        )
+    return cleaned
+
+
+def validate_magnitude_model_id(model_id: str) -> str:
+    """
+    Validate that *model_id* is safe (no leading `-`, null bytes, or newlines) AND
+    matches either a curated catalog entry in `MAGNITUDE_CATALOG_PRESETS` or an
+    operator-configured entry in `allowed_magnitude_models` (`ziggart_config.json` /
+    `ZIGGART_ALLOWED_MAGNITUDE_MODELS`).
+    """
+    cleaned = _validate_magnitude_cli_arg(model_id)
+    allowed_low = {
+        str(entry["id"]).strip().lower()
+        for entry in MAGNITUDE_CATALOG_PRESETS.values()
+        if entry.get("id")
+    }
+    for op_model in get_allowed_magnitude_models():
+        allowed_low.add(op_model.strip().lower())
+    if cleaned.lower() not in allowed_low:
+        raise MagnitudeBackendError(
+            f"Blocked unapproved Magnitude model ID '{cleaned}'. "
+            "Only curated catalog models or IDs listed in 'allowed_magnitude_models' in "
+            "ziggart_config.json on disk are allowed."
+        )
+    return cleaned
+
+
 def resolve_preset_model_id(model_preset: str, custom_model_id: str = "") -> str:
     """Resolve effective Magnitude model identifier (`custom_model_id` overrides `model_preset`)."""
     custom = (custom_model_id or "").strip()
     if custom:
-        return custom
+        return validate_magnitude_model_id(custom)
     entry = MAGNITUDE_CATALOG_PRESETS.get(model_preset)
     if entry and entry.get("id"):
         return str(entry["id"])
     raise MagnitudeBackendError(
-        "No Magnitude model specified. Choose a preset from model_preset or enter a "
-        "catalog ID, Hugging Face repo (owner/repo[:QUANT]), or local GGUF name in custom_model_id."
+        "No Magnitude model specified. Choose a preset from model_preset or enter an "
+        "approved model ID in custom_model_id (see 'allowed_magnitude_models' in ziggart_config.json)."
     )
 
 
@@ -1608,6 +1648,7 @@ class ManagedMagnitudeRuntime:
         """
         if not model_id or not self._binary_path or not os.path.isfile(self._binary_path):
             return False, "", True
+        model_id = _validate_magnitude_cli_arg(model_id)
         run_kwargs: dict[str, Any] = {
             "env": self._env or dict(os.environ),
             "capture_output": True,
@@ -1803,9 +1844,7 @@ class ManagedMagnitudeRuntime:
         progress_cb: Callable[[str], None] | None = None,
     ) -> dict[str, Any]:
         log = progress_cb or (lambda msg: logging.info("[Ziggart Magnitude] %s", msg))
-        requested = (model_id or "").strip()
-        if not requested:
-            raise MagnitudeBackendError("Requested Magnitude model_id is empty.")
+        requested = validate_magnitude_model_id(model_id)
 
         with self._lock:
             served = self.fetch_served_models()
@@ -1940,6 +1979,12 @@ class ManagedMagnitudeRuntime:
     def _run_stop_model_cli(self, model_id: str) -> None:
         if not self._binary_path or not os.path.isfile(self._binary_path):
             return
+        safe_id = ""
+        if model_id:
+            try:
+                safe_id = _validate_magnitude_cli_arg(model_id)
+            except MagnitudeBackendError:
+                return
         run_kwargs: dict[str, Any] = {
             "env": self._env or dict(os.environ),
             "capture_output": True,
@@ -1949,11 +1994,11 @@ class ManagedMagnitudeRuntime:
         if os.name == "nt":
             run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         cmd = [self._binary_path, "models", "stop"]
-        if model_id:
-            cmd.append(model_id)
+        if safe_id:
+            cmd.append(safe_id)
         try:
             res = subprocess.run(cmd, **run_kwargs)
-            if res.returncode != 0 and model_id:
+            if res.returncode != 0 and safe_id:
                 subprocess.run([self._binary_path, "models", "stop"], **run_kwargs)
         except Exception:
             pass

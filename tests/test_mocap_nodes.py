@@ -238,6 +238,7 @@ def _run_mocap_nodes_end_to_end_drive(tmp_path: Path):
 
 
 def test_h33_model_loader_passes_custom_repo_id(tmp_path: Path):
+    import pytest
     from unittest import mock
 
     loader = ZiggartFlowHMRModelLoader()
@@ -249,12 +250,21 @@ def test_h33_model_loader_passes_custom_repo_id(tmp_path: Path):
         )
         assert Path(handle_default["cache_dir"]).name == "flowhmr_base"
 
+        # Known FlowHMR repo is allowed
         handle_custom, _ = loader.load_model(
             model_variant="Motius-FlowHMR-Base (Hugging Face)",
             auto_download_weights=False,
-            custom_repo_id="org/my-custom-flowhmr",
+            custom_repo_id="fafsaf1/flowhmr-0.46B",
         )
         assert Path(handle_custom["cache_dir"]).name.startswith("custom_")
+
+        # Untrusted free-text repo is rejected
+        with pytest.raises(ValueError, match="Unsupported custom_repo_id"):
+            loader.load_model(
+                model_variant="Motius-FlowHMR-Base (Hugging Face)",
+                auto_download_weights=False,
+                custom_repo_id="org/my-custom-flowhmr",
+            )
 
 
 def test_m32_webcam_capture_extractor_edge_cases_and_gltf_anim(tmp_path: Path):

@@ -4,6 +4,7 @@
   "magnitude_binary_path": "",
   "magnitude_ssd_dir": "",
   "allowed_model_dirs": [],
+  "allowed_magnitude_models": [],
   "allowed_openai_hosts": [
     "127.0.0.1:11434",
     "127.0.0.1:1234",

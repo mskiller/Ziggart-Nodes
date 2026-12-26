@@ -2340,13 +2340,13 @@ def load_mesh_file(mesh_path: str | Path) -> dict[str, Any]:
     Uses `avatar_nodes.load_vrm_or_glb_avatar` for `.vrm` (and as a fallback for `.glb`),
     and `trimesh.load` + `_extract_trimesh_arrays` for general meshes.
     """
-    resolved = Path(os.path.expandvars(os.path.expanduser(str(mesh_path).strip()))).resolve()
+    resolved = Path(os.path.expanduser(str(mesh_path).strip())).resolve()
     if not is_allowed_3d_model_path(resolved, allowed_suffixes=(".glb", ".gltf", ".ply", ".obj", ".vrm")):
         raise PermissionError(
-            f"Access denied: 3D mesh path '{mesh_path}' is outside allowed ComfyUI directories."
+            "Access denied: 3D mesh path is outside allowed ComfyUI directories."
         )
     if not resolved.is_file():
-        raise FileNotFoundError(f"Mesh file not found: {resolved}")
+        raise FileNotFoundError("Mesh file not found.")
 
     suffix = resolved.suffix.lower()
     if suffix == ".vrm":
@@ -3393,10 +3393,9 @@ def _validate_3d_model_source(
     ):
         return str(resolved)
     raise Ziggart3DError(
-        f"Blocked untrusted {label} model source '{cleaned}'. "
-        f"Only official repositories ({', '.join(sorted(allowed_repos))}) or local folders "
-        "inside ComfyUI/models/ (or operator-configured 'allowed_3d_model_dirs' in ziggart_config.json) "
-        "are allowed."
+        f"Blocked untrusted {label} model source. "
+        f"Only official repositories ({', '.join(sorted(allowed_repos))}) or operator-configured "
+        "local folders ('allowed_3d_model_dirs' in ziggart_config.json) are allowed."
     )
 
 
@@ -5514,10 +5513,10 @@ def _load_coarse_mesh_arrays(
                 mesh_dict = {"vertices": getattr(mesh_data, "vertices", []), "faces": getattr(mesh_data, "faces", []), "vertex_colors": getattr(mesh_data, "vertex_colors", None)}
     elif mesh_path and str(mesh_path).strip() and str(mesh_path).strip().lower() not in ("true", "false"):
         clean_path = str(mesh_path).strip()
-        p = Path(os.path.expandvars(os.path.expanduser(clean_path))).resolve()
+        p = Path(os.path.expanduser(clean_path)).resolve()
         if not is_allowed_3d_model_path(p, allowed_suffixes=(".glb", ".gltf", ".ply", ".obj", ".vrm")):
             raise PermissionError(
-                f"Access denied: 3D mesh path '{mesh_path}' is outside allowed ComfyUI directories."
+                "Access denied: 3D mesh path is outside allowed ComfyUI directories."
             )
         if p.is_file():
             try:

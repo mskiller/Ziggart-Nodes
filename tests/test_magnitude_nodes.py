@@ -185,7 +185,11 @@ def test_magnitude_moe_loader_creates_valid_config_and_handles_custom_override(
     assert cfg.magnitude_unload_mode == "stop_model"
     assert cfg.verbose_cli is True
 
-    # custom_model_id overrides preset
+    # custom_model_id overrides preset when approved by operator config/env
+    monkeypatch.setenv(
+        "ZIGGART_ALLOWED_MAGNITUDE_MODELS",
+        "magnitudedev/Qwen3.8-Flash-Next-NVFP4-GGUF",
+    )
     (custom_cfg,) = loader.create_config(
         model_preset="Qwen4 35B-A3B (MoE · Vision + Chat)",
         context_size=8192,

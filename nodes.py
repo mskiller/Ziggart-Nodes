@@ -63,14 +63,18 @@ from .ziggart.core.vision_session import VisionChatSession, is_vision_chat_sessi
 
 if __package__:
     from .ziggart.core.security import (
+        get_allowed_gguf_roots,
         get_allowed_host_path_roots,
         get_operator_binary_path,
+        is_path_within_dir,
         validate_allowed_binary_path,
     )
 else:
     from ziggart.core.security import (
+        get_allowed_gguf_roots,
         get_allowed_host_path_roots,
         get_operator_binary_path,
+        is_path_within_dir,
         validate_allowed_binary_path,
     )
 
@@ -153,11 +157,23 @@ def _split_gguf_siblings(model_path: str) -> tuple[str, list[str]]:
     return out_path, missing
 
 
+def _assert_allowed_gguf_path(path: Path, label: str) -> Path:
+    """Confine GGUF model/mmproj/shard/draft paths to LLM folders or operator allowed_model_dirs."""
+    resolved = Path(os.path.realpath(str(path)))
+    for root in get_allowed_gguf_roots():
+        if is_path_within_dir(root, resolved):
+            return resolved
+    raise PermissionError(
+        f"Access denied: {label} must reside inside ComfyUI's LLM model folder or an "
+        "operator-configured 'allowed_model_dirs' entry in ziggart_config.json."
+    )
+
+
 def _resolve_extra_shards(raw: str) -> tuple[str, ...]:
     """
     Parse comma- or newline-separated extra shard paths (e.g. Qwen4 engram `.gguf_file`
-    or shards stored on another drive). Validates each file exists and ends with
-    `.gguf` or `.gguf_file`.
+    or shards inside ComfyUI's LLM folder / operator allowed_model_dirs). Validates each
+    file exists, is allowed, and ends with `.gguf` or `.gguf_file`.
     """
     text = (raw or "").strip()
     if not text:
@@ -167,13 +183,14 @@ def _resolve_extra_shards(raw: str) -> tuple[str, ...]:
         cleaned = part.strip().strip('"').strip("'")
         if not cleaned:
             continue
-        path = Path(os.path.expandvars(os.path.expanduser(cleaned))).resolve()
+        if "\x00" in cleaned:
+            raise ValueError("extra_shards entry contains invalid null bytes.")
+        candidate = Path(os.path.expanduser(cleaned)).resolve()
+        path = _assert_allowed_gguf_path(candidate, "extra_shards")
         if not path.is_file():
-            raise ValueError(f"extra_shards entry does not exist or is not a file: {path}")
+            raise ValueError("extra_shards entry does not exist or is not a file.")
         if path.suffix.lower() not in (".gguf", ".gguf_file"):
-            raise ValueError(
-                f"extra_shards entry must be a .gguf or .gguf_file file: {path}"
-            )
+            raise ValueError("extra_shards entry must be a .gguf or .gguf_file file.")
         resolved.append(str(path))
     return tuple(resolved)
 
@@ -183,28 +200,40 @@ _VALID_SPECULATIVE_DFLASH_MODES: tuple[str, ...] = ("off", "draft-dflash", "draf
 
 def _resolve_draft_model_gguf(raw: str) -> str:
     """
-    Resolve an optional draft GGUF path (absolute path or filename in `models/LLM/GGUF`)
-    for llama-server speculative decoding (`--model-draft`). Returns empty string if unset.
+    Resolve an optional draft GGUF path (filename in `models/LLM/GGUF` or path inside
+    allowed LLM / `allowed_model_dirs` roots) for llama-server speculative decoding
+    (`--model-draft`). Returns empty string if unset.
     """
     cleaned = (raw or "").strip().strip('"').strip("'")
     if not cleaned or cleaned in (NO_DRAFT_MODEL, NO_MODEL):
         return ""
-    direct = Path(os.path.expandvars(os.path.expanduser(cleaned))).resolve()
-    if direct.is_file():
-        if direct.suffix.lower() != ".gguf":
-            raise ValueError(f"draft_model must be a .gguf file: {direct}")
-        return str(direct)
+    if "\x00" in cleaned:
+        raise ValueError("draft_model contains invalid null bytes.")
+    direct = Path(os.path.expanduser(cleaned))
+    if direct.is_absolute():
+        fp = _assert_allowed_gguf_path(direct.resolve(), "draft_model")
+        if not fp.is_file():
+            raise ValueError("draft_model does not exist or is not a file.")
+        if fp.suffix.lower() != ".gguf":
+            raise ValueError("draft_model must be a .gguf file.")
+        return str(fp)
     if folder_paths is not None:
         full_path = folder_paths.get_full_path(MODEL_FOLDER, cleaned)
         if full_path:
-            fp = Path(full_path).resolve()
+            fp = _assert_allowed_gguf_path(Path(full_path).resolve(), "draft_model")
             if not fp.is_file():
-                raise ValueError(f"draft_model does not exist or is not a file: {fp}")
+                raise ValueError("draft_model does not exist or is not a file.")
             if fp.suffix.lower() != ".gguf":
-                raise ValueError(f"draft_model must be a .gguf file: {fp}")
+                raise ValueError("draft_model must be a .gguf file.")
+            return str(fp)
+    if direct.exists():
+        fp = _assert_allowed_gguf_path(direct.resolve(), "draft_model")
+        if fp.is_file():
+            if fp.suffix.lower() != ".gguf":
+                raise ValueError("draft_model must be a .gguf file.")
             return str(fp)
     raise ValueError(
-        f"draft_model does not exist or could not be found in {MODEL_FOLDER}: {cleaned}"
+        f"draft_model does not exist or could not be found in {MODEL_FOLDER}."
     )
 
 
@@ -300,27 +329,29 @@ def _gguf_draft_files() -> list[str]:
 def _resolve_gguf(selected: str, override: str, label: str, *, allow_empty: bool = False) -> str:
     candidate = (override or "").strip()
     if candidate:
-        path = Path(os.path.expandvars(os.path.expanduser(candidate))).resolve()
+        if "\x00" in candidate:
+            raise ValueError(f"{label} contains invalid null bytes.")
+        path = _assert_allowed_gguf_path(Path(os.path.expanduser(candidate)).resolve(), label)
     else:
         if allow_empty and selected in (NO_MMPROJ_TEXT_ONLY, "[Use vision_session]", "", NO_MMPROJ):
             return ""
         if selected in (NO_MODEL, NO_MMPROJ, NO_MMPROJ_TEXT_ONLY):
             raise ValueError(
                 f"No {label} was found. Put it in ComfyUI/models/LLM/GGUF and refresh "
-                f"ComfyUI, or provide an absolute {label} path in the advanced field."
+                f"ComfyUI, or configure 'allowed_model_dirs' in ziggart_config.json."
             )
         if folder_paths is None:
             raise ValueError(
-                f"Could not resolve selected {label} outside ComfyUI without an override path: {selected}"
+                f"Could not resolve selected {label} outside ComfyUI without an allowed override path."
             )
         full_path = folder_paths.get_full_path(MODEL_FOLDER, selected)
         if not full_path:
-            raise ValueError(f"Could not resolve selected {label}: {selected}")
-        path = Path(full_path).resolve()
+            raise ValueError(f"Could not resolve selected {label}.")
+        path = _assert_allowed_gguf_path(Path(full_path).resolve(), label)
     if not path.is_file():
-        raise ValueError(f"{label} does not exist or is not a file: {path}")
+        raise ValueError(f"{label} does not exist or is not a file.")
     if path.suffix.lower() != ".gguf":
-        raise ValueError(f"{label} must be a .gguf file: {path}")
+        raise ValueError(f"{label} must be a .gguf file.")
     return str(path)
 
 
@@ -1390,18 +1421,32 @@ class ZiggartGGUFVLMLoader:
 
     @classmethod
     def VALIDATE_INPUTS(cls, draft_model=NO_DRAFT_MODEL):
-        """Allow legacy empty string '' and custom absolute .gguf paths in addition to dropdown choices."""
+        """Allow legacy empty string '' and allowed .gguf paths in addition to dropdown choices."""
         raw = str(draft_model or "").strip().strip('"').strip("'")
         if not raw or raw in (NO_DRAFT_MODEL, NO_MODEL):
             return True
+        if "\x00" in raw:
+            return "Draft model GGUF contains invalid null bytes."
         if raw in _gguf_draft_files():
             return True
-        direct = Path(os.path.expandvars(os.path.expanduser(raw))).resolve()
-        if direct.is_file() and direct.suffix.lower() == ".gguf":
-            return True
-        if folder_paths is not None and folder_paths.get_full_path(MODEL_FOLDER, raw):
-            return True
-        return f"Draft model GGUF not found: {raw}"
+        direct = Path(os.path.expanduser(raw))
+        if direct.is_absolute():
+            try:
+                fp = _assert_allowed_gguf_path(direct.resolve(), "draft_model")
+            except PermissionError:
+                return "Draft model GGUF path is outside allowed LLM model directories."
+            if fp.is_file() and fp.suffix.lower() == ".gguf":
+                return True
+            return "Draft model GGUF not found in allowed LLM model directories."
+        if folder_paths is not None:
+            full = folder_paths.get_full_path(MODEL_FOLDER, raw)
+            if full:
+                try:
+                    _assert_allowed_gguf_path(Path(full).resolve(), "draft_model")
+                    return True
+                except PermissionError:
+                    return "Draft model GGUF path is outside allowed LLM model directories."
+        return "Draft model GGUF not found in allowed LLM model directories."
 
     def create_config(
         self,
@@ -3662,7 +3707,7 @@ def _assert_allowed_host_path(path_str: str | Path, *, is_remote: bool = False) 
         raise ValueError("No path provided.")
     if "\x00" in raw:
         raise PermissionError("Access denied: path contains null bytes.")
-    resolved = Path(os.path.realpath(os.path.expandvars(os.path.expanduser(raw))))
+    resolved = Path(os.path.realpath(os.path.expanduser(raw)))
 
     cand_norm = os.path.normcase(str(resolved))
     for root in _allowed_host_path_roots():
@@ -3674,7 +3719,7 @@ def _assert_allowed_host_path(path_str: str | Path, *, is_remote: bool = False) 
             continue
 
     raise PermissionError(
-        f"Access denied: path '{resolved}' is outside allowed ComfyUI directories. "
+        "Access denied: path is outside allowed ComfyUI directories. "
         "Add custom directories to 'allowed_path_roots' in ziggart_config.json "
         "(or ZIGGART_ALLOWED_PATH_ROOTS)."
     )
@@ -3686,12 +3731,12 @@ def _resolve_image_folder(folder_path: str, *, is_remote: bool = False) -> Path:
         raise ValueError(
             "No folder_path provided. Please enter a folder path containing images."
         )
-    expanded = Path(os.path.expandvars(os.path.expanduser(cleaned)))
+    expanded = Path(os.path.expanduser(cleaned))
     if expanded.is_absolute():
         resolved = _assert_allowed_host_path(expanded, is_remote=is_remote)
         if resolved.is_dir():
             return resolved
-        raise ValueError(f"Image folder does not exist or is not a directory: {expanded}")
+        raise ValueError("Image folder does not exist or is not a directory.")
     if folder_paths is not None:
         get_input_dir = getattr(folder_paths, "get_input_directory", None)
         if callable(get_input_dir):
@@ -3701,7 +3746,7 @@ def _resolve_image_folder(folder_path: str, *, is_remote: bool = False) -> Path:
     if expanded.is_dir():
         return _assert_allowed_host_path(expanded, is_remote=is_remote)
     _assert_allowed_host_path(expanded, is_remote=is_remote)
-    raise ValueError(f"Image folder does not exist or is not a directory: {expanded}")
+    raise ValueError("Image folder does not exist or is not a directory.")
 
 
 def _matches_filename_filter(filename: str, pattern: str) -> bool:
@@ -4216,7 +4261,7 @@ def format_vision_prompt_text(
 def _resolve_output_folder(output_folder: str, source_image_path: str = "") -> Path:
     cleaned = (output_folder or "").strip().strip('"').strip("'")
     if cleaned:
-        path = Path(os.path.expandvars(os.path.expanduser(cleaned)))
+        path = Path(os.path.expanduser(cleaned))
         if not path.is_absolute() and folder_paths is not None:
             get_out_dir = getattr(folder_paths, "get_output_directory", None)
             if callable(get_out_dir):
@@ -4227,7 +4272,7 @@ def _resolve_output_folder(output_folder: str, source_image_path: str = "") -> P
 
     src_clean = (source_image_path or "").strip().strip('"').strip("'")
     if src_clean:
-        src_path = Path(os.path.expandvars(os.path.expanduser(src_clean)))
+        src_path = Path(os.path.expanduser(src_clean))
         if src_path.is_dir():
             resolved_src = _assert_allowed_host_path(src_path, is_remote=False)
             resolved_src.mkdir(parents=True, exist_ok=True)
@@ -4430,12 +4475,12 @@ class ZiggartVisionPromptTxtSaver:
             out_clean = (output_folder or "").strip().strip('"').strip("'")
             src_clean = (source_image_path or "").strip().strip('"').strip("'")
             if out_clean:
-                p = Path(os.path.expandvars(os.path.expanduser(out_clean)))
+                p = Path(os.path.expanduser(out_clean))
                 if not p.is_absolute() and folder_paths is not None and hasattr(folder_paths, "get_output_directory"):
                     p = Path(folder_paths.get_output_directory()) / p
                 dest_candidate = _assert_allowed_host_path(p, is_remote=False)
             elif src_clean:
-                sp = Path(os.path.expandvars(os.path.expanduser(src_clean)))
+                sp = Path(os.path.expanduser(src_clean))
                 dest_candidate = _assert_allowed_host_path(
                     sp if sp.is_dir() else sp.parent, is_remote=False
                 )
@@ -4613,7 +4658,7 @@ def _resolve_sidecar_txt_path(
     dest_root = dest_dir.resolve()
     src_clean = (source_image_path or "").strip().strip('"').strip("'")
     if src_clean:
-        src_p = Path(os.path.expandvars(os.path.expanduser(src_clean)))
+        src_p = Path(os.path.expanduser(src_clean))
         if src_p.is_absolute():
             validated_src = _assert_allowed_host_path(src_p, is_remote=False)
             if validated_src.parent and validated_src.parent.is_dir():

@@ -1278,7 +1278,7 @@ def _normalize_extra_dir_key(extra_dir: str = "") -> str:
     raw = str(extra_dir or "").strip()
     if not raw:
         return ""
-    expanded = os.path.expandvars(os.path.expanduser(raw))
+    expanded = os.path.expanduser(raw)
     try:
         return os.path.normcase(str(Path(expanded).resolve()))
     except OSError:
@@ -2570,7 +2570,7 @@ class ZiggartWildcardRecipeSaver:
             raw_override = output_dir_override.strip()
             if "\x00" in raw_override or ".." in raw_override.replace("\\", "/").split("/"):
                 raise ValueError(f"Unsafe output_dir_override rejected: {output_dir_override!r}")
-            expanded_override = os.path.expandvars(os.path.expanduser(raw_override))
+            expanded_override = os.path.expanduser(raw_override)
             override_path = Path(expanded_override)
             if override_path.is_absolute():
                 out_root = override_path.resolve()
@@ -6201,7 +6201,7 @@ def _is_allowed_wildcard_dir(candidate_dir: str) -> bool:
     if "\x00" in candidate_dir:
         return False
     try:
-        expanded = os.path.expandvars(os.path.expanduser(candidate_dir.strip()))
+        expanded = os.path.expanduser(candidate_dir.strip())
         cand = Path(os.path.realpath(expanded))
         if not cand.is_dir():
             return False
@@ -6221,7 +6221,7 @@ def _require_allowed_wildcard_dir(extra_dir: str) -> str:
             f"Access denied: custom_wildcards_dir '{extra_dir}' is outside trusted wildcard directories. "
             "Configure it in ziggart_config.json ('allowed_path_roots') on disk if intentional."
         )
-    expanded = os.path.expandvars(os.path.expanduser(raw))
+    expanded = os.path.expanduser(raw)
     return os.path.realpath(expanded)
 
 

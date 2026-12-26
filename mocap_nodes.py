@@ -155,10 +155,34 @@ def _mocap_subfolder(spec: dict[str, Any], repo_id: str, custom_repo_id: str) ->
     return safe or "mocap_model"
 
 
+_ALLOWED_MOCAP_REPOS: frozenset[str] = frozenset(
+    str(spec["repo_id"]).strip().lower()
+    for spec in MOCAP_MODEL_REGISTRY.values()
+    if spec.get("repo_id")
+)
+
+
+def _validate_mocap_repo_id(model_key: str, custom_repo_id: str = "") -> str:
+    """Allow only known official FlowHMR / Mocap Hugging Face repositories."""
+    spec = MOCAP_MODEL_REGISTRY.get(model_key, {})
+    raw_custom = (custom_repo_id or "").strip()
+    if raw_custom:
+        if raw_custom.lower() not in _ALLOWED_MOCAP_REPOS:
+            raise ValueError(
+                "Unsupported custom_repo_id. Only known FlowHMR/Mocap repositories are allowed: "
+                + ", ".join(sorted(str(s["repo_id"]) for s in MOCAP_MODEL_REGISTRY.values() if s.get("repo_id")))
+            )
+        return raw_custom
+    repo_id = str(spec.get("repo_id") or "").strip()
+    if not repo_id or repo_id.lower() not in _ALLOWED_MOCAP_REPOS:
+        raise ValueError(f"Unsupported mocap model_key '{model_key}'.")
+    return repo_id
+
+
 def is_mocap_model_cached(model_key: str, custom_repo_id: str = "") -> tuple[bool, Path, dict[str, Any]]:
     """Checks if a mocap model or checkpoint is already present locally."""
     spec = MOCAP_MODEL_REGISTRY.get(model_key, {})
-    repo_id = (custom_repo_id.strip() or spec.get("repo_id") or model_key).strip()
+    repo_id = _validate_mocap_repo_id(model_key, custom_repo_id)
     subfolder = _mocap_subfolder(spec, repo_id, custom_repo_id)
     root = get_mocap_models_root().resolve()
     target_dir = (root / subfolder).resolve()
@@ -207,7 +231,7 @@ def is_mocap_model_cached(model_key: str, custom_repo_id: str = "") -> tuple[boo
 def download_mocap_model(model_key: str, custom_repo_id: str = "", force_recheck: bool = False) -> dict[str, Any]:
     """Downloads or verifies mocap weights in the persistent cache."""
     spec = MOCAP_MODEL_REGISTRY.get(model_key, {})
-    repo_id = (custom_repo_id.strip() or spec.get("repo_id") or model_key).strip()
+    repo_id = _validate_mocap_repo_id(model_key, custom_repo_id)
     subfolder = _mocap_subfolder(spec, repo_id, custom_repo_id)
     root = get_mocap_models_root().resolve()
     target_dir = (root / subfolder).resolve()

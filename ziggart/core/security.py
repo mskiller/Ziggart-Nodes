@@ -340,16 +340,16 @@ def is_openai_host_allowed(host: str, port: int) -> bool:
     return False
 
 
-def get_allowed_3d_model_dirs() -> list[Path]:
-    """Return allowed local directories for 3D model weights (ComfyUI models/ + operator config)."""
+def get_allowed_gguf_roots() -> list[Path]:
+    """Allowed roots for GGUF model, mmproj, extra_shards, and draft_model overrides."""
     roots: list[Path] = []
     seen: set[str] = set()
 
-    def _add(p: Path | None) -> None:
-        if p is None:
+    def _add(p: str | Path | None) -> None:
+        if not p:
             return
         try:
-            res = p.resolve()
+            res = Path(os.path.realpath(str(p)))
         except OSError:
             return
         norm = os.path.normcase(str(res))
@@ -357,15 +357,58 @@ def get_allowed_3d_model_dirs() -> list[Path]:
             seen.add(norm)
             roots.append(res)
 
-    models_dir = get_comfy_models_dir()
-    if models_dir is not None:
-        _add(models_dir)
-    _add(PACK_ROOT / ".cache")
-    for extra in _parse_operator_dir_entries("allowed_3d_model_dirs", "ZIGGART_ALLOWED_3D_MODEL_DIRS"):
+    if folder_paths is not None:
+        get_fp = getattr(folder_paths, "get_folder_paths", None)
+        if callable(get_fp):
+            try:
+                for entry in get_fp("llm_gguf") or []:
+                    _add(entry)
+            except Exception:
+                pass
+        models_dir = get_comfy_models_dir()
+        if models_dir is not None:
+            for sub in ("LLM", "llm", "gguf"):
+                _add(models_dir / sub)
+
+    for extra in _parse_operator_dir_entries("magnitude_ssd_dir"):
         _add(extra)
     for extra in _parse_operator_dir_entries("allowed_model_dirs", "ZIGGART_ALLOWED_MODEL_DIRS"):
         _add(extra)
     return roots
+
+
+def get_allowed_magnitude_models() -> list[str]:
+    """Return operator-configured Magnitude model IDs from `ziggart_config.json` / env."""
+    cfg = load_operator_config()
+    raw_items: list[str] = []
+    cfg_val = cfg.get("allowed_magnitude_models")
+    if isinstance(cfg_val, str) and cfg_val.strip():
+        raw_items.extend(cfg_val.replace(";", ",").split(","))
+    elif isinstance(cfg_val, list):
+        for item in cfg_val:
+            if isinstance(item, str) and item.strip():
+                raw_items.append(item.strip())
+
+    env_val = os.environ.get("ZIGGART_ALLOWED_MAGNITUDE_MODELS", "")
+    if env_val.strip():
+        raw_items.extend(env_val.replace(";", ",").split(","))
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_items:
+        cleaned = raw.strip()
+        if not cleaned or cleaned.startswith("-") or "\x00" in cleaned or "\n" in cleaned or "\r" in cleaned:
+            continue
+        low = cleaned.lower()
+        if low not in seen:
+            seen.add(low)
+            out.append(cleaned)
+    return out
+
+
+def get_allowed_3d_model_dirs() -> list[Path]:
+    """Return ONLY operator-configured local directories allowed for 3D model loaders."""
+    return _parse_operator_dir_entries("allowed_3d_model_dirs", "ZIGGART_ALLOWED_3D_MODEL_DIRS")
 
 
 def is_allowed_3d_model_path(

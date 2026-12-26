@@ -590,6 +590,7 @@ def test_muse_glimmer_reasoning_effort_mapping():
 def test_gguf_loader_draft_model_and_speculative_dflash(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
+    monkeypatch.setenv("ZIGGART_ALLOWED_MODEL_DIRS", str(tmp_path))
     em = _load_pkg_module("embedded_model")
     nodes = _load_pkg_module("nodes")
 
@@ -952,6 +953,11 @@ def test_gguf_loader_draft_model_dropdown_prioritizes_draft_files_and_validates_
         )
         is True
     )
+    # Outside allowed LLM / allowed_model_dirs is rejected
+    outside_res = znodes.ZiggartGGUFVLMLoader.VALIDATE_INPUTS(draft_model=str(draft_abs))
+    assert isinstance(outside_res, str) and "outside allowed" in outside_res.lower()
+    # Inside operator-configured allowed_model_dirs is accepted
+    monkeypatch.setenv("ZIGGART_ALLOWED_MODEL_DIRS", str(tmp_path))
     assert znodes.ZiggartGGUFVLMLoader.VALIDATE_INPUTS(draft_model=str(draft_abs)) is True
     missing_res = znodes.ZiggartGGUFVLMLoader.VALIDATE_INPUTS(draft_model="missing-draft.gguf")
     assert isinstance(missing_res, str) and "not found" in missing_res.lower()

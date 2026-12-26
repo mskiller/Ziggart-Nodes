@@ -754,6 +754,7 @@ def test_ensure_model_available_matches_local_display_and_variant_and_waits_for_
             }
         ]
 
+    monkeypatch.setenv("ZIGGART_ALLOWED_MAGNITUDE_MODELS", "Qwen4-35B-A3B-UD-Q8_K_XL")
     monkeypatch.setattr(mb.subprocess, "run", fake_run)
     monkeypatch.setattr(rt, "fetch_served_models", fake_fetch)
     monkeypatch.setattr(mb.time, "sleep", lambda _s: None)
@@ -922,6 +923,10 @@ def test_ensure_model_available_reports_real_serving_state_for_unservable_local_
             ]
         }
 
+    monkeypatch.setenv(
+        "ZIGGART_ALLOWED_MAGNITUDE_MODELS",
+        "NemoChonk-Nano-95B-A7B-Preview-Uncensored-Q4_K_M",
+    )
     monkeypatch.setattr(rt, "fetch_served_models", lambda: [])
     monkeypatch.setattr(rt, "_fetch_cli_models_inventory", fake_cli_inv)
     monkeypatch.setattr(mb.time, "sleep", lambda _s: None)
@@ -991,6 +996,10 @@ def test_ensure_model_available_auto_upgrades_portable_runtime_when_local_model_
             ]
         }
 
+    monkeypatch.setenv(
+        "ZIGGART_ALLOWED_MAGNITUDE_MODELS",
+        "NemoChonk-Nano-95B-A7B-Preview-Uncensored-Q4_K_M",
+    )
     monkeypatch.setattr(mb, "download_magnitude_runtime", fake_download)
     monkeypatch.setattr(rt, "ensure_server_running", fake_ensure_server)
     monkeypatch.setattr(rt, "fetch_served_models", fake_served)
@@ -1020,6 +1029,10 @@ def test_ensure_model_available_synthesizes_ready_cli_model_when_served_lags(
     rt._binary_path = str(exe)
     rt._ssd_root = tmp_path
 
+    monkeypatch.setenv(
+        "ZIGGART_ALLOWED_MAGNITUDE_MODELS",
+        "NemoChonk-Nano-95B-A7B-Preview-Uncensored-Q4_K_M",
+    )
     monkeypatch.setattr(rt, "fetch_served_models", lambda: [])
     monkeypatch.setattr(
         rt,
@@ -1088,6 +1101,10 @@ def test_ensure_model_available_calls_models_load_when_assessing_stalls_and_succ
     monkeypatch.setattr(mb.subprocess, "run", fake_run)
     monkeypatch.setattr(mb.time, "sleep", lambda _s: None)
 
+    monkeypatch.setenv(
+        "ZIGGART_ALLOWED_MAGNITUDE_MODELS",
+        "NemoChonk-Nano-95B-A7B-Preview-Uncensored-Q4_K_M",
+    )
     info = rt.ensure_model_available(
         "NemoChonk-Nano-95B-A7B-Preview-Uncensored-Q4_K_M",
         auto_pull=False,
@@ -1141,6 +1158,10 @@ def test_ensure_model_available_reports_models_load_error_and_server_tail(
     monkeypatch.setattr(mb.subprocess, "run", fake_run)
     monkeypatch.setattr(mb.time, "sleep", lambda _s: None)
 
+    monkeypatch.setenv(
+        "ZIGGART_ALLOWED_MAGNITUDE_MODELS",
+        "NemoChonk-Nano-95B-A7B-Preview-Uncensored-Q4_K_M",
+    )
     with pytest.raises(mb.MagnitudeBackendError) as exc_info:
         rt.ensure_model_available(
             "NemoChonk-Nano-95B-A7B-Preview-Uncensored-Q4_K_M",
@@ -1200,6 +1221,10 @@ def test_ensure_model_available_proceeds_on_demand_when_assessing_and_load_subcm
     ticks = iter([0.0, 0.0, 0.5, 1.0, 1.5, 2.0, 4.0, 5.0, 20.0, 25.0, 30.0])
     monkeypatch.setattr(mb.time, "monotonic", lambda: next(ticks, 30.0))
 
+    monkeypatch.setenv(
+        "ZIGGART_ALLOWED_MAGNITUDE_MODELS",
+        "NemoChonk-Nano-95B-A7B-Preview-Uncensored-Q4_K_M",
+    )
     info = rt.ensure_model_available(
         "NemoChonk-Nano-95B-A7B-Preview-Uncensored-Q4_K_M",
         auto_pull=False,
